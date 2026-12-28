@@ -2050,11 +2050,12 @@ BEGIN
         ranked AS (SELECT id, row_number() OVER (ORDER BY id) AS n FROM ids)
     INSERT INTO type_resolution.nodes(id,labels,properties)
     SELECT id, CASE WHEN n<=2 THEN ARRAY['DistinctCase','DistinctPair'] ELSE ARRAY['DistinctCase'] END,
-           gql.pack_property_map(ARRAY['a','s','u','number_value','small_value'], ARRAY[
+           gql.pack_property_map(ARRAY['a','s','u','number_value','small_value','other_value'], ARRAY[
               gql.pack_property_scalar((n+6)::integer), gql.pack_property_scalar(decode('610062','hex')),
               gql.pack_property_scalar(decode(CASE n WHEN 1 THEN '610062' ELSE '610063' END,'hex')),
               CASE n WHEN 1 THEN gql.pack_exact_scalar(1.00) ELSE gql.pack_property_scalar(1::float8) END,
-              CASE n WHEN 1 THEN gql.pack_exact_scalar(0.1) ELSE gql.pack_property_scalar(0.1::float8) END])
+              CASE n WHEN 1 THEN gql.pack_exact_scalar(0.1) ELSE gql.pack_property_scalar(0.1::float8) END,
+              CASE n WHEN 1 THEN gql.pack_property_scalar(1::float8) ELSE gql.pack_exact_scalar(1.00) END])
     FROM ranked;
 
     body := 'SELECT DISTINCT CASE WHEN TRUE THEN
@@ -2435,6 +2436,130 @@ BEGIN
                 FROM gql.request(q) t(v jsonb)), q;
     END LOOP;
 END $structured_distinct_publication$;
+
+-- §§22.11 and 22.12. Anonymous repetition of a parameter must retain
+-- both numeric families even when the values compare equal. Check the
+-- wire images separately from the number of distinct rows.
+DO $numeric_identity_parameters$
+DECLARE
+    args gql.parameter[];
+    rowset record;
+    term text;
+    mode text;
+    q text;
+    found text[];
+    expected text;
+BEGIN
+    SELECT array_agg(ROW(CASE n WHEN 1 THEN 'l' ELSE 'r' END,
+                         gql.pack_node_reference('type_resolution',id))::gql.parameter ORDER BY n)
+    INTO args FROM (SELECT id,row_number() OVER (ORDER BY id) n
+                    FROM type_resolution.nodes WHERE 'DistinctPair'=ANY(labels)) p;
+    ASSERT cardinality(args)=2;
+    FOR rowset IN SELECT * FROM (VALUES
+        ('',1),('MATCH (:MissingTag) ',0),('MATCH (:DistinctPair) ',2),
+        ('MATCH (:DistinctPair),(:DistinctPair) ',4)
+    ) t(prefix,n) LOOP
+        FOREACH term IN ARRAY ARRAY['$.number_value',
+            'CASE WHEN TRUE THEN $.number_value ELSE $.small_value END',
+            'COALESCE($.number_value,$.missing)'] LOOP
+            FOREACH mode IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                q:=rowset.prefix||'RETURN '||mode||replace(term,'$','$l')||' AS a,'||
+                    replace(term,'$','$r')||' AS b';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                       NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+                expected:='15'||encode(convert_to('1.00','UTF8'),'hex')||':13'||encode(float8send(1::float8),'hex');
+                SELECT ARRAY(SELECT encode(gql.property_scalar_send(a),'hex')||':'||
+                                    encode(gql.property_scalar_send(b),'hex')
+                             FROM gql.request(q,args) t(a gql.property_scalar,b gql.property_scalar))
+                    INTO found;
+                ASSERT found=array_fill(expected,ARRAY[CASE WHEN mode='DISTINCT ' THEN least(1,rowset.n)
+                                                           ELSE rowset.n END]),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $numeric_identity_parameters$;
+
+-- §§22.11 GR2(d,f,g), 22.12 GR2(c,e), 14.11 GR4. The same JSON
+-- image has two distinct numeric values for 0.1, but only one for 1.
+-- The NEXT, explicit grouping and constructed values are controls.
+DO $numeric_identity_frames$
+DECLARE
+    sample record;
+    shape record;
+    item text;
+    q text;
+    pair text;
+    expected jsonb;
+    result record;
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        ('number_value','1'::jsonb,1),('small_value','0.1'::jsonb,2)
+    ) t(prop,image,classes) LOOP
+        FOR shape IN SELECT * FROM (VALUES
+            ('[]','[]'::jsonb),('[[]]','[[]]'::jsonb),('{}','{}'::jsonb),
+            ('[{}]','[{}]'::jsonb),('{q:[]}','{"q":[]}'::jsonb),('[NULL]','[null]'::jsonb)
+        ) s(literal,image) LOOP
+            item:=format('{a:n.%s,z:%s}',sample.prop,shape.literal);
+            expected:=jsonb_build_object('a',sample.image,'z',shape.image);
+            FOREACH q IN ARRAY ARRAY[
+                'MATCH (n:DistinctPair) RETURN DISTINCT '||item||' AS x',
+                'SELECT DISTINCT '||item||' AS x FROM CURRENT_GRAPH MATCH (n:DistinctPair)',
+                'MATCH (n:DistinctPair) RETURN '||item||' AS x NEXT RETURN DISTINCT x',
+                'MATCH (n:DistinctPair) RETURN '||item||' AS y NEXT RETURN y AS z NEXT RETURN DISTINCT z AS x'
+            ] LOOP
+                ASSERT (SELECT count(*)=sample.classes AND bool_and(x IS NOT DISTINCT FROM expected)
+                        FROM gql.request(q) t(x jsonb)),q;
+                ASSERT (SELECT count(*)=sample.classes AND bool_and(z IS NOT DISTINCT FROM shape.image)
+                        FROM gql.request(q||' NEXT RETURN x.z AS z') t(z jsonb)),q;
+            END LOOP;
+            FOREACH q IN ARRAY ARRAY[
+                'MATCH (n:DistinctPair) RETURN '||item||' AS x,COUNT(*) AS c GROUP BY x',
+                'MATCH (n:DistinctPair) RETURN '||item||' AS x NEXT RETURN x,COUNT(*) AS c GROUP BY x',
+                'SELECT '||item||' AS x FROM CURRENT_GRAPH MATCH (n:DistinctPair)
+                 NEXT RETURN x,COUNT(*) AS c GROUP BY x'
+            ] LOOP
+                ASSERT (SELECT count(*)=sample.classes AND bool_and(x IS NOT DISTINCT FROM expected
+                        AND c=3-sample.classes) FROM gql.request(q) t(x jsonb,c bigint)),q;
+            END LOOP;
+            -- The numeric tag has to survive even before a consumer compares values.
+            q:='MATCH (n:DistinctPair) RETURN '||item||' AS x NEXT RETURN x.a IS TYPED FLOAT AS f';
+            ASSERT (SELECT count(*) FILTER (WHERE f)=1 AND count(*) FILTER (WHERE NOT f)=1
+                    FROM gql.request(q) t(f boolean)),q;
+        END LOOP;
+    END LOOP;
+
+    -- Equal exact/approximate pairs in opposite fields of two source
+    -- rows. Either row can survive. Do not choose fields independently.
+    FOREACH pair IN ARRAY ARRAY[
+        'n.number_value AS x,n.other_value AS y',
+        'n.other_value AS y,n.number_value AS x'
+    ] LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'MATCH (n:DistinctPair) RETURN DISTINCT '||pair,
+            'MATCH (n:DistinctPair) RETURN '||pair||' NEXT RETURN DISTINCT y,x',
+            'MATCH (n:DistinctPair) RETURN '||pair||' GROUP BY y,x'
+        ] LOOP
+            SELECT * INTO STRICT result FROM gql.request(q||' NEXT RETURN x IS TYPED FLOAT AS f,
+                y IS TYPED FLOAT AS g') t(f boolean,g boolean);
+            ASSERT result.f<>result.g,q;
+        END LOOP;
+    END LOOP;
+
+    -- A trailing empty constructor must not suppress the domain check
+    -- at a material field. The values are numeric and STRING.
+    item:='{a:CASE WHEN n.a=7 THEN n.small_value ELSE n.u END,z:[]}';
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:DistinctPair) RETURN DISTINCT '||item||' AS x',
+        'MATCH (n:DistinctPair) RETURN '||item||' AS x NEXT RETURN DISTINCT x',
+        'MATCH (n:DistinctPair) RETURN '||item||' AS x GROUP BY x'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(x jsonb);
+            RAISE EXCEPTION 'incomparable numeric and string keys in %',q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+    END LOOP;
+END $numeric_identity_frames$;
 
 DO $structured_result_order$
 DECLARE

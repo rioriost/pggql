@@ -1342,6 +1342,26 @@ empty_list_arm(const GqlScalarExpr *expr)
 		JB_ROOT_COUNT(expr->value.literal) == 0;
 }
 
+/* Fixed empty record fields have a reserved slot. Keep them distinct
+ * from [] when choosing a layout: only the latter can vary in length. */
+static bool
+empty_record_literal(const GqlScalarExpr *expr)
+{
+	return expr->kind == GQL_SCALAR_LITERAL && expr->constructed_collection &&
+		expr->value.literal && JB_ROOT_IS_OBJECT(expr->value.literal) &&
+		JB_ROOT_COUNT(expr->value.literal) == 0;
+}
+
+static const char *
+fixed_empty_json(const GqlScalarExpr *expr)
+{
+	if (empty_list_arm(expr))
+		return "[]";
+	if (empty_record_literal(expr))
+		return "{}";
+	return NULL;
+}
+
 /* Find the rightmost physical leaf, skipping zero-width constructors.
  * The selected path can contain a trailing list whose width varies. */
 static const GqlConstructorItem *
@@ -1381,6 +1401,17 @@ last_frame_column(const GqlScalarExpr *part, const List **varying)
 	const GqlConstructorItem *last = last_frame_leaf(part, varying);
 
 	return last != NULL ? last->column : -1;
+}
+
+/* A fixed outer record can end in a variable-length LIST. Its fields
+ * cannot be checked as one fixed sequence of comparison positions. */
+static bool
+has_fixed_frame_width(const GqlScalarExpr *layout)
+{
+	const List *variable = NULL;
+
+	return layout && !layout->alternate_frame && !layout->frame_slot_tags &&
+		!has_optional_frame(layout) && last_frame_column(layout, &variable) >= 0 && !variable;
 }
 
 /* Keep a dynamic leaf at each position where any alternative has
@@ -11277,7 +11308,8 @@ framed_fields_with_references(const List *items, bool *open, bool allow_empty_ta
 										 allow_empty_tail || cell != list_tail(items), leaves, predicate_tags, instants))
 				return false;
 		}
-		else if (leaves && fixed_reference_leaf(list_nth(leaves, item->column)))
+		else if (leaves && (fixed_reference_leaf(list_nth(leaves, item->column)) ||
+							empty_record_literal(item->value)))
 			continue;
 		else if (instants && OidIsValid(fixed_instant_type(item->value)))
 			*instants = true;
@@ -11643,8 +11675,11 @@ resolve_result_expr(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 			if ((expr->compound->kind == GQL_SCALAR_CONSTRUCTOR && expr->compound->assignment_candidates) ||
 				(expr->compound->kind == GQL_SCALAR_REFERENCE && expr->compound->assignment_bounds))
 				layout = assigned_frame_layout(expr->compound);
+			/* A fixed constructor reconstructs a trailing [] from the
+			 * layout alone. Keep the preceding scalar slots across NEXT. */
 			if (layout && !layout->assignment_candidates &&
-				framed_projection_fields(layout, &open, layout->alternate_frame || expr->compound->assignment_bounds,
+				framed_projection_fields(layout, &open, layout->alternate_frame || expr->compound->assignment_bounds ||
+											 (layout->kind == GQL_SCALAR_CONSTRUCTOR && has_fixed_frame_width(layout)),
 											 layout == expr->compound && layout->kind == GQL_SCALAR_CONSTRUCTOR &&
 											 !layout->assignment_test && !layout->alternate_frame && !query->composite_steps &&
 											 !has_optional_frame(layout) && !field_slot_tags(layout, false) &&
@@ -11741,7 +11776,10 @@ distinct_constructor_layout(const GqlExpr *expr, bool *temporal)
 	if (!layout || !layout->constructor_items || layout->assignment_candidates ||
 		layout->alternate_frame || layout->frame_slot_tags || has_optional_frame(layout))
 		return NULL;
-	if (framed_fields_supported(layout->constructor_items, &open, false))
+	/* A terminal [] has no physical element. An open scalar elsewhere
+	 * guarantees a nonempty frame and needs its tag until comparison. */
+	if (framed_fields_supported(layout->constructor_items, &open, has_fixed_frame_width(layout)) &&
+		(open || !empty_frame_tail(layout)))
 		return layout;
 	/* A fixed constructor has one typed leaf per slot. A reference
 	 * keeps the ID in its fixed graph and kind. A temporal leaf keeps
@@ -13088,8 +13126,9 @@ emit_select_input_column(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr, bool
 				appendStringInfoString(sql, "NULL::pg_catalog.jsonb");
 			else if (field->column < 0)
 				emit_framed_constructor(sql, record, column, field, NULL, false);
-			else if (empty_list_arm(field->value))
-				appendStringInfo(sql, "CASE WHEN %s IS NOT NULL THEN '[]'::pg_catalog.jsonb END", column);
+			else if (fixed_empty_json(field->value))
+				appendStringInfo(sql, "CASE WHEN %s IS NOT NULL THEN '%s'::pg_catalog.jsonb END",
+								 column, fixed_empty_json(field->value));
 			else if (as_json)
 				appendStringInfo(sql, "gql._property_frame_to_jsonb(%s[%d])", column, field->column + 1);
 			else
@@ -36102,7 +36141,7 @@ emit_constructor_frames(StringInfo sql, const GqlScalarExpr *expr,
 			for (int j = 1; j <= inputs[i].nested_slots; j++)
 				appendStringInfo(sql, "%styped_inputs.c%d[%d]", j > 1 ? ", " : "", i, j);
 		}
-		else if (empty_list_arm(((const GqlScalarExpr *) list_nth(leaves, i))->left))
+		else if (fixed_empty_json(((const GqlScalarExpr *) list_nth(leaves, i))->left))
 			appendStringInfoString(sql, "NULL::gql.property_scalar");
 		else if (inputs[i].predicate_tag)
 			appendStringInfo(sql, "CASE WHEN ((typed_inputs.c%d OPERATOR(pg_catalog.->>) 0)::pg_catalog.int4 & %u) <> 0 "
@@ -36239,7 +36278,7 @@ emit_framed_constructor(StringInfo sql, const GqlScalarExpr *root, const char *c
 	{
 		const GqlScalarExpr *leaf = list_nth(leaves, i);
 
-		if (empty_list_arm(leaf->left))
+		if (fixed_empty_json(leaf->left))
 			inputs[i].case_operand_type = JSONBOID;
 		else
 		{
@@ -36315,7 +36354,8 @@ emit_framed_constructor(StringInfo sql, const GqlScalarExpr *root, const char *c
 		if (i)
 			appendStringInfoString(sql, ", ");
 		if (inputs[i].case_operand_type == JSONBOID)
-			appendStringInfo(sql, "'[]'::pg_catalog.jsonb AS c%d", i);
+			appendStringInfo(sql, "'%s'::pg_catalog.jsonb AS c%d",
+							 fixed_empty_json(((const GqlScalarExpr *) list_nth(leaves, i))->left), i);
 		else
 			appendStringInfo(sql, "%s[%d] AS c%d", column, i + 1, i);
 	}
@@ -53769,24 +53809,42 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 	foreach(cell, query->projections)
 		resolve_result_expr(query, &bindings, plan, lfirst(cell), graphid, GQL_USE_PROJECTION);
 	if (plan->request_semantics && argument_plan == NULL &&
-		(query->distinct || query->result_page.order_by) &&
-		!query->quantified && !query->composite_steps && !query->select_input &&
+		(query->distinct || query->result_page.order_by || query->grouping == GQL_GROUP_EXPLICIT) &&
+		!query->quantified && !query->composite_steps &&
 		!plan->projected_order && !query->select_having &&
-		query->mutation == GQL_MUTATION_NONE && query->grouping == GQL_GROUP_NONE)
+		query->mutation == GQL_MUTATION_NONE &&
+		(query->grouping == GQL_GROUP_NONE || query->grouping == GQL_GROUP_EXPLICIT))
 	{
 		foreach(cell, query->projections)
 		{
 			GqlExpr    *expr = lfirst(cell);
 			bool		temporal = false;
-			const GqlScalarExpr *layout = distinct_constructor_layout(expr, &temporal);
+			const GqlScalarExpr *layout;
 
-			if (!layout || temporal || (!query->distinct && !ordered_result_item(query, expr)))
+			/* A final DISTINCT on a NEXT alias still compares the original
+			 * fields. Decode the selected representative only afterwards. */
+			if (query->grouping == GQL_GROUP_EXPLICIT && !expr->group_key)
+				continue;
+			if (query->select_input)
+			{
+				if (expr->kind != GQL_EXPR_SOURCE_COLUMN || !expr->select_input_owner ||
+					expr->type != JSONBOID || !query->next_input || !query->distinct)
+					continue;
+				layout = framed_constructor(select_input_column(expr->select_input_owner, expr->variable, NULL));
+				if (!has_fixed_frame_width(layout))
+					continue;
+			}
+			else
+				layout = distinct_constructor_layout(expr, &temporal);
+			if (!layout || temporal || (expr->group_key && !has_fixed_frame_width(layout)) ||
+				(!expr->group_key && !query->distinct && !ordered_result_item(query, expr)))
 				continue;
 			expr->frame_projection = true;
 			expr->frame_layout = layout;
 			expr->constructor_row_sensitive = query->has_byte_cast;
 			expr->type = get_array_type(gql_type_oid("property_scalar"));
-			plan->public_comparison_frame = true;
+			if (query->grouping == GQL_GROUP_NONE)
+				plan->public_comparison_frame = true;
 		}
 	}
 	if (plan->request_semantics)
@@ -54083,11 +54141,11 @@ gql_plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 			}
 		}
 	}
-	if (!plan->request_semantics || !query->composite_steps)
+	if (!plan->request_semantics || (!query->composite_steps && query->grouping != GQL_GROUP_EXPLICIT))
 		return plan;
 
 	/* Keep tagged fields through the last comparison, then restore the
-	 * public JSONB result. The SQL row still follows the first branch. */
+	 * public JSONB result after grouping or the final set operation. */
 	foreach(cell, query->projections)
 		if (framed_constructor(lfirst(cell)))
 		{
@@ -54097,8 +54155,17 @@ gql_plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 	if (framed)
 	{
 		StringInfoData sql;
+		StringInfoData domains;
+		bool		grouped = !query->composite_steps;
 
 		initStringInfo(&sql);
+		initStringInfo(&domains);
+		if (grouped)
+		{
+			appendStringInfoString(&sql, "WITH group_rows");
+			emit_result_columns(&sql, list_length(query->projections));
+			appendStringInfo(&sql, " AS MATERIALIZED (%s) ", plan->sql);
+		}
 		appendStringInfoString(&sql, "SELECT ");
 		foreach(cell, query->projections)
 		{
@@ -54110,6 +54177,14 @@ gql_plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 				appendStringInfoString(&sql, ", ");
 			if (layout)
 			{
+				/* §16.15 GR1. Array equality preserves tags but does not
+				 * diagnose incomparable fields of different group keys. */
+				if (grouped)
+				{
+					if (domains.len)
+						appendStringInfoString(&domains, " AND ");
+					emit_frame_domains(&domains, layout, i + 1, "group_rows", false);
+				}
 				emit_framed_constructor(&sql, layout, psprintf("r.c%d", i + 1), NULL, NULL, false);
 				expr->type = JSONBOID;
 				expr->frame_projection = false;
@@ -54118,8 +54193,14 @@ gql_plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 			else
 				appendStringInfo(&sql, "r.c%d", i + 1);
 		}
-		appendStringInfo(&sql, " FROM (%s) AS r", plan->sql);
-		emit_result_columns(&sql, list_length(query->projections));
+		if (grouped)
+			appendStringInfo(&sql, " FROM group_rows AS r WHERE (SELECT %s FROM group_rows)", domains.data);
+		else
+		{
+			appendStringInfo(&sql, " FROM (%s) AS r", plan->sql);
+			emit_result_columns(&sql, list_length(query->projections));
+		}
+		pfree(domains.data);
 		plan->sql = sql.data;
 	}
 	return plan;

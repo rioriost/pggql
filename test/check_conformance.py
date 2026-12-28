@@ -2096,6 +2096,9 @@ class InventoryTests(unittest.TestCase):
         for key in ("20.9:GR5", "23.1:01G11"):
             self.assertIn("query_minimum/reference_distinct_counts", rules[key].tests.split(), key)
         self.assertEqual(rules["4.4.2:L1.1"].verdict, "partial")
+        for key in ("14.11:GR4", "22.11:GR1", "22.11:GR2", "22.12:GR2"):
+            for site in ("numeric_identity_parameters", "numeric_identity_frames"):
+                self.assertIn("query_type_resolution/" + site, rules[key].tests.split())
         self.assertEqual(rules["22.12:GR2"].verdict, "partial")
         for key in ("14.11:GR4", "22.12:GR2"):
             for probe in ("distinct_anonymous_rows", "distinct_dynamic_rows", "distinct_reference_rows"):
