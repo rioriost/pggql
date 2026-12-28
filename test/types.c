@@ -10975,7 +10975,7 @@ pg_gql_test_shared_filtered_exists_sites(PG_FUNCTION_ARGS)
 }
 
 /* §§19.4 SR 2–3 and 21.3 SR 23. Compare each lexical occurrence
- * with an independent child, including written RETURN TRUE aliases. */
+ * with an independent child, including aliases of written BOOL projections. */
 PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_shorthand_sites);
 
 Datum
@@ -10987,6 +10987,8 @@ pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
 	bool		stable = PG_GETARG_BOOL(3);
 	GqlGraphRef working;
 	GqlQuery   *query;
+	GqlQuery   *reference;
+	HTAB	   *parameters;
 	GqlExpr    *result;
 	List	   *occurrences;
 	List	   *controls;
@@ -10996,11 +10998,18 @@ pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
-	query = parse_test_request(source);
+	/* Use the same empty request dictionary for both plans. Otherwise a
+	 * session value is parsed as a parameter without a JSON input. */
+	parameters = gql_read_bound_parameters(construct_empty_array(gql_type_oid("parameter")), true);
+	query = parse_test_request_with_parameters(source, parameters);
 	result = linitial(query->projections);
 	occurrences = case_exists_occurrences(result);
 	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
-	controls = case_exists_occurrences(linitial(fixed_result_query("ctx25", independent)->projections));
+	reference = parse_test_request_with_parameters(independent, parameters);
+	VERIFY(gql_plan_query(reference, &working, NULL, false, false, false, false, false, false, NULL));
+	check_linear_sites(reference);
+	VERIFY(gql_returns_working_table(&reference->sites->composite));
+	controls = case_exists_occurrences(linitial(reference->projections));
 	VERIFY(list_length(occurrences) == 180 && list_length(controls) == 2);
 	VERIFY(((const GqlExpr *) linitial(occurrences))->exists_run);
 	VERIFY(result->compound->continues_conditional != stable);

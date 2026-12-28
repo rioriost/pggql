@@ -47619,8 +47619,9 @@ exists_occurrence_ambient_scope(const GqlExistsRun *run, const GqlQuery *child,
 
 /* §19.4 SR 2–3. Sharing a probe does not share its result name.
  * Rebuild each simple MATCH from its own bindings. Property maps
- * affect the witness, not the heading. A written RETURN TRUE still
- * needs its own explicit alias disjoint from the fixed input. */
+ * affect the witness, not the heading. Only shorthand supplies TRUE.
+ * A written RETURN can project either Boolean value, including one
+ * read from the session. Its alias must be disjoint from the fixed input. */
 static bool
 exists_witness_occurrence(const GqlExistsRun *run, const GqlQuery *child,
 						  const GqlQuery *representative)
@@ -47666,9 +47667,9 @@ exists_witness_occurrence(const GqlExistsRun *run, const GqlQuery *child,
 	if (item->kind != GQL_EXPR_COMPOUND || !item->compound ||
 		item->compound->kind != GQL_SCALAR_LITERAL || !item->compound->value.literal ||
 		!JsonbExtractScalar(&item->compound->value.literal->root, &truth) ||
-		truth.type != jbvBool || !truth.val.boolean)
+		truth.type != jbvBool)
 		return false;
-	return child->implicit_exists_result ? !item->alias :
+	return child->implicit_exists_result ? truth.val.boolean && !item->alias :
 		item->alias && !gql_closed_field_type(record, item->alias);
 }
 

@@ -5553,6 +5553,53 @@ BEGIN
             FROM gql.request(q) t(g1 boolean,"exists" boolean)),q;
 END $shared_exists_shorthand_sites$;
 
+-- §14.11 SR11 and §19.4 GR1. A returned FALSE still supplies a row.
+-- Check each shared child's own non-null BOOL field against an independent
+-- query, even if its branch is unselected or its parent input is empty.
+DO $shared_boolean_witness$
+DECLARE
+    f record;
+    setting text;
+    p record;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    FOR f IN SELECT * FROM (VALUES
+        (':N','TRUE','TRUE',false),(':N','FALSE','FALSE',false),
+        (':Missing','FALSE','FALSE',true),(':Missing','TRUE','TRUE',true),
+        (':N','TRUE','FALSE',false),(':N','FALSE','TRUE',false)
+    ) AS form(pattern,first_value,second_value,expected) LOOP
+        arms := format('WHEN EXISTS { MATCH (%s) RETURN %s AS a } THEN FALSE ' ||
+                       'WHEN EXISTS { MATCH (%s) RETURN %s AS b } THEN TRUE ',
+                       f.pattern,f.first_value,f.pattern,f.second_value);
+        FOR p IN SELECT * FROM (VALUES ('',1),('MATCH (:N) ',2),('MATCH (:Missing) ',0))
+            AS input(prefix,rows) LOOP
+            control := p.prefix||'RETURN CASE '||arms||'ELSE TRUE END AS v';
+            q := p.prefix||'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
+            ASSERT pg_temp.check_shared_exists_shorthand_sites(q,control,false,false),control;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=f.expected)=count(*)
+                    FROM gql.request(q) t(v boolean)),control;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=f.expected)=count(*)
+                    FROM gql.request(control) t(v boolean)),control;
+        END LOOP;
+    END LOOP;
+    -- Request lookup can supply the same Boolean carrier through the
+    -- session dictionary. The independent plan must see the same value.
+    arms := 'WHEN EXISTS { MATCH (:N) RETURN $witness AS a } THEN FALSE '
+            'WHEN EXISTS { MATCH (:N) RETURN $witness AS b } THEN TRUE ';
+    q := 'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+    control := 'RETURN CASE '||arms||'ELSE TRUE END AS v';
+    FOREACH setting IN ARRAY ARRAY['TRUE','FALSE'] LOOP
+        PERFORM gql.request('SESSION SET VALUE $witness = '||setting);
+        ASSERT pg_temp.check_shared_exists_shorthand_sites(q,control,false,false),setting;
+        ASSERT (SELECT NOT v FROM gql.request(q) t(v boolean)),setting;
+        ASSERT (SELECT NOT v FROM gql.request(control) t(v boolean)),setting;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET PARAMETER $witness');
+END $shared_boolean_witness$;
+
 -- §§19.4 SR 2–3 and 21.3 SR 23. Compare each shared occurrence
 -- with its own unshared declaration, even on an empty outer input.
 DO $witness_scope$
@@ -5573,7 +5620,11 @@ BEGIN
         ('EXISTS { MATCH (x:Witness70 {k:0}) RETURN TRUE AS a }',
          'EXISTS { MATCH (y:Witness70 {k:2}) RETURN TRUE AS b }',false,false),
         ('EXISTS { MATCH (:Witness70 {k:0}) RETURN TRUE AS `exists` }',
-         'EXISTS { MATCH (:Witness70 {k:2}) RETURN TRUE AS "exists" }',false,false)
+         'EXISTS { MATCH (:Witness70 {k:2}) RETURN TRUE AS "exists" }',false,false),
+        ('EXISTS { MATCH (x:Witness70 {k:0}) RETURN FALSE AS a }',
+         'EXISTS { MATCH (y:Witness70 {k:2}) RETURN FALSE AS b }',false,false),
+        ('EXISTS { MATCH (:Witness70 {k:0}) RETURN FALSE AS `exists` }',
+         'EXISTS { MATCH (:Witness70 {k:2}) RETURN FALSE AS "exists" }',false,false)
     ) AS f(first_test,second_test,graph_pattern,first_hit) LOOP
         arms := format('WHEN %s THEN FALSE WHEN %s THEN TRUE ',form.first_test,form.second_test);
         FOR p IN SELECT * FROM (VALUES ('MATCH (exists_probe_1:Witness70) ',2),
