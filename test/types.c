@@ -14404,7 +14404,7 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 		VERIFY((strcmp(expected, "UNKNOWN") == 0 || strcmp(expected, "BOOLEAN") == 0) && !type);
 		return true;
 	}
-	if (!strcmp(expected, "UNRESOLVED PRODUCT"))
+	if (!strcmp(expected, "UNRESOLVED PRODUCT") || !strcmp(expected, "UNRESOLVED SELECTOR"))
 	{
 		VERIFY(scalar && untyped_null_literal(scalar) && !type);
 		return true;
@@ -16075,7 +16075,7 @@ pg_gql_test_extremum_comparison(PG_FUNCTION_ARGS)
 	int			checked = 0;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
-	query = fixed_result_query("ctx25", source);
+	query = comparison_site_query("ctx25", source, PG_NARGS() == 3 ? PG_GETARG_ARRAYTYPE_P(2) : NULL);
 	VERIFY(list_length(query->projections) == 1);
 	item = linitial(query->projections);
 	VERIFY(item->kind == GQL_EXPR_COMPOUND && item->compound);
@@ -16107,6 +16107,14 @@ pg_gql_test_extremum_comparison(PG_FUNCTION_ARGS)
 			continue;
 		VERIFY(aggregate->unit_extremum && aggregate->type == JSONBOID && input->type == JSONBOID);
 		VERIFY(!input->compound->default_null_type);
+		/* With no saved declaration, a plain SQL NULL parameter
+		 * cannot supply a numeric target to the extremum. */
+		if (!*expected)
+		{
+			VERIFY(!input->compound->value.comparison_null_type);
+			checked++;
+			continue;
+		}
 		VERIFY(check_comparison_null_operand(input->compound, NULL, expected));
 		context = input->compound->value.comparison_null_type;
 		VERIFY(context && (gql_is_numeric_family(context->family) || context->family == GQL_TYPED_STRING));
@@ -16548,4 +16556,78 @@ pg_gql_test_comparison_parameter_sites(PG_FUNCTION_ARGS)
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_INT32(count);
+}
+
+/* §§20.9 SR 6, 8 and 20.21 SR 2. Check each operand in its own
+ * evaluation row. A sign preserves the aggregate's result declaration,
+ * which need not be the argument declaration (COUNT, SUM and AVG). */
+PG_FUNCTION_INFO_V1(pg_gql_test_signed_set_sites);
+
+Datum
+pg_gql_test_signed_set_sites(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *control = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	const char *fn = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	bool		distinct = PG_GETARG_BOOL(3);
+	const GqlQuery *query;
+	const GqlValueType *input;
+	const GqlValueType *output;
+	const GqlExpr *first;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query("ctx25", control);
+	input = gql_closed_field_type(query->sites->composite.result->element, "v");
+	check_numeric_site(input, text_to_cstring(PG_GETARG_TEXT_PP(4)), PG_GETARG_BOOL(5), PG_GETARG_INT32(6));
+	query = fixed_result_query("ctx25", source);
+	VERIFY(list_length(query->projections) == 3);
+	first = linitial(query->projections);
+	VERIFY(gql_is_vertical_aggregate(first) && first->operand && first->distinct == distinct);
+	VERIFY((!strcmp(fn, "COUNT") && first->aggregate == GQL_AGG_COUNT) ||
+		   (!strcmp(fn, "SUM") && first->aggregate == GQL_AGG_SUM) ||
+		   (!strcmp(fn, "AVG") && first->aggregate == GQL_AGG_AVG) ||
+		   (!strcmp(fn, "MIN") && first->aggregate == GQL_AGG_MIN) ||
+		   (!strcmp(fn, "MAX") && first->aggregate == GQL_AGG_MAX));
+	output = gql_closed_field_type(query->sites->composite.result->element, "v");
+	check_numeric_site(output, text_to_cstring(PG_GETARG_TEXT_PP(7)), PG_GETARG_BOOL(8), PG_GETARG_INT32(9));
+	foreach(cell, query->projections)
+	{
+		const GqlExpr *item = lfirst(cell);
+		const GqlExpr *aggregate = item;
+		GqlReturnItemSites sites = gql_ungrouped_item(query->sites, item);
+		const GqlValueType *operand;
+		const GqlValueType *primary;
+		const GqlValueType *factor;
+		const GqlValueType *field;
+		int			i = foreach_current_index(cell);
+
+		if (i)
+		{
+			const GqlScalarExpr *sign = item->compound;
+
+			VERIFY(item->kind == GQL_EXPR_COMPOUND && sign && !sign->right && !sign->arithmetic_steps);
+			VERIFY(sign->kind == (i == 1 ? GQL_SCALAR_ADD : GQL_SCALAR_SUBTRACT));
+			VERIFY(sign->left && sign->left->kind == GQL_SCALAR_REFERENCE);
+			aggregate = sign->left->reference;
+			VERIFY(aggregate && gql_is_vertical_aggregate(aggregate) && aggregate->operand);
+			VERIFY(aggregate->aggregate == first->aggregate && aggregate->distinct == distinct);
+		}
+		VERIFY(sites.row == &query->sites->return_row && sites.operand == &query->sites->aggregate_row);
+		VERIFY(gql_unit_child_input(sites.operand));
+		operand = gql_projection_site_type(aggregate->operand, sites.operand->record, false);
+		primary = gql_projection_site_type(aggregate, sites.row->record, true);
+		factor = gql_projection_site_type(item, sites.row->record, true);
+		field = gql_closed_field_type(query->sites->composite.result->element, item->alias);
+		check_set_operand_type(operand, input);
+		check_set_operand_type(primary, output);
+		check_set_operand_type(factor, output);
+		check_set_operand_type(field, output);
+		VERIFY(operand->nullable == input->nullable && primary->nullable == output->nullable &&
+			   factor->nullable == output->nullable && field->nullable == output->nullable);
+		VERIFY(!operand->deferred_exact_scale && !primary->deferred_exact_scale &&
+			   !factor->deferred_exact_scale && !field->deferred_exact_scale);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
 }

@@ -1621,6 +1621,24 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(rules[key].verdict, verdict, key)
         for key in ("20.8:SR6", "20.22:SR4"):
             self.assertEqual(rules[key].scope, "excluded", key)
+        for case, keys in (
+            ("reference_implicit_peers", (
+                "19.3:SR2", "19.3:GR2", "20.7:SR1", "20.7:SR2",
+                "20.7:SR5", "20.21:SR2", "21.2:SR67", "22.13:SR2")),
+            ("extremum_numeric_peers", (
+                "19.3:SR2", "19.3:GR2", "20.4:SR3", "20.9:SR6",
+                "20.9:SR8", "20.21:SR2", "21.2:SR67", "22.1:SR5",
+                "22.13:SR2")),
+            ("extremum_saved_peers", (
+                "20.4:SR3", "20.9:SR6", "20.9:SR8", "20.21:SR2",
+                "21.2:SR67", "22.1:SR5")),
+            ("signed_set_sites", (
+                "20.9:SR6", "20.9:SR7", "20.9:SR8", "20.21:SR2")),
+        ):
+            for key in keys:
+                self.assertIn(f"query_minimum/{case}", rules[key].tests.split(), key)
+                verdict = "pass" if key in ("19.3:GR2", "20.7:SR2", "20.9:SR7") else "partial"
+                self.assertEqual(rules[key].verdict, verdict, key)
         extrema = "query_minimum/reference_signed_extrema"
         for key in ("4.16.5.1:D9", "20.9:SR6", "20.9:SR8", "20.21:SR2"):
             self.assertIn(extrema, rules[key].tests.split(), key)

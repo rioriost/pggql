@@ -9149,6 +9149,84 @@ BEGIN
     END LOOP;
     ASSERT total=672,total;
 END $reference_peer_context$;
+
+-- §20.7 SR 1–2 (Cor.1), §21.2 SR 67. NULLIF compares its first
+-- occurrence of V1. The implicit ELSE is a separate result occurrence.
+DO $reference_implicit_peers$
+DECLARE
+    n gql.node_reference;
+    e gql.edge_reference;
+    args gql.parameter[];
+    attr text;
+    item record;
+    prefix text;
+    pred record;
+    q text;
+    term text;
+    got boolean[];
+    total int := 0;
+    conflicts int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'RefScale'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='RefScaleArc';
+    args := ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter,
+                  ROW('h',gql.pack_exact_scalar(round(1::numeric,16383)))::gql.parameter,
+                  ROW('p',gql.pack_exact_scalar(2.0000))::gql.parameter];
+    FOREACH attr IN ARRAY ARRAY['$n.x','$n.f','$n.absent','$e.x','$e.f','$e.absent'] LOOP
+      FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoRefScale) '] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('#','IV011'),('#/2','DECIMAL(132072,1000) | FLOAT64'),
+            ('#+$h','DECIMAL(147455,16383) | FLOAT64'),('#/2e0','FLOAT64'),
+            ('CASE WHEN TRUE THEN #/2 ELSE $e.x/2 END','DECIMAL(132072,1000) | FLOAT64'),
+            ('COALESCE(#/2,$e.x/2)','DECIMAL(132072,1000) | FLOAT64'),
+            ('-(COALESCE(#/2,$e.x/2))','DECIMAL(132072,1000) | FLOAT64')
+        ) s(pattern,domain) LOOP
+          term := replace(item.pattern,'#',attr);
+          FOR pred IN SELECT * FROM (VALUES
+              ('NULL = %s',1,NULL),('%s = (NULL)',1,NULL),
+              ('CASE NULL WHEN = %s THEN TRUE ELSE FALSE END',1,false),
+              ('CASE %s WHEN NULL THEN TRUE ELSE FALSE END',1,false),
+              ('CASE NULL WHEN = %s THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END',2,false),
+              ('CASE NULL WHEN = (NULL) THEN TRUE WHEN = %s THEN TRUE ELSE FALSE END',2,false),
+              ('NULLIF((NULL),%s) IS NULL',1,true),
+              ('NULLIF(%s,NULL) IS NULL',1,attr LIKE '%.absent' AND strpos(item.pattern,'COALESCE')=0)
+          ) t(pattern,sites,answer) LOOP
+            CONTINUE WHEN pred.pattern='CASE %s WHEN NULL THEN TRUE ELSE FALSE END' AND left(item.pattern,1) IN ('#','-') AND item.pattern!='#';
+            q := prefix||'RETURN '||format(pred.pattern,term)||' AS v';
+            ASSERT pg_temp.reference_peer('ctx25',q,item.domain,pred.sites,args),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            SELECT array_agg(v) INTO got FROM gql.request(q,args) t(v boolean);
+            ASSERT got IS NOT DISTINCT FROM CASE WHEN prefix='' THEN ARRAY[pred.answer] END,q;
+            total := total+1;
+          END LOOP;
+        END LOOP;
+
+        -- The selector and a separate WHEN NULL can share a declaration
+        -- only if all known peers agree. Neither a scale bound nor ID085
+        -- supplies a common declaration for conflicting comparisons.
+        FOR item IN SELECT * FROM (VALUES
+            ('#/2','$e.x/2','DECIMAL(132072,1000) | FLOAT64'),('#','$e.f','IV011'),
+            ('#/2','#+$h','UNRESOLVED SELECTOR'),('#','#+$h','UNRESOLVED SELECTOR'),
+            ('#+$h','#*$p','UNRESOLVED SELECTOR'),('#/2','1/2','UNRESOLVED SELECTOR'),
+            ('#/2','COALESCE(#/2,#*$p)','UNRESOLVED SELECTOR')
+        ) x(a,b,domain) LOOP
+          FOR pred IN SELECT * FROM (VALUES (item.a,item.b),(item.b,item.a)) t(a,b) LOOP
+            FOREACH term IN ARRAY ARRAY['WHEN = %s THEN TRUE WHEN = (NULL) THEN TRUE WHEN = %s',
+                                        'WHEN = %s, = %s THEN TRUE WHEN = (NULL)'] LOOP
+              q := prefix||'RETURN CASE NULL '||replace(format(term,pred.a,pred.b),'#',attr)||
+                   ' THEN TRUE ELSE FALSE END AS v';
+              ASSERT pg_temp.reference_peer('ctx25',q,item.domain,2,args),q;
+              ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+              SELECT array_agg(v) INTO got FROM gql.request(q,args) t(v boolean);
+              ASSERT got IS NOT DISTINCT FROM CASE WHEN prefix='' THEN ARRAY[false] END,q;
+              conflicts := conflicts+1;
+            END LOOP;
+          END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT total=624 AND conflicts=336,(total,conflicts);
+END $reference_implicit_peers$;
 DROP FUNCTION pg_temp.reference_peer(text,text,text,integer,gql.parameter[]);
 
 -- §20.7 SR 5 and §20.21 SR 1. A larger bound on either arm
@@ -9815,6 +9893,97 @@ BEGIN
     END LOOP;
     ASSERT n=9024 AND ordinary=6720;
 END $extremum_typed_peers$;
+
+CREATE FUNCTION pg_temp.extremum_comparison(text,text,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_extremum_comparison' LANGUAGE C STRICT;
+-- §§20.9 SR 6 and 8 c), 20.21 SR 2 and 21.2 SR 67. Both material
+-- and typed NULL parameters supply a declaration. A sign preserves
+-- INT32 while addition to an exact literal gives a general decimal.
+DO $extremum_numeric_peers$
+DECLARE
+    item record;
+    input record;
+    args gql.parameter[];
+    extreme text;
+    peer text;
+    declared text;
+    lhs boolean;
+    q text;
+    n int := 0;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        (gql.pack_exact_scalar(1.230),'DECIMAL(131075,3)'),
+        (gql.pack_null_parameter('numeric',3),'DECIMAL(131075,3)'),
+        (gql.pack_property_scalar(1::float8),'FLOAT64'),
+        (gql.pack_null_parameter('float8'),'FLOAT64'),
+        (gql.pack_property_scalar(1::int4),'INT32'),
+        (gql.pack_null_parameter('int4'),'INT32')
+    ) t(val,domain) LOOP
+        args := ARRAY[ROW('p',item.val)::gql.parameter];
+        FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+                ('MATCH (:SliceEmpty) ',0)) AS f(prefix,rows) LOOP
+            FOREACH extreme IN ARRAY ARRAY['MIN(NULL)','MAX((NULL))','-MIN(NULL)','+MAX((NULL))'] LOOP
+                FOREACH peer IN ARRAY ARRAY['$p','+$p','($p+0)'] LOOP
+                    declared := CASE WHEN peer='($p+0)' AND item.domain='INT32'
+                                     THEN 'DECIMAL(131072,0)' ELSE item.domain END;
+                    FOREACH lhs IN ARRAY ARRAY[true,false] LOOP
+                        q := input.prefix||'RETURN '||CASE WHEN lhs THEN extreme||' = '||peer
+                            ELSE peer||' = '||extreme END||' AS v';
+                        ASSERT pg_temp.extremum_comparison(q,declared,args),q;
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                           AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                        ASSERT (SELECT count(*)=input.rows AND count(v)=0
+                                FROM gql.request(q,args) t(v boolean)),q;
+                        n := n+1;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=432,n;
+END $extremum_numeric_peers$;
+
+-- IW006. A supplied SQL NULL has no frame. A declaration already
+-- present in the session can still determine the numeric peer.
+DO $extremum_saved_peers$
+DECLARE
+    item record;
+    args gql.parameter[];
+    prefix text;
+    term text;
+    q text;
+    step int;
+    n int := 0;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        (gql.pack_exact_scalar(1.230),'DECIMAL(131075,3)'),
+        (gql.pack_property_scalar(1::int4),'INT32')
+    ) t(seed,domain) LOOP
+        FOR step IN 0..4 LOOP
+            IF step=1 THEN
+                PERFORM gql.request('SESSION SET VALUE $savedNumericPeer = $seed',
+                                    ARRAY[ROW('seed',item.seed)::gql.parameter]);
+            ELSIF step=3 THEN
+                PERFORM gql.request('SESSION SET VALUE $savedNumericPeer = NULL');
+            END IF;
+            args := CASE WHEN step%2=0 THEN ARRAY[ROW('savedNumericPeer',NULL)::gql.parameter]
+                         ELSE ARRAY[]::gql.parameter[] END;
+            FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceEmpty) '] LOOP
+                FOREACH term IN ARRAY ARRAY['MIN(NULL) = $savedNumericPeer','$savedNumericPeer = MAX((NULL))',
+                                             '-MIN(NULL) = +$savedNumericPeer','+$savedNumericPeer = +MAX((NULL))'] LOOP
+                    q := prefix||'RETURN '||term||' AS v';
+                    ASSERT pg_temp.extremum_comparison(q,CASE WHEN step=0 THEN '' ELSE item.domain END,args),q;
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    ASSERT (SELECT count(*)=(prefix='')::integer AND count(v)=0
+                            FROM gql.request(q,args) t(v boolean)),q;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+        PERFORM gql.request('SESSION RESET PARAMETER $savedNumericPeer');
+    END LOOP;
+    ASSERT n=80,n;
+END $extremum_saved_peers$;
 
 -- §§19.3, 20.9 SR 8 c), 20.21 SR 2–3 and 21.2 SR 67.
 -- Look for a concrete numeric type across both operands before
@@ -11376,6 +11545,67 @@ BEGIN
         END LOOP;
     END LOOP;
 END $set_operand_types$;
+
+-- §§20.9 SR 6 and 8, 20.21 SR 2. Inspect the operand and primary
+-- independently of the numeric carrier chosen by the SQL caller.
+CREATE FUNCTION pg_temp.signed_set_sites(text,text,text,boolean,text,boolean,integer,text,boolean,integer)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_signed_set_sites' LANGUAGE C STRICT;
+DO $signed_set_sites$
+DECLARE
+    item record;
+    src record;
+    fn text;
+    quantifier text;
+    term text;
+    q text;
+    kind text;
+    nullable boolean;
+    places integer;
+    carrier text;
+    want numeric;
+    seen int;
+    matched int;
+    total int := 0;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('1','DECIMAL',false,0,1),('1e0','FLOAT64',false,10,1),
+        ('CHAR_LENGTH(''x'')','INT32',true,0,1),('CHARACTER_LENGTH(NULL)','INT32',true,0,NULL),
+        ('1/2','DECIMAL',true,1000,0.5),
+        ('CASE WHEN TRUE THEN 1/2 ELSE 1 END','DECIMAL',true,1000,0.5),
+        ('NULLIF(1,1)','DECIMAL',true,0,NULL),('1+(-NULL)','DECIMAL',true,0,NULL)
+    ) t(arg,kind,nullable,places,val) LOOP
+      FOR src IN SELECT * FROM (VALUES ('',1),('MATCH (:N) ',2),('MATCH (:Missing) ',0)) t(prefix,n) LOOP
+        FOREACH fn IN ARRAY ARRAY['COUNT','SUM','AVG','MIN','MAX'] LOOP
+          kind := CASE WHEN fn='COUNT' OR (fn='SUM' AND item.kind='INT32') THEN 'INT64'
+                       WHEN fn='AVG' AND item.kind!='FLOAT64' THEN 'DECIMAL' ELSE item.kind END;
+          nullable := CASE WHEN fn='COUNT' THEN false WHEN fn IN ('MIN','MAX') THEN item.nullable ELSE true END;
+          places := CASE WHEN fn='COUNT' THEN 0 WHEN fn='AVG' AND kind='DECIMAL' THEN item.places+19
+                         ELSE item.places END;
+          carrier := CASE kind WHEN 'FLOAT64' THEN 'double precision' WHEN 'INT64' THEN 'bigint'
+                          WHEN 'INT32' THEN 'integer' ELSE 'numeric' END;
+          want := CASE WHEN fn='COUNT' THEN (item.val IS NOT NULL)::integer ELSE item.val END;
+          FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+            term := fn||'('||quantifier||item.arg||')';
+            q := src.prefix||'RETURN '||term||' AS v, +'||term||' AS u, -'||term||' AS w';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.signed_set_sites(q,src.prefix||'RETURN '||item.arg||' AS v',fn,quantifier='DISTINCT ',
+                item.kind,item.nullable,item.places,kind,nullable,places),q;
+            EXECUTE format('SELECT count(*),count(*) FILTER (WHERE
+                    v::numeric IS NOT DISTINCT FROM $2 AND u::numeric IS NOT DISTINCT FROM $2
+                    AND w::numeric IS NOT DISTINCT FROM -$2
+                    AND scale(u::numeric) IS NOT DISTINCT FROM scale(v::numeric)
+                    AND scale(w::numeric) IS NOT DISTINCT FROM scale(v::numeric))
+                FROM gql.request($1) r(v %1$s,u %1$s,w %1$s)',carrier)
+                INTO seen,matched USING q,want;
+            ASSERT seen=src.n AND matched=seen,q;
+            total := total+1;
+          END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT total=360,total;
+END $signed_set_sites$;
+DROP FUNCTION pg_temp.signed_set_sites(text,text,text,boolean,text,boolean,integer,text,boolean,integer);
 
 -- §16.7 SR12 and §16.4 GR7–9. Form the fixed candidate before
 -- testing element conditions. pggql short-circuits a false conjunct

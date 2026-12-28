@@ -7397,11 +7397,13 @@ bound_reference_property(const GqlScalarExpr *expr)
 		expr->left->value.bound_reference && stored_scalar_property(expr);
 }
 
+static GqlValueType *comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr);
+
 /* §§20.9 SR 8 c), 20.21 SR 2 and 20.22 SR 4. A unit extremum,
- * sign or ABS preserves its input declaration. In an explicit
- * comparison, use a bound reference even without a named graph. */
+ * sign or ABS preserves its input declaration. In a comparison,
+ * use a bound reference even without a named graph. */
 static GqlValueType *
-explicit_comparison_peer(const GqlScalarExpr *expr)
+reference_comparison_peer(GqlBindings *bindings, const GqlScalarExpr *expr)
 {
 	const GqlScalarExpr *other;
 	GqlValueType *type;
@@ -7428,6 +7430,13 @@ explicit_comparison_peer(const GqlScalarExpr *expr)
 	}
 	if (bound_reference_property(expr))
 		return numeric ? NULL : gql_scalar_property_type();
+	/* A sign can enclose an open choice whose arms all supply a
+	 * declaration. Inspect only the primary reached below the sign. */
+	if (numeric && is_choice(expr) && scalar_is_open_value(expr))
+	{
+		type = comparison_context_type(bindings, expr);
+		return known_scalar_result(type) && numeric_alternatives(type) && !type->deferred_exact_scale ? type : NULL;
+	}
 	if (numeric && !scalar_is_open_value(expr))
 	{
 		const GqlScalarExpr *declared = comparison_declared_scalar(expr, NUMERIC_COMPARISON);
@@ -7549,7 +7558,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 		list_free(results);
 		return type;
 	}
-	return NULL;
+	return reference_comparison_peer(bindings, expr);
 }
 
 static void
@@ -7621,8 +7630,12 @@ resolve_extremum_peer(GqlScalarExpr *arg, const GqlExpr *aggregate,
 		peer = peer->left;
 	if (peer->kind == GQL_SCALAR_LITERAL)
 	{
-		if (peer->value.bound_parameter || peer->value.session_parameter ||
-			peer->comparison_reference_family)
+		/* A NULL parameter can have a declared numeric type from
+		 * its frame or a saved declaration. An untyped SQL NULL
+		 * supplies no independent declaration. */
+		if (peer->comparison_reference_family ||
+			((peer->value.bound_parameter || peer->value.session_parameter) &&
+			 (untyped_null_literal(peer) || !gql_is_numeric_family(type->family))))
 			return;
 	}
 	else if (peer->kind != GQL_SCALAR_CAST || !peer->explicit_cast)
@@ -8078,8 +8091,6 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 		 * still supply one. NULLIF's comparison is not its ELSE. */
 		type = untyped_nested_choice(peer) ? gql_null_static_type() :
 			comparison_context_type(bindings, peer);
-		if (!type && expr->kind == GQL_SCALAR_COMPARE && expr->left->kind != GQL_SCALAR_CASE_OPERAND)
-			type = explicit_comparison_peer(peer);
 		if (type)
 			literal->comparison_null_type = gql_type_variant(type, true);
 		return;
