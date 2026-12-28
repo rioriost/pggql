@@ -96,6 +96,9 @@ source,part,path,block
 20.9:SR7,b,479,query_minimum/result_sites
 20.9:SR8,c,479,query_minimum/result_sites
 20.9:SR8,d,479,query_minimum/result_sites
+20.9:SR7,b,479,query_minimum/aggregate_inheritance
+20.9:SR8,c,479,query_minimum/aggregate_inheritance
+20.9:SR8,d,479,query_minimum/aggregate_inheritance
 20.11:SR3,b,488,query_minimum/result_sites
 20.12:SR9,-,490,query_minimum/result_sites
 20.20:SR1,-,515,query_minimum/result_sites

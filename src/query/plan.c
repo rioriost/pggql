@@ -4955,6 +4955,20 @@ check_fixed_element_scalar_operand(const GqlQuery *query, const GqlBindings *bin
 		report_fixed_element_scalar_operand(query, type, operand->position);
 }
 
+/* §20.9 SR 6. COUNT and the extrema can consume graph-local IDs.
+ * Preserve the original reference family of a conditional argument.
+ * The evaluation row determines nullability later. An explicit GRAPH_ID
+ * has no element domain and must retain its own declaration. */
+static void
+remember_aggregate_reference(GqlExpr *operand, const GqlBinding *domain)
+{
+	if (operand->compound->request_semantics && conditional_operand(operand->compound))
+	{
+		operand->aggregate_binding_id = true;
+		operand->element_node = domain->node;
+	}
+}
+
 static void
 lower_fixed_reference_list(List *refs)
 {
@@ -10995,6 +11009,7 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 						expr->element_id_result = true;
 						expr->element_node = domain->node;
 					}
+					remember_aggregate_reference(operand, domain);
 					lower_fixed_reference_list(refs);
 					list_free(refs);
 					operand->type = graphid;
@@ -11036,9 +11051,17 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 				}
 				list_free(refs);
 			}
-			if (fixed_count &&
-				lower_fixed_conditional_element_ids(query, bindings, operand->compound, NULL, false))
-				operand->type = graphid;
+			if (fixed_count)
+			{
+				const GqlBinding *domain =
+					lower_fixed_conditional_element_ids(query, bindings, operand->compound, NULL, false);
+
+				if (domain)
+				{
+					operand->type = graphid;
+					remember_aggregate_reference(operand, domain);
+				}
+			}
 			else if (extremum && !query->is_select && can_stage_fixed_predicates(query) &&
 					 request_reference_diagnostics(query))
 			{
@@ -11091,7 +11114,7 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 
 				if (owner == NULL || find_entity(bindings, operand->variable) >= 0)
 				{
-					operand->counted_binding = true;
+					operand->aggregate_binding_id = true;
 					operand->kind = GQL_EXPR_GRAPH_ID;
 				}
 			}
@@ -52273,7 +52296,7 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	 * §20.9. COUNT of a singleton keeps its written argument
 	 * declaration. An explicit GRAPH_ID expression is a different value. */
 	if (row && expr->variable && (expr->kind == GQL_EXPR_VARIABLE ||
-								  (expr->kind == GQL_EXPR_GRAPH_ID && expr->counted_binding)))
+								  (expr->kind == GQL_EXPR_GRAPH_ID && expr->aggregate_binding_id)))
 	{
 		binding_type = gql_closed_field_type(row, expr->variable);
 		if (binding_type)
@@ -52321,6 +52344,13 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	{
 		GqlValueType *reference;
 
+		/* §§20.7 and 20.9. Use the same result arms and evaluation
+		 * row as a direct projection, even for a COUNT in a sort key. */
+		if (expr->aggregate_binding_id)
+		{
+			family = expr->element_node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+			return gql_value_type(family, !material_element_result(expr->compound, row, family));
+		}
 		/* A nested TABLE literal carries the descriptor of its row. The
 		 * projected field is the reference, not the referred-to record. */
 		if (expr->compound->object_family == GQL_TYPED_TABLE && expr->compound->declared_type &&

@@ -11960,6 +11960,143 @@ BEGIN
 END $signed_set_sites$;
 DROP FUNCTION pg_temp.signed_set_sites(text,text,text,boolean,text,boolean,integer,text,boolean,integer);
 
+CREATE FUNCTION pg_temp.check_aggregate_inheritance() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_aggregate_inheritance' LANGUAGE C;
+DO $aggregate_inheritance$
+BEGIN
+    ASSERT pg_temp.check_aggregate_inheritance();
+END $aggregate_inheritance$;
+DROP FUNCTION pg_temp.check_aggregate_inheritance();
+
+-- §§20.7 SR 5 and 20.9 SR 6. COUNT's material INT64 result does not
+-- expose whether its argument was declared as a node, an edge or ANY.
+BEGIN;
+CREATE FUNCTION pg_temp.reference_aggregate_sites(text,text,text,boolean,boolean,boolean,boolean,text)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_reference_aggregate_sites' LANGUAGE C STRICT;
+DO $reference_aggregate_sites$
+DECLARE
+    src record;
+    item record;
+    fn text;
+    actual bytea[];
+    expected bytea[];
+    quant text;
+    ordered boolean;
+    arg text;
+    op text;
+    q text;
+    control text;
+    flags text[];
+    n int := 0;
+    unflagged int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:CountNode),(:CountNode),
+        (:CountSrc)-[:CountEdge]->(:CountDst),(:CountSrc)-[:CountEdge]->(:CountDst)');
+    FOR src IN SELECT * FROM (VALUES
+        ('MATCH (n:CountNode)','n',false,false,2),
+        ('MATCH (n:NoCountNode)','n',false,false,0),
+        ('OPTIONAL MATCH (n:NoCountNode)','n',false,true,1),
+        ('MATCH ()-[e:CountEdge]->()','e',false,false,2),
+        ('MATCH ()-[e:NoCountEdge]->()','e',false,false,0),
+        ('OPTIONAL MATCH ()-[e:NoCountEdge]->()','e',false,true,1),
+        ('MATCH (n:CountNode) MATCH (z:CountNode)','n',true,false,4),
+        ('MATCH (n:CountNode) MATCH (z:NoCountNode)','n',true,false,0),
+        ('MATCH (n:CountNode) OPTIONAL MATCH (z:NoCountNode)','n',true,true,2),
+        ('MATCH ()-[e:CountEdge]->() MATCH ()-[z:CountEdge]->()','e',true,false,4),
+        ('MATCH ()-[e:CountEdge]->() MATCH ()-[z:NoCountEdge]->()','e',true,false,0),
+        ('MATCH ()-[e:CountEdge]->() OPTIONAL MATCH ()-[z:NoCountEdge]->()','e',true,true,2)
+    ) AS t(root,binding,paired,opt,rows) LOOP
+        -- With two bindings, OPTIONAL applies only to z. On a full
+        -- product exactly two of the four pairs have identical IDs.
+        FOR item IN SELECT * FROM (VALUES
+            (false,'@',src.opt,NOT src.opt,0),
+            (false,'CASE WHEN TRUE THEN @ ELSE @ END',src.opt,NOT src.opt,0),
+            (false,'CASE 1 WHEN 1 THEN @ ELSE @ END',src.opt,NOT src.opt,0),
+            (false,'COALESCE(@,@)',src.opt,NOT src.opt,0),
+            (false,'NULLIF(@,@)',true,false,0),
+            (false,'CASE WHEN TRUE THEN @ END',true,NOT src.opt,0),
+            (false,'COALESCE(@,NULL)',true,NOT src.opt,0),
+            (true,'@',false,true,0),
+            (true,'z',src.opt,NOT src.opt,0),
+            (true,'COALESCE(NULL,@)',true,true,0),
+            (true,'NULLIF(@,NULL)',true,true,0),
+            (true,'CASE WHEN FALSE THEN @ END',true,false,0),
+            (true,'CASE WHEN TRUE THEN @ ELSE z END',src.opt,true,0),
+            (true,'CASE 1 WHEN 2 THEN @ ELSE z END',src.opt,NOT src.opt,0),
+            (true,'COALESCE(@,z)',src.opt,true,0),
+            (true,'COALESCE(z,@)',src.opt,true,0),
+            (true,'NULLIF(@,z)',true,CASE WHEN src.opt THEN true END,0),
+            (true,'NULLIF(z,@)',true,CASE WHEN src.opt THEN false END,0),
+            (true,'CASE WHEN FALSE THEN NULL ELSE COALESCE(z,@) END',true,true,0),
+            (true,'COALESCE(NULLIF(@,z),@)',true,true,0),
+            (true,'GRAPH_ID(@)',true,true,1),
+            (true,'CASE WHEN TRUE THEN GRAPH_ID(@) ELSE GRAPH_ID(z) END',true,true,2)
+        ) AS t(paired,term,nullable,material,ids) WHERE t.paired=src.paired LOOP
+            arg := replace(item.term,'@',src.binding);
+            control := src.root||' RETURN '||arg||' AS v';
+            -- Each unit extremum returns the argument, including its
+            -- identity. Compare multisets so ordering is immaterial.
+            IF item.ids=0 THEN
+                IF src.binding='n' THEN
+                    SELECT array_agg(b ORDER BY b) INTO expected
+                    FROM (SELECT gql.property_scalar_send(v) AS b
+                          FROM gql.request(control) t(v gql.node_reference)) AS frames;
+                ELSE
+                    SELECT array_agg(b ORDER BY b) INTO expected
+                    FROM (SELECT gql.property_scalar_send(v) AS b
+                          FROM gql.request(control) t(v gql.edge_reference)) AS frames;
+                END IF;
+                ASSERT coalesce(cardinality(expected),0)=src.rows,control;
+            END IF;
+            FOREACH fn IN ARRAY ARRAY['count','min','max'] LOOP
+                FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                    op := fn||'('||quant||arg||')';
+                    FOREACH ordered IN ARRAY ARRAY[false,true] LOOP
+                        q := src.root||CASE WHEN ordered THEN ' ORDER BY '||op ELSE '' END||' RETURN '||op||' AS v';
+                        flags := CASE WHEN NOT src.paired THEN ARRAY['GA04']
+                                      WHEN src.opt THEN ARRAY[]::text[] ELSE ARRAY['GA04','GA04'] END;
+                        IF item.ids>0 THEN
+                            flags := flags||array_fill('PGGQL_GRAPH_ID'::text,ARRAY[item.ids*(1+ordered::int)]);
+                        END IF;
+                        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id)=flags
+                           AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25') ORDER BY feature_id)=flags,q;
+                        ASSERT pg_temp.reference_aggregate_sites(q,control,src.binding,item.nullable,
+                                   item.ids>0,quant='DISTINCT ',ordered,fn),q;
+                        IF fn='count' THEN
+                            ASSERT (SELECT count(*)=src.rows AND count(*) FILTER (WHERE v=1)=
+                                            CASE WHEN item.material IS NULL THEN src.rows/2
+                                                 WHEN item.material THEN src.rows ELSE 0 END
+                                        AND count(*) FILTER (WHERE v IN (0,1))=src.rows
+                                    FROM gql.request(q) t(v bigint)),q;
+                        ELSIF item.ids=1 THEN
+                            ASSERT (SELECT count(*)=src.rows AND count(v)=src.rows
+                                    FROM gql.request(q) t(v gql.graphid)),q;
+                        ELSIF item.ids=2 THEN
+                            ASSERT (SELECT count(*)=src.rows AND count(v)=src.rows
+                                    FROM gql.request(q) t(v jsonb)),q;
+                        ELSE
+                            IF src.binding='n' THEN
+                                SELECT array_agg(b ORDER BY b) INTO actual
+                                FROM (SELECT gql.property_scalar_send(v) AS b
+                                      FROM gql.request(q) t(v gql.node_reference)) AS frames;
+                            ELSE
+                                SELECT array_agg(b ORDER BY b) INTO actual
+                                FROM (SELECT gql.property_scalar_send(v) AS b
+                                      FROM gql.request(q) t(v gql.edge_reference)) AS frames;
+                            END IF;
+                            ASSERT actual IS NOT DISTINCT FROM expected,q;
+                        END IF;
+                        n := n+1;
+                        IF cardinality(flags)=0 THEN unflagged := unflagged+1; END IF;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=2376 AND unflagged=468,(n,unflagged);
+END $reference_aggregate_sites$;
+ROLLBACK;
+
 -- §16.7 SR12 and §16.4 GR7–9. Form the fixed candidate before
 -- testing element conditions. pggql short-circuits a false conjunct
 -- in written order and requires TRUE before testing the graph WHERE.

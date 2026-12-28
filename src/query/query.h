@@ -503,7 +503,7 @@ typedef struct GqlExpr
 	bool		has_horizontal_aggregate;	/* A compound scalar containing horizontal aggregates. */
 	bool		compiled_unit_set;	/* A set function used by a wide unit scalar program. */
 	bool		unit_sort_aggregate;	/* An input set function over a unit table. */
-	bool		counted_binding;	/* COUNT reads this variable as an ID. */
+	bool		aggregate_binding_id; /* Aggregate reads a reference as its local ID. */
 	bool		unit_extremum;	/* MIN or MAX over a unit table. */
 	bool		unit_numeric_reduction;	/* SUM or AVG over a unit table. */
 	bool		deferred_sort_key;	/* Evaluate this key after input qualification. */

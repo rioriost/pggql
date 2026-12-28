@@ -10637,7 +10637,7 @@ check_shared_unit_order(const GqlQuery *child, const GqlQuery *control, const Li
 
 			VERIFY(value->from_ambient && wanted->from_ambient && declared);
 			VERIFY(wanted->variable && !strcmp(value->variable, wanted->variable));
-			VERIFY(value->kind == wanted->kind && value->counted_binding == wanted->counted_binding);
+			VERIFY(value->kind == wanted->kind && value->aggregate_binding_id == wanted->aggregate_binding_id);
 			if (value->kind == GQL_EXPR_PROPERTY)
 			{
 				VERIFY(value->property && wanted->property && !strcmp(value->property, wanted->property));
@@ -10645,7 +10645,7 @@ check_shared_unit_order(const GqlQuery *child, const GqlQuery *control, const Li
 			}
 			else
 				VERIFY(value->kind == GQL_EXPR_ELEMENT || value->kind == GQL_EXPR_ELEMENT_REFERENCE ||
-					   value->counted_binding);
+					   value->aggregate_binding_id);
 			VERIFY(!gql_type_precedence(type, declared));
 			if (expr->kind == GQL_EXPR_AGGREGATE && expr->aggregate != GQL_AGG_COUNT)
 				VERIFY(!gql_type_precedence(field, declared));
@@ -16713,6 +16713,249 @@ pg_gql_test_case_extrema(PG_FUNCTION_ARGS)
 	}
 	VERIFY(extrema == PG_GETARG_INT32(2) && bare == PG_GETARG_INT32(3));
 	checked_result_field(query, "v", GQL_TYPED_BOOL, false, -1);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §§4.8.1 and 20.9. Replay only the grammar wrappers fused into an
+ * actual sort key or RETURN item. Input declaration and evaluation
+ * use different sites. COUNT(n) also tests the amended row against n
+ * in the original table, independently of its integer result. */
+static void
+check_aggregate_primary(const GqlExpr *expr, GqlAggregate fn, bool distinct,
+                        const GqlWorkingTypes *declared, const GqlWorkingTypes *row,
+                        const GqlWorkingTypes *operand, const GqlValueType *control,
+                        const GqlValueType *field)
+{
+	GqlStatementTypes primary = {.input = *declared};
+	GqlStatementTypes special = {0};
+	GqlStatementTypes aggregate = {0};
+
+	VERIFY(expr && gql_is_vertical_aggregate(expr) && expr->aggregate == fn);
+	VERIFY(expr->distinct == distinct && gql_unit_child_input(row));
+	/* 454 -> 455 -> 479. */
+	numeric_child(&primary, &special);
+	numeric_child(&special, &aggregate);
+	if (control)
+	{
+		GqlStatementTypes general = {0};
+		GqlStatementTypes value = {0};
+
+		/* 479 -> 480 -> 443. SR 6 uses the argument's declaration,
+		 * while GR 5 evaluates it on the per-row unit table. */
+		VERIFY(expr->operand && gql_unit_child_input(operand));
+		numeric_child(&aggregate, &general);
+		numeric_child(&general, &value);
+		VERIFY(gql_same_working_sites(&value.input, declared));
+		value.result = gql_projection_site_type(expr->operand, operand->record, false);
+		check_set_operand_type(value.result, control);
+		VERIFY(value.result->nullable == control->nullable);
+		if (control->family == GQL_TYPED_NODE)
+		{
+			const GqlValueType *binding = gql_closed_field_type(value.input.record, "n");
+
+			VERIFY(fn == GQL_AGG_COUNT && expr->operand->variable);
+			VERIFY(!strcmp(expr->operand->variable, "n"));
+			if (!binding)
+				binding = gql_closed_field_type(value.input.table->element, "n");
+			VERIFY(binding && binding == gql_closed_field_type(operand->record, "n"));
+			VERIFY(value.result == binding);
+		}
+	}
+	else
+		VERIFY(fn == GQL_AGG_COUNT && !expr->operand && operand == row);
+
+	/* SR 7 and SR 8 set 479's result. Only the two unary parents
+	 * inherit it. No outgoing working record or table is introduced. */
+	aggregate.result = gql_projection_site_type(expr, row->record, true);
+	VERIFY(aggregate.result && !gql_omitted_type(aggregate.result));
+	gql_default_output(&special, &aggregate, true);
+	VERIFY(special.result == aggregate.result && !special.output.record && !special.output.table);
+	gql_default_output(&primary, &special, true);
+	VERIFY(primary.result == special.result && !primary.output.record && !primary.output.table);
+	check_set_operand_type(primary.result, field);
+	VERIFY(primary.result->nullable == field->nullable);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_aggregate_inheritance);
+
+Datum
+pg_gql_test_aggregate_inheritance(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const char *const roots[] = {
+		"MATCH (:N)", "MATCH (:Missing)", "MATCH (n:N)", "OPTIONAL MATCH (n:Missing)"
+	};
+	static const struct
+	{
+		const char *term;
+		const char *name;
+		bool		nullable;
+		int			scale;
+	} args[] = {
+		{"*", NULL, false, 0}, {"1", "DECIMAL", false, 0},
+		{"1e0", "FLOAT64", false, 10}, {"1/2", "DECIMAL", true, 1000},
+		{"CHAR_LENGTH('x')", "INT32", true, 0}, {"n", "NODE", false, 0}
+	};
+	static const char *const quantifiers[] = {"", "ALL ", "DISTINCT "};
+	static const GqlAggregate functions[] = {
+		GQL_AGG_COUNT, GQL_AGG_SUM, GQL_AGG_AVG, GQL_AGG_MIN, GQL_AGG_MAX
+	};
+	int			count = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int i = 0; i < lengthof(roots); i++)
+		for (int j = 0; j < lengthof(args); j++)
+		{
+			const GqlValueType *control = NULL;
+			bool		star = j == 0;
+			bool		node = !strcmp(args[j].term, "n");
+
+			if (node && i < 2)
+				continue;
+			if (!star)
+			{
+				const GqlQuery *q = fixed_result_query("ctx25",
+					psprintf("%s RETURN %s AS v", roots[i], args[j].term));
+
+				control = gql_closed_field_type(checked_return_row(q), "v");
+				if (node)
+					VERIFY(control && control->family == GQL_TYPED_NODE && control->nullable == (i == 3));
+				else
+					check_numeric_site(control, args[j].name, args[j].nullable, args[j].scale);
+			}
+			for (int k = 0; k < lengthof(functions); k++)
+				for (int l = 0; l < lengthof(quantifiers); l++)
+				{
+					GqlAggregate fn = functions[k];
+					const char *type = args[j].name;
+					int			scale = args[j].scale;
+					bool		nullable = args[j].nullable;
+					char	   *call;
+					const GqlQuery *q;
+					const GqlPageSites *page;
+					const GqlOrderKey *key;
+					const GqlExpr *expr;
+					const GqlValueType *field;
+					GqlReturnItemSites item;
+
+					if ((star && l) || ((star || node) && fn != GQL_AGG_COUNT))
+						continue;
+					call = psprintf("%s(%s%s)", gql_aggregate_name(fn), quantifiers[l], args[j].term);
+					q = fixed_result_query("ctx25", psprintf("%s ORDER BY %s RETURN %s AS v", roots[i], call, call));
+					VERIFY(list_length(q->input_page.order_by) == 1 && list_length(q->projections) == 1);
+					page = check_bound_page(&q->input_page, q->input_page.order_by, i >= 2, 0, false);
+					key = linitial(q->input_page.order_by);
+					expr = linitial(q->projections);
+					item = gql_ungrouped_item(q->sites, expr);
+					field = gql_closed_field_type(checked_return_row(q), "v");
+					VERIFY(item.declared->ordered && item.declared->table == page->order_result);
+					VERIFY(!item.declared->record->fields && !page->key.ordered);
+					VERIFY(!gql_type_precedence(page->key.record, item.row->record));
+					VERIFY(item.operand == (star ? item.row : &q->sites->aggregate_row));
+					if (fn == GQL_AGG_COUNT)
+					{
+						type = "INT64";
+						scale = 0;
+						nullable = false;
+					}
+					else if (fn == GQL_AGG_SUM || fn == GQL_AGG_AVG)
+					{
+						nullable = true;
+						if (fn == GQL_AGG_AVG && strcmp(type, "FLOAT64"))
+						{
+							type = "DECIMAL";
+							scale += 19;
+						}
+						else if (!strcmp(type, "INT32"))
+							type = "INT64";
+					}
+					check_numeric_site(field, type, nullable, scale);
+					check_aggregate_primary(key->expr, fn, l == 2, &page->key, &page->key,
+											&page->key, control, field);
+					check_aggregate_primary(expr, fn, l == 2, item.declared, item.row,
+											item.operand, control, field);
+					count++;
+				}
+		}
+	VERIFY(count == 250);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §20.9 SR 6. A conditional used by an aggregate may have been lowered to
+ * graph-local IDs. Its argument must still agree with the independently
+ * projected expression, including when ORDER BY evaluates it first. */
+PG_FUNCTION_INFO_V1(pg_gql_test_reference_aggregate_sites);
+
+Datum
+pg_gql_test_reference_aggregate_sites(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *control = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	const char *binding = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	bool		nullable = PG_GETARG_BOOL(3);
+	bool		explicit_id = PG_GETARG_BOOL(4);
+	bool		distinct = PG_GETARG_BOOL(5);
+	bool		ordered = PG_GETARG_BOOL(6);
+	const char *fn = text_to_cstring(PG_GETARG_TEXT_PP(7));
+	bool		counting = !strcmp(fn, "count");
+	uint32		family = !strcmp(binding, "n") ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+	const GqlQuery *q;
+	const GqlValueType *direct;
+	const GqlValueType *projected;
+	const GqlExpr *item;
+	GqlReturnItemSites sites;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	q = fixed_result_query("ctx25", control);
+	VERIFY(list_length(q->projections) == 1);
+	direct = gql_closed_field_type(checked_return_row(q), "v");
+	projected = gql_projection_site_type(linitial(q->projections), q->sites->return_row.record, true);
+	VERIFY(direct && direct->family == (explicit_id ? GQL_TYPED_ANY : family));
+	VERIFY(direct->nullable == nullable && direct->open && !direct->members);
+	VERIFY(projected && projected->nullable == nullable && !gql_type_precedence(projected, direct));
+
+	q = fixed_result_query("ctx25", source);
+	VERIFY(list_length(q->projections) == 1 && list_length(q->input_page.order_by) == (ordered ? 1 : 0));
+	item = linitial(q->projections);
+	sites = gql_ungrouped_item(q->sites, item);
+	VERIFY(sites.operand == &q->sites->aggregate_row && sites.declared->ordered == ordered);
+	projected = gql_closed_field_type(checked_return_row(q), "v");
+	if (counting)
+		check_numeric_site(projected, "INT64", false, 0);
+	else
+		VERIFY(projected && projected->nullable == nullable && !gql_type_precedence(projected, direct));
+	for (int i = 0; i <= (int) ordered; i++)
+	{
+		const GqlExpr *aggregate = item;
+		const GqlWorkingTypes *row = sites.operand;
+		const GqlValueType *declared;
+		const GqlValueType *arg;
+
+		if (i)
+		{
+			const GqlOrderKey *key = linitial(q->input_page.order_by);
+
+			VERIFY(key->sites && key->expr);
+			row = &key->sites->key;
+			aggregate = key->expr;
+		}
+		VERIFY(gql_unit_child_input(row));
+		declared = gql_closed_field_type(row->record, binding);
+		VERIFY(declared && declared->family == family);
+		VERIFY(gql_is_vertical_aggregate(aggregate) && !strcmp(gql_aggregate_name(aggregate->aggregate), fn));
+		VERIFY(aggregate->operand && aggregate->distinct == distinct);
+		if (counting || explicit_id)
+			VERIFY(aggregate->operand->aggregate_binding_id == !explicit_id);
+		projected = gql_projection_site_type(aggregate, row->record, true);
+		if (counting)
+			check_numeric_site(projected, "INT64", false, 0);
+		else
+			VERIFY(projected && projected->nullable == nullable && !gql_type_precedence(projected, direct));
+		arg = gql_projection_site_type(aggregate->operand, row->record, false);
+		VERIFY(arg && arg->family == direct->family && arg->nullable == nullable);
+		VERIFY(arg->open == direct->open && !arg->members && !gql_type_precedence(arg, direct));
+	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

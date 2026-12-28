@@ -1263,12 +1263,14 @@ class InventoryTests(unittest.TestCase):
         iso.evidence(rules)
         declarations = iso.site_overrides(rules)
         probes = list(iso.site_probes(rules, declarations))
-        self.assertEqual(len(probes), 115)
+        self.assertEqual(len(probes), 118)
         self.assertFalse(any(hit for _, _, hit in probes))
         self.assertEqual(len({probe.partition("=")[0] for _, probe, _ in probes}), 91)
         row = dict(source="14.1:SR2", part="-", path="96", block="output_sites")
         for bad in ([], [row, row], [dict(row, part="a")], [dict(row, path="101")],
                     [dict(row, block="return_rows")], [dict(row, block="table_rows")],
+                    [dict(row, source="20.9:SR6", path="479/480/443",
+                          block="query_minimum/aggregate_inheritance")],
                     [dict(row, block="query_binding_tables/output_sites")],
                     [dict(row, block="query_minimum/../output_sites")]):
             with self.subTest(rows=bad), self.assertRaises(ValueError):
@@ -1291,8 +1293,9 @@ class InventoryTests(unittest.TestCase):
                           "21.2:BNF631", "21.2:BNF632", "21.2:BNF665", "21.2:BNF677",
                           "21.2:BNF701"})
         self.assertEqual(set(sites["20.9:BNF479"]["probes"].split()),
-                         {f"20.9:{part}@479=query_minimum/result_sites"
-                          for part in ("SR7/b", "SR8/c", "SR8/d")})
+                         {f"20.9:{part}@479=query_minimum/{block}"
+                          for part in ("SR7/b", "SR8/c", "SR8/d")
+                          for block in ("result_sites", "aggregate_inheritance")})
         self.assertEqual(set(sites["9.1:BNF32"]["probes"].split()),
                          {"9.1:SR2/-@32=query_binding_tables/working_types",
                           "14.3:SR3/-@101/107/32=query_minimum/linear_sites",
@@ -1357,7 +1360,7 @@ class InventoryTests(unittest.TestCase):
         iso.evidence(rules)
         declarations = iso.site_overrides(rules)
         defaults = list(iso.site_defaults(rules, declarations))
-        self.assertEqual(len(defaults), 106)
+        self.assertEqual(len(defaults), 112)
         for block, edges in (("sort_inheritance", {"280/281", "281/282", "281/788", "282/284", "283/451"}),
                              ("return_inheritance", {"129/483", "129/786", "130/788", "131/132", "132/706",
                                                      "706/709", "706/711", "711/634", "711/635"})):
@@ -1372,6 +1375,14 @@ class InventoryTests(unittest.TestCase):
                           if link.endswith("=query_minimum/common_value_sites")},
                          {(str(target), direction, f"{a}/{b}") for a, b in pairs
                           for target, direction in ((b, "input"), (a, "output"))})
+        # Only the unary wrappers inherit the aggregate result. The general
+        # set function and its argument still inherit both incoming sites.
+        self.assertEqual({(target, direction, link.partition("=")[0])
+                          for target, direction, link, _ in defaults
+                          if link.endswith("=query_minimum/aggregate_inheritance")},
+                         {("455", "input", "454/455"), ("454", "output", "454/455"),
+                          ("479", "input", "455/479"), ("455", "output", "455/479"),
+                          ("480", "input", "479/480"), ("443", "input", "480/443")})
         unary = {(552, 553), (553, 554), (553, 555), (555, 452), (555, 559), (559, 561)}
         inputs = unary | {(554, 553), (554, 555), (561, 553)}
         self.assertEqual({(target, direction, link.partition("=")[0])
@@ -1422,7 +1433,8 @@ class InventoryTests(unittest.TestCase):
                           "19.1:BNF417", "19.2:BNF418", "19.5:BNF424", "20.20:BNF520",
                           "20.1:BNF451", "20.1:BNF443", "20.20:BNF515",
                           "20.1:BNF444", "20.1:BNF445", "20.1:BNF448", "20.1:BNF449",
-                          "20.2:BNF452", "20.2:BNF454", "20.12:BNF490",
+                          "20.2:BNF452", "20.2:BNF454", "20.2:BNF455",
+                          "20.9:BNF479", "20.9:BNF480", "20.12:BNF490",
                           "20.21:BNF523", "20.21:BNF524", "20.21:BNF525", "20.21:BNF526",
                           "20.22:BNF527", "20.22:BNF528", "20.22:BNF531",
                           "20.23:BNF552", "20.23:BNF553", "20.23:BNF554",
@@ -1447,12 +1459,16 @@ class InventoryTests(unittest.TestCase):
         sites = {s["key"]: s for s in iso.site_review(rules)}
         self.assertEqual(sites["19.2:BNF418"]["inheritance_runtime"], "unverified")
         self.assertEqual(sites["19.1:BNF417"]["inheritance_runtime"], "sampled")
+        self.assertEqual(sites["20.2:BNF455"]["inheritance_runtime"], "sampled")
         rules["4.8.1:D10"].observed = True
-        for n in (6, 8):
+        for n in (6, 8, 9):
             rules[f"4.8.1:D{n}"].observed = False
             checks = {r["key"]: r for r in iso.site_review(rules)}
             self.assertEqual(checks["20.1:BNF443"]["inheritance_runtime"], "unverified")
-            self.assertEqual(checks["14.2:BNF100"]["inheritance_runtime"], "sampled")
+            self.assertEqual(checks["20.2:BNF455"]["inheritance_runtime"], "unverified")
+            self.assertEqual(checks["20.9:BNF479"]["inheritance_runtime"], "sampled")
+            self.assertEqual(checks["14.2:BNF100"]["inheritance_runtime"],
+                             "unverified" if n == 9 else "sampled")
             rules[f"4.8.1:D{n}"].observed = True
         rules["4.8.1:D7"].observed = False
         sites = {s["key"]: s for s in iso.site_review(rules)}
@@ -1483,6 +1499,11 @@ class InventoryTests(unittest.TestCase):
         self.assertNotIn("c.ii@", targets["14.10:BNF127"]["ot"])
         self.assertEqual(len(targets["19.1:BNF417"]["ir"].split()), 5)
         self.assertEqual(len(targets["20.1:BNF443"]["it"].split()), 4)
+        # SR6 reads the operand declaration without setting any slot.
+        argument = targets["20.1:BNF443"]
+        self.assertIn("derive:20.9:SR6/-@479/480/443", argument["related"].split())
+        self.assertEqual(argument["result"], "")
+        self.assertIn("query_minimum/aggregate_inheritance", rules["20.9:SR6"].tests.split())
         self.assertIn("rewrite:19.4:SR2", targets["19.4:BNF423"]["related"])
         ref = targets["20.1:BNF448"]
         self.assertEqual(ref["output_review"], "review-unary")
@@ -1494,7 +1515,7 @@ class InventoryTests(unittest.TestCase):
         iso.evidence(rules)
         rows = iso.site_overrides(rules)
         self.assertEqual(Counter(row["kind"] for row in rows),
-                         dict(set=51, case=40, require=7, rewrite=10, derive=3))
+                         dict(set=51, case=40, require=7, rewrite=10, derive=4))
         for change in (dict(source="6:SR999"), dict(source="6:BNF1"), dict(path="3"),
                        dict(path="1/3/2"), dict(path="32"), dict(slots="ir ir"),
                        dict(slots="it or"), dict(slots="-"), dict(applies=""),

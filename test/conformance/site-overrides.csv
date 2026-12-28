@@ -84,6 +84,7 @@ source,part,path,kind,slots,applies,next_check
 20.7:SR1,b-d,463/464,rewrite,-,abbreviation,Follow the effective CASE through the result arms
 20.7:SR2,e,465/466,rewrite,-,simple case,Trace the effective searched conditions
 20.7:SR5,-,465,set,result,case specification,Trace the combined result through each conditional form
+20.9:SR6,-,479/480/443,derive,-,argument of a general set function,Compare the argument declaration with a separate projection before considering the aggregate result
 20.9:SR7,b,479,case,result,count star,Compare the scale and materiality with COUNT of an expression
 20.9:SR8,c,479,case,result,extremum,Trace the operand type through the row site
 20.9:SR8,d,479,case,result,sum or average,Check exact and approximate operands separately

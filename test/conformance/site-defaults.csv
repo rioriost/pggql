@@ -50,6 +50,12 @@ outer,inner,direction,absent,block,review
 452,454,output,or ot,query_minimum/common_value_sites,The unparenthesized primary declaration propagates without an outgoing record or table
 454,490,input,-,query_minimum/common_value_sites,The binding variable expression inherits the amended key record with its table
 454,490,output,or ot,query_minimum/common_value_sites,The binding variable declaration propagates without an outgoing record or table
+454,455,input,-,query_minimum/aggregate_inheritance,The special primary inherits the key or ungrouped RETURN input before row evaluation
+454,455,output,or ot,query_minimum/aggregate_inheritance,The nonparenthesized primary inherits the result of the special primary with neither outgoing working site
+455,479,input,-,query_minimum/aggregate_inheritance,The aggregate inherits the declared input of the special primary even for COUNT star
+455,479,output,or ot,query_minimum/aggregate_inheritance,The special primary preserves the aggregate result including nullability and omits both outgoing working sites
+479,480,input,-,query_minimum/aggregate_inheritance,The general set function inherits the aggregate input before the operand is evaluated
+480,443,input,-,query_minimum/aggregate_inheritance,The argument receives the declared inputs of the general set function independently of the per-row evaluation sites
 552,553,input,-,query_minimum/string_sites,The character expression inherits the sort unit or the ordered RETURN input
 552,553,output,or ot,query_minimum/string_sites,The character expression supplies the STRING declaration and neither working output
 553,554,input,-,query_minimum/string_sites,The concatenation inherits the sort unit or the ordered RETURN input
