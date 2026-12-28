@@ -1,3 +1,102 @@
+<a id="p1-null580"></a>
+## P1　正確数の中間値と単位集約・EXISTS（2026-12-29 JST）
+
+`codex/p1-plan-470e17a` の `33c22ef` から継続した。ローカル main は `470e17a`。
+検証候補 `0a3e67eef84cdf37dadb9d2e3d924495b751b994`（tree `4dd139384f839159e440aef68a862e5cf5b80fd9`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-null580/0a3e67e/open.csv)を参照。
+[整数 CAST](HANDOFF.md#p1-int78)と[数値リテラルの診断](HANDOFF.md#p1-order335)も再検査した。
+
+[整数の対照](.local-work/p0/p1-null580/0a3e67e/integer-casts.log)は各版で値 256 件、
+範囲外の診断 136 件、直接式と NEXT の比較 120 組が一致した。§4.16.5.1 D8 は合格を維持した。
+`7514c59` で修正した MATCH の INT（INT32）・INT64 の尺度 0 を符号・ABS・MIN・MAX と NEXT で再確認した。
+§4.16.5.1 D9 と §20.21 SR2 は部分のままである。
+
+### §4.16.5.1 D9 と §4.16.5.2 D19
+
+- [判定根拠](docs/iso_24_2_ja.md)と[台帳差分](.local-work/p0/p1-null580/0a3e67e/bookworm/delta.json)。
+  8 規則の根拠と試験を更新した。宣言尺度、選択した実値に必要な桁数、SQL 出力時の上限を分ける。
+- [回帰](test/sql/query_minimum.sql)で未選択枝を計算式にした 528 件と、小数を選ぶ 600 件を調べた。
+  後者は 360 件を正確に出力し、有効な小数桁が 16,383 を超えた 240 件は出力時に 22003。
+  直接式 120 件は GQL 内で比較と差の計算ができる。整数を選ぶ 900 件は INT・INT64 への変換、
+  符号・ABS・MIN・MAX と NEXT の前後を含む。両方の flag が空の 150 件と任意機能の対照を区別した。
+- [プランナ](src/query/plan.c)は閉じた正確数の算術式全体を検査し、単位集約から比較へ広い中間値を渡す。
+  異なる尺度の選択式を含む 320 件で、OPTIONAL の行に依存しない式も検査した。
+  §19.4 では行数だけを使う子の式を評価し、SQL 型と NULL 状態を保つ。DISTINCT と直接の列整列は
+  行に依存しない場合に限定し、計算した整列キーには実値を渡す。90 件と GQ14 の 3 件を検査した。
+- 開放属性を使う 64 件で、積の尺度の上限 32,766 と、先に 2 で割る場合の確定尺度 17,383 を区別した。
+  [配布モジュールの観察](.local-work/p0/p1-null582/README.md)と[比較結果](.local-work/p0/p1-null582/check.log)。
+  [修正前](.local-work/p0/p1-null571/18/aggs.log)の早すぎる 22003 が集約比較 520 件中 160 件と
+  子の 288 件中 63 件で解消した。式の整列キー 144 件、NULL・警告など 240 件と既存の 504 件も照合した。
+  差分の確認に使った過去の結果や、未対応の式を含む観察は合格に算入しない。
+
+### 次の候補　§19.5 GR2～3 と §20.21 GR5
+
+[整数の対照](.local-work/p0/p1-null583/README.md)と[再現 SQL](.local-work/p0/p1-null583/par.sql)。
+尺度 16,383 の正確数と整数引数の半分を掛けた結果は、単位 MIN・MAX・SUM・AVG の直後に比較できる。
+同じ式の IS NULL と IS NOT NULL は任意機能なしの 48 件で判定前に 22003。
+[選択式等の対照](.local-work/p0/p1-null583/nul.sql)でも 120 件で再現した。
+NULL 述語が結果を受け取った後の真理値と、受け取る前の算術の誤りを区別する。
+[PG18 の試作](.local-work/p0/p1-null584/README.md)と[差分](.local-work/p0/p1-null584/source.patch)は未採用。
+直接の述語で改善した範囲を再点検し、警告、空入力、ゼロ除算も含めて回帰を追加する。
+[明示 CAST](.local-work/p0/p1-null583/casts.sql)と NEXT を使った任意機能の例は別に扱う。
+
+次いで [開放属性の積](.local-work/p0/p1-null582/open.sql)を調べる。両版で 720 件中、整数属性を使った
+32 件が比較や NULL 判定などの前に 22003。リテラルの 1 とノード・辺の属性にある 1 を比較し、
+§4.14.4.3 L1.6 と §20.21 GR1・4～6 に照らして正確数成分の表現範囲、近似数のアンダーフロー、
+欠落値、非数値の 22G03 と未評価の枝を区別する。D9・D19 と §20.21 SR2 は部分のまま。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-null580/0a3e67e/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 704 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-null580/0a3e67e/icu329.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-null580/0a3e67e/verify-aux.log)各版 246 本、
+[クラスターごとの入力照合](.local-work/p0/p1-null580/0a3e67e/groups329.log)、[追加の数値試験](.local-work/p0/p1-null580/0a3e67e/scales.log)と[丸めの対照](.local-work/p0/p1-null580/0a3e67e/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-null580/0a3e67e/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 8 ファイル 397 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,209 / 1,326 | 117 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,205 / 1,326 | 117 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-null580/0a3e67e/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,208、部分 117、未検証 0。追加対照は合格 1,204、部分 117、未検証 4。
+共有 ICU 72 の未検証は §24.2 の Unicode 版、UTS #10、UAX #15、UAX #31。
+追加の 1 件は §23.1 D9。今回の判定変更はない。
+
+[部分 117 件](.local-work/p0/p1-null580/0a3e67e/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,199・部分 115。[807 方向](.local-work/p0/p1-null580/0a3e67e/routes.log)は
+標本 150、明示指定 27、要審査 630。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-null580/0a3e67e/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 75 件](.local-work/p0/p1-null580/0a3e67e/audits.log)、
+[抽出した C コード](.local-work/p0/p1-null580/0a3e67e/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-null580/0a3e67e/storage.log)も通過した。
+[Lean の SQL 対照](.local-work/p0/p1-null580/0a3e67e/lean-range329.log)は各版 5,142 ブロック、
+5,157 比較と CAST の診断 18 組、要求の診断 19 組が一致した。
+[Lean と各版の型比較](.local-work/p0/p1-null580/0a3e67e/type329.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-null580/finish.sh)で照合後に展開コピー 704 ファイルと
+アーカイブ・パッケージ 9 点の計 409.3 MiB を削除した。
+[削除記録](.local-work/p0/p1-null580/0a3e67e/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+追加 SQL は [コンテナを共用](.local-work/p0/p1-null580/batches214.py)した。SQL ごとにクラスターを初期化し、配布モジュールと入力を照合した。
+[補助照合](.local-work/p0/p1-null580/verify157.py)は同じトランザクションに追加された
+2 ブロックも名前と SHA-256 で確認するように更新し、両版で再実行した。
+[セッション検査](.local-work/p0/p1-null580/verify122.py)は全構成の TAP ログ保存後に再実行した。
+試作の中間生成物 217.7 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。libpq の出力先は候補ディレクトリ内の `wire127.log`。
+各版 7,148 件を照合した。終了処理の前に
+[内部キー](.local-work/p0/p1-null580/storage71.sh)、[配布物](.local-work/p0/p1-null580/supplement69.sh)、
+[型比較](.local-work/p0/p1-null580/type119.sh)、[libpq](.local-work/p0/p1-null580/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-null580/client133.sh)、[単位 AVG](.local-work/p0/p1-null580/client135.sh)、[広い尺度](.local-work/p0/p1-null580/client139.sh)、[集約の中間値](.local-work/p0/p1-null580/client140.sh)、[極値と BOOL](.local-work/p0/p1-null580/client144.sh)、[論理式と診断](.local-work/p0/p1-null580/client147.sh)、[積と比較位置](.local-work/p0/p1-null580/client151.sh)、[単位極値](.local-work/p0/p1-null580/client154.sh)、[投影と変換](.local-work/p0/p1-null580/client157.sh)、[グループ集約](.local-work/p0/p1-null580/client159.sh)、[極値と比較相手](.local-work/p0/p1-null580/client164.sh)、[長さと単位極値](.local-work/p0/p1-null580/client169.sh)、[独立した算術式](.local-work/p0/p1-null580/client174.sh)、[極値を含む比較](.local-work/p0/p1-null580/client181.sh)、[積と集約](.local-work/p0/p1-null580/client186.sh)、[固定の加減算](.local-work/p0/p1-null580/client192.sh)、[格納尺度の上限](.local-work/p0/p1-null580/client197.sh)、[参照プロパティ](.local-work/p0/p1-null580/client201.sh)、[行数の検査](.local-work/p0/p1-null580/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-null580/count206.sh)、[参照の診断](.local-work/p0/p1-null580/client214.sh)、[分離水準](.local-work/p0/p1-null580/client218.sh)、[取引回復](.local-work/p0/p1-null580/client222.sh)、[接続の分離](.local-work/p0/p1-null580/client228.sh)、[参照と重複排除](.local-work/p0/p1-null580/client233.sh)、[要求引数の型族](.local-work/p0/p1-null580/client238.sh)、[要求引数の宣言](.local-work/p0/p1-null580/client245.sh)、[数値の極値と要求引数](.local-work/p0/p1-null580/client250.sh)、[閉じた部分式と尺度](.local-work/p0/p1-null580/client256.sh)、[加減算の積と計画共有](.local-work/p0/p1-null580/client262.sh)、[符号と選択式](.local-work/p0/p1-null580/client270.sh)、[NULLIF の暗黙比較](.local-work/p0/p1-null580/client275.sh)、[集約引数の宣言](.local-work/p0/p1-null580/client289.sh)、[極値の外側の算術](.local-work/p0/p1-null580/client297.sh)、[別名の数値引数](.local-work/p0/p1-null580/client304.sh)、[プロパティ指定の引数](.local-work/p0/p1-null580/client311.sh)、[異名引数の比較](.local-work/p0/p1-null580/client316.sh)、[暗黙比較](.local-work/p0/p1-null580/client325.sh)、[数値リテラル](.local-work/p0/p1-null580/client329.sh)、[文字列引数と長さ](.local-work/p0/p1-null580/client345.sh)、[単位集約](.local-work/p0/p1-null580/client354.sh)、[算術の長さ](.local-work/p0/p1-null580/client365.sh)、[符号付きの単位極値](.local-work/p0/p1-null580/client374.sh)、[整数変換と比較](.local-work/p0/p1-null580/client381.sh)、[暗黙比較と集約引数](.local-work/p0/p1-null580/client391.sh)、[単純 CASE の単位極値](.local-work/p0/p1-null580/client400.sh)、[整数と広い正確数](.local-work/p0/p1-null580/client408.sh)、[参照型と集約](.local-work/p0/p1-null580/client416.sh)、[検索 CASE と値の継承](.local-work/p0/p1-null580/client424.sh)、[補助監査](.local-work/p0/p1-null580/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `ba705c4deafc1198aea4e8cebdd0e3aa5c495ea864d99b96fa9b2e200c056a37`
+- ソースアーカイブ `c6707fb7e7c7adebbea638e216ab6f256667509a890809bf389b7286b37c7b1e`
+- 実行入力 `c9668fc3c22b15097eb0a5fe4e951be1661efe6fea86519bf7c0a3368a0efe41`
+- 台帳入力 `c5b7c526e2a50d8cc830e4b4df92e9038800ddd1a0afabba2856f803c59225e2`
+- [証拠一覧](.local-work/p0/p1-null580/evidence.sha256) `58a9e3bbaeacdb5375230031e9aa9438b23f4b5f8df9da716c72ef680928632c`
+
 <a id="p1-null568"></a>
 ## P1　値の同一性と数値の代入可否（2026-12-29 JST）
 
