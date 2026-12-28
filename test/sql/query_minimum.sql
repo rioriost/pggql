@@ -2703,6 +2703,10 @@ BEGIN
     END LOOP;
     ASSERT n=54;
     args:=ARRAY[ROW('p',NULL)::gql.parameter,ROW('P',NULL)::gql.parameter];
+    -- One occurrence per name. Repetition cannot determine the type.
+    q:='RETURN $P+1e0 AS v,MIN($p+1e0) AS m';
+    ASSERT pg_temp.check_shared_headings(q,''),q;
+    ASSERT pg_temp.check_parameter_aggregate(q,args,false,true,false),q;
     FOREACH q IN ARRAY ARRAY[
         'RETURN $p AS v,$p+1e0 AS b,MIN($p) AS m',
         'RETURN MAX($p+1) AS m,$p+1e0 AS b,$p AS v',

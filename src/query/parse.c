@@ -8947,6 +8947,7 @@ typedef struct GqlParameterUses
 	uint32		families;
 	int			scale;
 	bool		projected;
+	bool		arithmetic_peer;
 } GqlParameterUses;
 
 static bool
@@ -9050,6 +9051,7 @@ parameter_literal_peer(GqlParser *parser, const GqlScalarExpr *operand,
 			 (arithmetic || (family != GQL_TYPED_BOOL && family != GQL_TYPED_STRING)))
 		return;
 	uses->families |= family;
+	uses->arithmetic_peer |= arithmetic;
 }
 
 static void
@@ -9173,11 +9175,10 @@ resolve_parameter_declarations(HTAB *parameters)
 		Oid			carrier = InvalidOid;
 		ListCell   *cell;
 
-		/* IW006 also gives repeated numeric uses one declaration when
-		 * no output column exposes the parameter itself. */
+		/* The number of identical branches must not affect a declaration. */
 		if (!uses->families ||
-			(!uses->projected && (list_length(uses->values) < 2 ||
-								  (uses->families & ~(GQL_TYPED_DEC | GQL_TYPED_FLOAT)))))
+			(!uses->projected &&
+			 (!uses->arithmetic_peer || (uses->families & ~(GQL_TYPED_DEC | GQL_TYPED_FLOAT)))))
 			continue;
 		if (uses->families == GQL_TYPED_BOOL)
 			kind = GQL_PROPERTY_BOOL;
