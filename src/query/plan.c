@@ -6261,12 +6261,16 @@ expression_descriptor(const GqlScalarExpr *expr)
 	}
 	if (expr->kind == GQL_SCALAR_NULLIF)
 	{
-		const GqlScalarExpr *left = expr->left;
-		/* A declaration from the implicit comparison does not apply
-		 * to the separate ELSE occurrence of V1 (§20.7 SR 1 b). */
-		GqlValueType *type = left->kind == GQL_SCALAR_LITERAL && left->value.comparison_null_type ?
-			gql_value_type(GQL_TYPED_NULL, true) : expression_descriptor(left);
+		const GqlScalarExpr *primary = expr->left;
+		GqlValueType *type;
 
+		/* §20.7 SR 1 b). The implicit comparison and ELSE share
+		 * V1 in the tree. A comparison annotation on a literal,
+		 * even through signs, belongs only to the comparison. */
+		while (monadic_sign(primary))
+			primary = primary->left;
+		type = primary->kind == GQL_SCALAR_LITERAL && primary->value.comparison_null_type ?
+			gql_value_type(GQL_TYPED_NULL, true) : expression_descriptor(expr->left);
 		return nullif_result_descriptor(expr, type);
 	}
 	if ((expr->kind == GQL_SCALAR_PROPERTY && expr->open_value) ||
@@ -7999,13 +8003,12 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 			literal->comparison_null_type = gql_type_variant(type, true);
 		return;
 	}
-	/* NULLIF's first argument also represents a distinct ELSE
-	 * occurrence. Never attach the comparison type under its sign.
-	 * A simple CASE supplies the selector only after all WHENs. */
+	/* A simple CASE supplies the selector only after all WHENs.
+	 * NULLIF compares V1 exactly as in the searched CASE. Its
+	 * result descriptor excludes this comparison annotation. */
 	if (expr->left->kind == GQL_SCALAR_CASE_OPERAND)
 		return;
-	if (expr->kind == GQL_SCALAR_COMPARE)
-		left = signed_comparison_null(expr->left);
+	left = signed_comparison_null(expr->left);
 	right = signed_comparison_null(expr->right);
 	literal = left ? left : right;
 	if (!literal || (left && right))

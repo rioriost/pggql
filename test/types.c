@@ -15970,3 +15970,70 @@ pg_gql_test_choice_factor(PG_FUNCTION_ARGS)
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §20.7 SR 1 b). NULLIF shares its signed first argument between
+ * equality and ELSE. Check the comparison as in the expanded CASE,
+ * then inspect the choice and the enclosing product independently. */
+PG_FUNCTION_INFO_V1(pg_gql_test_signed_nullif);
+
+Datum
+pg_gql_test_signed_nullif(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		expanded = PG_GETARG_BOOL(2);
+	int			signs = PG_GETARG_INT32(3);
+	char	   *comparison = text_to_cstring(PG_GETARG_TEXT_PP(4));
+	char	   *result = text_to_cstring(PG_GETARG_TEXT_PP(5));
+	char	   *product = text_to_cstring(PG_GETARG_TEXT_PP(6));
+	GqlQuery   *query;
+	List	   *keys;
+	GqlOrderKey *key;
+	const GqlValueType *field;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(1));
+	keys = PG_GETARG_BOOL(7) ? query->initial_page.order_by : query->input_page.order_by;
+	VERIFY(list_length(keys) == 1 && list_length(query->projections) == 1);
+	key = linitial(keys);
+	VERIFY(key->expr && key->sites && gql_unit_child_input(&key->sites->key));
+	field = gql_closed_field_type(checked_return_row(query), "v");
+	VERIFY(field && field->nullable);
+	for (int i = 0; i < 2; i++)
+	{
+		const GqlExpr *expr = i ? key->expr : linitial(query->projections);
+		const GqlValueType *row = i ? key->sites->key.record : query->sites->return_row.record;
+		const GqlValueType *type = gql_projection_site_type(expr, row, true);
+		GqlScalarExpr *op = expr->compound;
+		GqlScalarExpr *choice;
+		GqlScalarExpr *test;
+
+		VERIFY(type && !gql_type_precedence(type, field));
+		VERIFY(expr->kind == GQL_EXPR_COMPOUND && op);
+		if (op->kind == GQL_SCALAR_COMPARE)
+		{
+			VERIFY(op->comparison == GQL_COMPARE_EQ && type->family == GQL_TYPED_BOOL);
+			check_null_primary(op->left, product);
+			op = op->right;
+		}
+		VERIFY(op && op->kind == GQL_SCALAR_MULTIPLY && op->right);
+		numeric_site_type(op, product, true);
+		choice = op->right;
+		VERIFY(choice->kind == (expanded ? GQL_SCALAR_CASE : GQL_SCALAR_NULLIF));
+		test = expanded ? choice->left : choice;
+		VERIFY(test && (!expanded || (test->kind == GQL_SCALAR_COMPARE && test->comparison == GQL_COMPARE_EQ)));
+		VERIFY(check_signed_null_operand(test->left, comparison) == signs);
+		if (expanded)
+			VERIFY(check_signed_null_operand(choice->otherwise, *result ? comparison : "") == signs);
+		if (*result)
+			numeric_site_type(choice, result, true);
+		else
+		{
+			GqlExpr		view = {.kind = GQL_EXPR_COMPOUND, .compound = choice};
+
+			type = gql_projection_site_type(&view, row, true);
+			VERIFY(type && type->family == GQL_TYPED_NULL && type->nullable);
+		}
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}

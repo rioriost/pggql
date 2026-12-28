@@ -7870,6 +7870,66 @@ BEGIN
     ASSERT n=288 AND ordinary=96;
 END $choice_factor_sites$;
 
+-- §20.7 SR 1 b). Equality sees the signed V1 at its own comparison
+-- site. The separate ELSE occurrence must not acquire V2's scale.
+CREATE FUNCTION pg_temp.signed_nullif(text,gql.parameter[],boolean,integer,text,text,text,boolean)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_signed_nullif' LANGUAGE C STRICT;
+DO $signed_nullif_sites$
+DECLARE
+    args gql.parameter[] := ARRAY[ROW('i',gql.pack_null_parameter('int4'))::gql.parameter,
+                                  ROW('p',gql.pack_null_parameter('numeric',2))::gql.parameter,
+                                  ROW('d',gql.pack_null_parameter('numeric',4))::gql.parameter,
+                                  ROW('f',gql.pack_null_parameter('float8'))::gql.parameter];
+    item record;
+    wrapper record;
+    prefix text;
+    expanded boolean;
+    compare_result boolean;
+    arg text;
+    expr text;
+    q text;
+    ok boolean;
+    n int := 0;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('NULL','$i','INT32','','DECIMAL(131074,2)'),
+        ('(NULL)','$d','DECIMAL(131076,4)','','DECIMAL(131074,2)'),
+        ('NULL','$f','FLOAT64','','DECIMAL(131074,2)'),
+        ('(NULL)','1+1','DECIMAL(131072,0)','','DECIMAL(131074,2)'),
+        ('$i','$f','INT32','DECIMAL(131072,0)','DECIMAL(131074,2)'),
+        ('$d','$i','DECIMAL(131076,4)','DECIMAL(131076,4)','DECIMAL(131078,6)'),
+        ('$d','$f','DECIMAL(131076,4)','DECIMAL(131076,4)','DECIMAL(131078,6)'),
+        ('$f','$d','FLOAT64','FLOAT64','FLOAT64')
+    ) t(x,y,comparison,result,product) LOOP
+        FOR wrapper IN SELECT * FROM (VALUES ('-#',1),('+#',1),('+(-#)',2)) w(pattern,signs) LOOP
+            arg := replace(wrapper.pattern,'#',item.x);
+            FOREACH expanded IN ARRAY ARRAY[false,true] LOOP
+                FOREACH compare_result IN ARRAY ARRAY[false,true] LOOP
+                    expr := '$p * '||CASE WHEN expanded
+                        THEN format('CASE WHEN (%s)=(%s) THEN NULL ELSE %s END',arg,item.y,arg)
+                        ELSE format('NULLIF(%s,%s)',arg,item.y) END;
+                    IF compare_result THEN
+                        expr := 'NULL=('||expr||')';
+                    END IF;
+                    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceEmpty) '] LOOP
+                        q := prefix||'ORDER BY '||expr||' RETURN '||expr||' AS v';
+                        ASSERT pg_temp.check_shared_headings(q,''),q;
+                        ASSERT pg_temp.signed_nullif(q,args,expanded,wrapper.signs,item.comparison,
+                            item.result,item.product,prefix=''),q;
+                        EXECUTE format('SELECT count(*)=$1 AND count(v)=0 FROM gql.request($2,$3) t(v %s)',
+                            CASE WHEN compare_result THEN 'boolean' WHEN item.product='FLOAT64'
+                                 THEN 'double precision' ELSE 'numeric' END)
+                            INTO STRICT ok USING CASE WHEN prefix='' THEN 1 ELSE 0 END,q,args;
+                        ASSERT ok,q;
+                        n := n+1;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=192;
+END $signed_nullif_sites$;
+
 -- §§19.6, 20.21 SR 1–3 and 21.2 SR 67. Neither a membership target
 -- nor result precision and scale choose an arithmetic operand type.
 -- ID085 supplies nullable BOOL only when no declaration is available.
