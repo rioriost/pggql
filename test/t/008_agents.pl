@@ -6,7 +6,7 @@ use warnings;
 
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
-use Test::More tests => 100;
+use Test::More tests => 102;
 
 my $node = PostgreSQL::Test::Cluster->new('agents');
 $node->init;
@@ -363,5 +363,184 @@ subtest 'Failed catalog owner releases a competing creator' => sub {
     $waiter->quit;
     $observer->quit;
 };
+
+# The catalog name lock is taken before the first catalog write.
+# Compare a deadlock there with a cycle entirely in host SQL.
+sub deadlock_recovery
+{
+    my ($form, $action, $source) = @_;
+    my $label = "$form $action $source";
+    my $name = 'dead_' . lc join('_', $form, $action, $source);
+    my $peer = "peer_$name";
+    my $request = $source eq 'catalog';
+    my ($a, $b, $observer) = map { $node->background_psql('postgres') } 1..3;
+    my $ids = $a->query_safe(qq{
+        SET client_min_messages = warning;
+        BEGIN;
+        SET LOCAL deadlock_timeout = '100ms';
+        SET LOCAL lock_timeout = '10s';
+        INSERT INTO dead_log VALUES ('$name');
+        SELECT gql.request('CREATE GRAPH $name ANY');
+        DO \$\$ BEGIN PERFORM pg_advisory_xact_lock(63820, 1); END \$\$;
+        SELECT pg_backend_pid(), pg_current_xact_id(), '$name._graph'::regclass::oid;
+    });
+    like($ids, qr/^\d+\|\d+\|\d+$/, "$label owner");
+    my ($holder, $xid, $oid) = split /\|/, $ids;
+    my $pid = $b->query_safe(qq{
+        SET client_min_messages = warning;
+        BEGIN;
+        SET LOCAL deadlock_timeout = '30s';
+        SET LOCAL lock_timeout = '45s';
+        SELECT gql.request('CREATE GRAPH $peer ANY');
+        DO \$\$ BEGIN PERFORM pg_advisory_xact_lock(63820, 2); END \$\$;
+        SELECT pg_backend_pid();
+    });
+    # The first edge must exist before A closes the cycle. Only A has
+    # a short deadlock timeout, so the exception is delivered to A.
+    $b->query_until(qr/start_cycle/, q{
+        \echo start_cycle
+        DO $$ BEGIN PERFORM pg_advisory_xact_lock(63820, 1); END $$;
+    });
+    my $wait = qq{
+        SELECT pg_blocking_pids($pid) = ARRAY[$holder] AND wait_event = 'advisory'
+        FROM pg_stat_activity WHERE pid = $pid;
+    };
+    ok($node->poll_query_until('postgres', $wait), "$label first edge");
+    my $call = $request ? "gql.request('CREATE GRAPH $peer ANY')" : 'pg_advisory_xact_lock(63820, 2)';
+    my $recover = $form eq 'savepoint' ? qq{
+        SAVEPOINT s;
+        \\set ON_ERROR_STOP off
+        SELECT $call;
+        \\echo :SQLSTATE :LAST_ERROR_MESSAGE
+        \\set ON_ERROR_STOP on
+        ROLLBACK TO s;
+        RELEASE s;
+    } : qq{
+        DO \$\$ BEGIN
+            PERFORM $call;
+            RAISE EXCEPTION 'expected deadlock';
+        EXCEPTION WHEN deadlock_detected THEN
+            PERFORM set_config('cycle.diagnostic', SQLSTATE || ' ' || SQLERRM, true);
+        END \$\$;
+        SELECT current_setting('cycle.diagnostic');
+    };
+    my ($trace) = $a->query($recover . qq{
+        SELECT pg_current_xact_id() = '$xid'::xid8, '$name._graph'::regclass::oid = $oid;
+    });
+    is($trace, "40P01 deadlock detected\nt|t", "$label recovered in original XID");
+    is($observer->query_safe($wait), 't', "$label peer still waiting");
+    my $prepare = $action eq 'PREPARE';
+    my $finish = $prepare ? "PREPARE TRANSACTION '$name'" : 'COMMIT';
+    my ($end) = $a->query(qq{
+        \\set ON_ERROR_STOP off
+        $finish;
+        \\echo :SQLSTATE
+        \\set ON_ERROR_STOP on
+        SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+    });
+    is($end, ($request ? '40000' : '00000') . "\nt", "$label termination and fresh request");
+    my $branch = "SELECT count(*) FROM pg_prepared_xacts WHERE gid='$name' AND transaction::text='$xid';";
+    my $pending = $observer->query_safe($branch);
+    is($pending, $prepare && !$request ? '1' : '0', "$label original branch");
+    if ($pending)
+    {
+        my $decision = $request ? 'ROLLBACK' : 'COMMIT';
+        $observer->query_safe("$decision PREPARED '$name';");
+    }
+    $b->query_safe('ROLLBACK;');
+    my $visible = $observer->query_safe(qq{
+        SELECT to_regnamespace('$name') IS NOT NULL, EXISTS (SELECT FROM dead_log WHERE graph = '$name'),
+               to_regnamespace('$peer') IS NULL;
+        $branch
+    });
+    is($visible, $request ? "f|f|t\n0" : "t|t|t\n0", "$label graph, SQL and cleanup");
+    $_->quit for ($a, $b, $observer);
+}
+
+subtest 'Recovered deadlocks in catalog requests and host SQL' => sub {
+    plan tests => 56;
+    $node->safe_psql('postgres', 'CREATE TABLE dead_log (graph text PRIMARY KEY)');
+    for my $form ('savepoint', 'handler')
+    {
+        for my $action ('COMMIT', 'PREPARE')
+        {
+            deadlock_recovery($form, $action, $_) for ('catalog', 'host');
+        }
+    }
+};
+
+# A peer can replace a graph after the snapshot is taken, before
+# the first read or catalog write has locked the original relation.
+sub stale_recovery
+{
+    my ($b, $level, $op, $form, $action) = @_;
+    my $a = $node->background_psql('postgres');
+    my $key = lc join('_', split(' ', $level), $op, $form, $action);
+    my $call = $op eq 'read' ? "count(*) FROM gql.request('USE stale_target MATCH (n) RETURN n') AS r(n gql.typed_node_value)"
+        : $op eq 'drop' ? "gql.request('DROP GRAPH stale_target')" : "gql.request('CREATE OR REPLACE GRAPH stale_target ANY')";
+    my $xid = $a->query_safe(qq{
+        SET client_min_messages = warning;
+        BEGIN ISOLATION LEVEL $level;
+        INSERT INTO log_seen VALUES ('$key');
+        SELECT pg_current_xact_id();
+    });
+    $b->query_safe("SELECT gql.request('CREATE OR REPLACE GRAPH stale_target ANY');");
+    my $query = $form eq 'savepoint' ? qq{
+        SAVEPOINT s;
+        \\set ON_ERROR_STOP off
+        SELECT $call;
+        \\echo :SQLSTATE
+        \\set ON_ERROR_STOP on
+        ROLLBACK TO s;
+        RELEASE s;
+    } : qq{
+        DO \$\$ BEGIN
+            PERFORM $call;
+        EXCEPTION WHEN serialization_failure THEN
+            PERFORM set_config('probe.stale', SQLSTATE, true);
+        END \$\$;
+        SELECT current_setting('probe.stale');
+    };
+    my ($trace) = $a->query($query . "SELECT pg_current_xact_id()='$xid'::xid8;");
+    is($trace, "40001\nt", "$key recovered");
+    my $finish = $action eq 'COMMIT' ? 'COMMIT' : "PREPARE TRANSACTION '$key'";
+    my ($end) = $a->query(qq{
+        \\set ON_ERROR_STOP off
+        $finish;
+        \\echo :SQLSTATE
+        \\set ON_ERROR_STOP on
+        SELECT count(*) FROM gql.request('USE stale_target MATCH (n) RETURN n') AS r(n gql.typed_node_value);
+    });
+    is($end, "40000\n0", "$key termination and next request");
+    my $visible = $b->query_safe(qq{
+        SELECT EXISTS (SELECT FROM log_seen WHERE k='$key'),
+            EXISTS (SELECT FROM pg_prepared_xacts WHERE gid='$key');
+    });
+    is($visible, 'f|f', "$key durable effects");
+    $b->query_safe("ROLLBACK PREPARED '$key';") if $visible =~ /t$/;
+    $a->quit;
+}
+
+subtest 'Recovered conflicts with a replaced graph' => sub {
+    plan tests => 72;
+    $node->safe_psql('postgres', q{
+        CREATE TABLE log_seen (k text PRIMARY KEY);
+        SELECT gql.request('CREATE GRAPH stale_target ANY');
+    });
+    my $b = $node->background_psql('postgres');
+    $b->query_safe("SET lock_timeout = '5s'; SET client_min_messages = warning;");
+    for my $level ('REPEATABLE READ', 'SERIALIZABLE')
+    {
+        for my $op (qw(read drop replace))
+        {
+            for my $form (qw(savepoint handler))
+            {
+                stale_recovery($b, $level, $op, $form, $_) for qw(COMMIT PREPARE);
+            }
+        }
+    }
+    $b->quit;
+};
+
 home_scope();
 $node->stop;

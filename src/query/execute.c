@@ -747,14 +747,72 @@ in_procedure_utility(Portal portal)
 		tuplestore_tuple_count(portal->holdStore) == 0;
 }
 
+/* A named Bind portal has no fixed name to look up. pg_cursor() lists
+ * visible portals in this backend. Use only the names, then check the
+ * live portals rather than inferring execution from their SQL text. */
+static Portal
+named_procedure_portal(void)
+{
+	LOCAL_FCINFO(fcinfo, 0);
+	FmgrInfo	func;
+	ReturnSetInfo cursors = {0};
+	TupleTableSlot *slot;
+	Portal		owner = NULL;
+
+	fmgr_info(F_PG_CURSOR, &func);
+	cursors.type = T_ReturnSetInfo;
+	cursors.allowedModes = SFRM_Materialize;
+	cursors.econtext = CreateStandaloneExprContext();
+	InitFunctionCallInfoData(*fcinfo, &func, 0, InvalidOid, NULL, (Node *) &cursors);
+	(void) FunctionCallInvoke(fcinfo);
+	slot = MakeSingleTupleTableSlot(cursors.setDesc, &TTSOpsMinimalTuple);
+	while (tuplestore_gettupleslot(cursors.setResult, true, false, slot))
+	{
+		bool		isnull;
+		Datum		value = slot_getattr(slot, 1, &isnull);
+		char	   *name;
+		Portal		portal;
+
+		if (isnull)
+			continue;
+		name = TextDatumGetCString(value);
+		portal = GetPortalByName(name);
+		pfree(name);
+		if (!in_procedure_utility(portal) || !portal->portalSnapshot)
+			continue;
+		if (owner)
+		{
+			owner = NULL;
+			break;
+		}
+		owner = portal;
+	}
+	ExecDropSingleTupleTableSlot(slot);
+	tuplestore_end(cursors.setResult);
+	FreeTupleDesc(cursors.setDesc);
+	FreeExprContext(cursors.econtext, true);
+	return owner;
+}
+
 static void
-observe_procedure_portal(void)
+observe_procedure_portal(bool request_entry)
 {
 	Portal		portal = ActivePortal;
 
 	/* A named portal can outlive the command that used it. */
 	if (procedure_portal && !in_procedure_utility(procedure_portal))
 		release_procedure_portal(procedure_portal);
+
+	/* During a FOR loop the pinned cursor hides the utility. Avoid
+	 * enumerating cursors on regular requests and in ExecutorStart. */
+	if (request_entry && !procedure_portal && portal &&
+		portal->status == PORTAL_ACTIVE && portal->portalPinned &&
+		!in_procedure_utility(portal))
+	{
+		portal = GetPortalByName("");
+		if (!in_procedure_utility(portal))
+			portal = named_procedure_portal();
+	}
 
 	/* We missed entry to ProcessUtility if this command loaded us. */
 	if (!procedure_portal && in_procedure_utility(portal))
@@ -776,7 +834,7 @@ gql_executor_start(QueryDesc *query_desc, int eflags)
 {
 	/* After an internal commit, the first SQL command can re-establish
 	 * the outer snapshot. Until then a NULL snapshot is inconclusive. */
-	observe_procedure_portal();
+	observe_procedure_portal(false);
 	if (previous_executor_start)
 		previous_executor_start(query_desc, eflags);
 	else
@@ -6758,9 +6816,6 @@ execute_catalog_request(FunctionCallInfo fcinfo, const char *source, Datum sourc
 	}
 	PG_CATCH();
 	{
-		/* Snapshot conflicts can precede the first catalog write. */
-		if (geterrcode() == ERRCODE_T_R_SERIALIZATION_FAILURE)
-			failed_procedure = true;
 		/* Restore the caller without copying warnings from a failed
 		 * child. Its storage predates SPI_connect and survives ERROR. */
 		(void) gql_pop_frame(state, child, false);
@@ -7391,7 +7446,7 @@ pg_gql_request(PG_FUNCTION_ARGS)
 	GqlRequestContext request = {0};
 	Datum		result;
 
-	observe_procedure_portal();
+	observe_procedure_portal(true);
 	if (ending_transaction ||
 		(procedure_portal && saw_procedure_snapshot && !procedure_portal->portalSnapshot))
 		ereport(ERROR,
@@ -7413,16 +7468,21 @@ pg_gql_request(PG_FUNCTION_ARGS)
 		/* An ERROR, including one during final cleanup, skips publication. */
 		report_request_completion(&request);
 	}
-	PG_FINALLY();
+	PG_CATCH();
 	{
-		if (in_procedure)
-		{
+		/* A stale graph snapshot or deadlock on a catalog name can
+		 * require transaction rollback before procedure execution.
+		 * Savepoint recovery must not turn either into a commit. */
+		if (in_procedure ||
+			geterrcode() == ERRCODE_T_R_SERIALIZATION_FAILURE ||
+			geterrcode() == ERRCODE_T_R_DEADLOCK_DETECTED)
 			failed_procedure = true;
-			in_procedure = false;
-		}
+		in_procedure = false;
 		current_request = NULL;
+		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	current_request = NULL;
 	return result;
 }
 

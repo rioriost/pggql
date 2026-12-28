@@ -1111,6 +1111,50 @@ subtest 'first GQL request inside DO or CALL' => sub {
         'only deferred requests at COMMIT and COMMIT AND CHAIN are rejected in the original XID');
 };
 
+# No SQL command runs outside the cursor before the first commit.
+subtest 'first request inside an INSERT RETURNING cursor' => sub {
+    my $setup = q{
+        SET search_path = d6_probe, pg_catalog;
+        SET plpgsql.check_asserts = on;
+    };
+    my $queue = q{
+        item text;
+        BEGIN
+            FOR item IN
+                INSERT INTO event_queue(label)
+                SELECT k FROM gql.request('RETURN TRUE AS v') AS t(v boolean)
+                CROSS JOIN (VALUES (origin),(origin||'_loop')) labels(k)
+                WHERE v RETURNING label
+            LOOP
+                ASSERT item IS NOT NULL;
+            END LOOP;
+            ASSERT FOUND;
+    };
+    my $finish = q{COMMIT; END $$;};
+    my $fresh = q{SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);};
+    # Install each procedure in a separate backend from its first invocation.
+    $node->safe_psql('postgres', $setup .
+        q{CREATE PROCEDURE via_insert(origin text) LANGUAGE plpgsql AS $$ DECLARE } .
+        $queue . $finish .
+        q{CREATE PROCEDURE via_output(origin text, OUT reply text) LANGUAGE plpgsql AS $$ DECLARE } .
+        $queue . q{COMMIT; reply := 'delivered'; END $$;});
+    for my $kind (qw(call do out now))
+    {
+        my $cmd = $kind eq 'call' ? q{CALL via_insert('via_call');}
+            : $kind eq 'out' ? q{CALL via_output('via_out', NULL);}
+            : "DO \$\$ DECLARE origin constant text := 'via_$kind';" . $queue .
+              ($kind eq 'now' ? 'SET CONSTRAINTS ALL IMMEDIATE;' : '') . $finish;
+        is($node->safe_psql('postgres', $setup . $cmd . $fresh),
+            $kind eq 'out' ? "delivered\nt" : 't', "$kind next request");
+        my $seen = $node->safe_psql('postgres', qq{
+            SELECT label,state,same_xid,coalesce(result,false) FROM d6_probe.events
+            WHERE label IN ('via_$kind','via_${kind}_loop') ORDER BY length(label);
+        });
+        my $state = $kind eq 'now' ? '00000|t|t' : '25000|t|f';
+        is($seen, "via_$kind|$state\nvia_${kind}_loop|$state", "$kind in original transaction");
+    }
+};
+
 # §4.6.2 D5. Distinguish procedure execution from determination,
 # host-side failure, and successful requests with warnings.
 my ($vote_rc, $vote_out, $vote_err) = $node->psql('postgres', q{
