@@ -1,3 +1,97 @@
+<a id="p1-projection245"></a>
+## P1　型指定のない SQL NULL を比較と直接投影で共有する場合（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `8423d33` から継続した。ローカル main は `470e17a`。
+検証候補 `619be4501d2d44f820de9e585247cebda0271319`（tree `ba763700a6d7c86a55f28931a185cae4b4cfed78`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-projection245/619be45/open.csv)を参照。
+[整数 CAST](HANDOFF.md#p1-int78)と[型族の競合](HANDOFF.md#p1-null238)も再検査した。
+
+### §14.11 SR11～12、§20.4 SR3、§22.1 SR5 と IW006
+
+`RETURN $p AS v,$p=1 AS b` で、型タグも保存済み宣言もない SQL NULL を渡すと、
+比較に数値型が必要でも v は BOOL になっていた。§3.2.13 の同名の要求引数は一つのパラメーター値型を持つ。
+[パーサー](src/query/parse.c)で辞書の同一項目を直接使う箇所を集め、投影の順序、到達する行と
+SQL の受取型に左右されずに計画前に宣言を決める。別名だけを後段で使う場合は入力に逆伝播させない。
+[IW006](docs/phase_2_features_ja.md) で、直接の数値リテラルが正確数なら最大の尺度、
+近似数を含めば FLOAT64 とした。文字列・真偽値の直接使用と型族の競合も検査する。
+§21.2 SR67 と ID085 の NULL リテラルの処理は変更していない。
+
+[回帰](test/sql/query_minimum.sql)はプランナーの宣言型・NULL 許容性と SQL の結果を照合する。
+正常 198 件、別名経由の不一致 18 件に加え、符号、十進の末尾ゼロ、混合数値、
+単純 CASE、WHERE、終端 ORDER BY、子の EXISTS、NEXT、空入力、競合など 23 件を追加した。
+[配布物での検査](.local-work/p0/p1-projection245/619be45/projection245.log)は各版 4,757 件と回帰の再実行。
+[1,440 件の対照](.local-work/p0/p1-pvt239/README.md)から変わった受取型判定は 72 件。
+[追加の比較](.local-work/p0/p1-projection244/README.md)は 496 件、既存の 2,821 件は不変だった。
+最初の試作で NULLS の監査対象を分断したため、型収集の位置を変更した。
+`71fa0be` は[一時関数の依存](.local-work/p0/p1-projection243/71fa0be/failure.log)で拡張の削除に失敗。
+一時関数を回帰内で削除する `619be45` で全試験を再実行し、中断分は合算していない。
+[台帳の差分](.local-work/p0/p1-projection245/619be45/bookworm/delta.json)は §14.11 SR11、
+§20.4 SR3、§22.1 SR5 の根拠と試験参照のみ。3 件とも部分を維持した。
+[算術試験の診断比較](.local-work/p0/p1-projection245/verify186.py)では、検査関数の追加で
+同じ検査式の行番号が 15800 から 15833 に移動した。各版の 96 件で式と行番号の移動を確認し、
+その行番号だけを揃えて従来の結果と照合した。
+
+### 次の調査
+
+[両版の配布物での追加観察](.local-work/p0/p1-int246/README.md)は各版 1,152 件。
+開放属性の INT・INT64 への CAST は、直接、NEXT、符号、ABS、MIN、MAX の 128 通りで
+尺度 0 と NULL 許容の宣言を保った。ただしその式と比較した未指定の $p を同時に返すと BOOL が残る。
+`RETURN MIN(1)=$p AS b,$p AS v` など MIN(1)、MAX(1)、MIN(-1) の単位表と空 MATCH 計 6 件は
+両形式のフラグがない。§20.9 SR8、§20.21 SR2、§20.22 SR4 と §22.13 を照合する。
+GROUP BY のない入力行ごとの集約と、明示 GROUP BY () を区別する。
+[リテラルだけをたどる試作](.local-work/p0/p1-extreme247/README.md)で各版 192 件中 60 件の内部宣言が
+変化し、無印 24 件を含む。開放属性の CAST や別名の推論は未解決。
+数値型を先に期待するテスト関数で非数値の名前を参照すると、一時クラスタの接続が失われた。
+[テスト関数の修正案](.local-work/p0/p1-guard248/README.md)で型族を先に確認し、
+両版で 192 件ずつ両順の測定が一致した。この修正を先に取り込み、数値以外を対照に追加する。
+試作と追加観察はいずれも合格に算入していない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-projection245/619be45/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 704 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-projection245/619be45/icu245.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-projection245/619be45/verify-aux.log)各版 246 本、
+[クラスターごとの入力照合](.local-work/p0/p1-projection245/619be45/groups245.log)、[追加の数値試験](.local-work/p0/p1-projection245/619be45/scales.log)と[丸めの対照](.local-work/p0/p1-projection245/619be45/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-projection245/619be45/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 8 ファイル 397 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,209 / 1,326 | 117 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,205 / 1,326 | 117 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-projection245/619be45/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,208、部分 117、未検証 0。追加対照は合格 1,204、部分 117、未検証 4。
+追加の 1 件は §23.1 D9。今回の判定変更はない。
+
+[部分 117 件](.local-work/p0/p1-projection245/619be45/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,199・部分 115。[807 方向](.local-work/p0/p1-projection245/619be45/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-projection245/619be45/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-projection245/619be45/audits.log)、
+[抽出した C コード](.local-work/p0/p1-projection245/619be45/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-projection245/619be45/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-projection245/619be45/type245.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-projection245/finish.sh)で照合後に展開コピー 704 ファイルと
+アーカイブ・パッケージ 9 点の計 404.0 MiB を削除した。
+[削除記録](.local-work/p0/p1-projection245/619be45/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+追加 SQL は [コンテナを共用](.local-work/p0/p1-projection245/batches214.py)した。SQL ごとにクラスターを初期化し、配布モジュールと入力を照合した。
+事前検査と試作の中間生成物 993.7 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。libpq の出力先は候補ディレクトリ内の `wire127.log`。
+今回は出力ファイル名を修正後、各版 7,148 件を照合して終了処理を再実行した。終了処理の前に
+[内部キー](.local-work/p0/p1-projection245/storage71.sh)、[配布物](.local-work/p0/p1-projection245/supplement69.sh)、
+[型比較](.local-work/p0/p1-projection245/type119.sh)、[libpq](.local-work/p0/p1-projection245/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-projection245/client133.sh)、[単位 AVG](.local-work/p0/p1-projection245/client135.sh)、[広い尺度](.local-work/p0/p1-projection245/client139.sh)、[集約の中間値](.local-work/p0/p1-projection245/client140.sh)、[極値と BOOL](.local-work/p0/p1-projection245/client144.sh)、[論理式と診断](.local-work/p0/p1-projection245/client147.sh)、[積と比較位置](.local-work/p0/p1-projection245/client151.sh)、[単位極値](.local-work/p0/p1-projection245/client154.sh)、[投影と変換](.local-work/p0/p1-projection245/client157.sh)、[グループ集約](.local-work/p0/p1-projection245/client159.sh)、[極値と比較相手](.local-work/p0/p1-projection245/client164.sh)、[長さと単位極値](.local-work/p0/p1-projection245/client169.sh)、[独立した算術式](.local-work/p0/p1-projection245/client174.sh)、[極値を含む比較](.local-work/p0/p1-projection245/client181.sh)、[積と集約](.local-work/p0/p1-projection245/client186.sh)、[固定の加減算](.local-work/p0/p1-projection245/client192.sh)、[格納尺度の上限](.local-work/p0/p1-projection245/client197.sh)、[参照プロパティ](.local-work/p0/p1-projection245/client201.sh)、[行数の検査](.local-work/p0/p1-projection245/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-projection245/count206.sh)、[参照の診断](.local-work/p0/p1-projection245/client214.sh)、[分離水準](.local-work/p0/p1-projection245/client218.sh)、[取引回復](.local-work/p0/p1-projection245/client222.sh)、[接続の分離](.local-work/p0/p1-projection245/client228.sh)、[参照と重複排除](.local-work/p0/p1-projection245/client233.sh)、[要求引数の型族](.local-work/p0/p1-projection245/client238.sh)、[要求引数の宣言](.local-work/p0/p1-projection245/client245.sh)、[補助監査](.local-work/p0/p1-projection245/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `614ef05f5a0ddd3dedd06878170ef75ea8d65f0cdc19e9890e9877188cdc3a0c`
+- ソースアーカイブ `cff0649273b3dd5edce04cb3a653b911a32e2542755e3b45155cfe03631e97ce`
+- 実行入力 `69f1a011f01ddedfaf331e0c8960f93fdb1dbb6c1da57b27e042945ee6d84a59`
+- 台帳入力 `ea3b2fd6793f065bdf3febc917ba51e167025e1664b0baff8f2d4048246ead77`
+- [証拠一覧](.local-work/p0/p1-projection245/evidence.sha256) `56982851bad866c13129465dc7570219b9a26a891cec7eaa1af8f9c7129e941f`
+
 <a id="p1-null238"></a>
 ## P1　同一要求で型指定のない SQL NULL を複数回使う場合（2026-12-28 JST）
 
