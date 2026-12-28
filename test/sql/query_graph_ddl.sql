@@ -6038,13 +6038,13 @@ BEGIN
     END LOOP;
     statement := format('MATCH (n:Reading) RETURN (n.metric * 0.%s1 * 0.1) IS NULL AS hit',
                         repeat('0', 16382));
-    BEGIN
-        PERFORM FROM gql.request(statement) AS q(hit boolean);
-        RAISE EXCEPTION 'a framed exact result exceeded the supported scale';
-    EXCEPTION WHEN numeric_value_out_of_range THEN
-        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-        ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
-    END;
+    -- The request can test the scale-16384 product privately. Its
+    -- significant last digit survives multiplication by ten. The
+    -- direct SQL API below still requires a public property frame.
+    ASSERT (SELECT NOT hit FROM gql.request(statement) AS q(hit boolean));
+    ASSERT (SELECT hit FROM gql.request(format(
+        'MATCH (n:Reading) RETURN (n.metric * 0.%s1 * 0.1) * 10 = n.metric * 0.%s1 AS hit',
+        repeat('0', 16382), repeat('0', 16382))) AS q(hit boolean));
     BEGIN
         PERFORM FROM gql.query(g, statement) AS q(hit boolean);
         RAISE EXCEPTION 'a direct query accepted a framed exact result with excess scale';
