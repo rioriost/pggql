@@ -9807,19 +9807,17 @@ BEGIN
                 END LOOP;
             END LOOP;
         END LOOP;
-        -- The first two comparisons have typed peers. Check their
-        -- argument sites separately below. Normalization and shared
-        -- WHENs require separate analysis.
+        -- A later numeric peer also types the single NULL outside
+        -- the aggregate. The signs without peers are checked below.
         FOR item IN SELECT * FROM (VALUES
-            ('MIN(NULL)=1',NULL),('1=MAX(NULL)',NULL),('MIN(NULL) IS NORMALIZED',NULL),
-            ('CASE NULL WHEN = MIN(NULL) THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END',false),
-            ('CASE NULL WHEN 1 THEN TRUE WHEN = MAX(NULL) THEN TRUE ELSE FALSE END',false),
-            ('CASE MAX(NULL) WHEN = (NULL) THEN TRUE WHEN 1e0 THEN TRUE ELSE FALSE END',false),
-            ('CASE NULL WHEN = MIN(NULL) THEN TRUE WHEN = -NULL THEN TRUE ELSE FALSE END',false)
-        ) AS t(body,answer) LOOP
+            ('MIN(NULL)=1',NULL,NULL),('1=MAX(NULL)',NULL,NULL),('MIN(NULL) IS NORMALIZED',NULL,NULL),
+            ('CASE NULL WHEN = MIN(NULL) THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END',false,'DECIMAL(131072,0)'),
+            ('CASE NULL WHEN 1 THEN TRUE WHEN = MAX(NULL) THEN TRUE ELSE FALSE END',false,'DECIMAL(131072,0)'),
+            ('CASE MAX(NULL) WHEN = (NULL) THEN TRUE WHEN 1e0 THEN TRUE ELSE FALSE END',false,'FLOAT64')
+        ) AS t(body,answer,domain) LOOP
             q := input.prefix||'RETURN '||item.body||' AS v';
-            IF item.body LIKE 'CASE%' THEN
-                ASSERT pg_temp.numeric_comparison('ctx25',q,'',0),q;
+            IF item.domain IS NOT NULL THEN
+                ASSERT pg_temp.numeric_comparison('ctx25',q,item.domain,1),q;
             END IF;
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
             ASSERT (SELECT count(*)=input.rows AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.answer)=input.rows
@@ -9984,6 +9982,185 @@ BEGIN
     END LOOP;
     ASSERT n=80,n;
 END $extremum_saved_peers$;
+
+CREATE FUNCTION pg_temp.case_extrema(text,text,integer,integer) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_case_extrema' LANGUAGE C STRICT;
+-- §§20.7 SR 2 (Cor.1), 20.9 SR 6 and 8 c), 20.21 SR 2 and
+-- 21.2 SR 67. The same operand can be the selector or a WHEN.
+-- Inspect each direct NULL separately from a unit extremum's NULL.
+DO $simple_extremum_peers$
+DECLARE
+    input record;
+    peer record;
+    item record;
+    extreme text;
+    q text;
+    flags text[];
+    n int := 0;
+    ordinary int := 0;
+    shared int := 0;
+BEGIN
+    FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+            ('MATCH (:SliceEmpty) ',0)) AS f(prefix,rows) LOOP
+        FOREACH extreme IN ARRAY ARRAY['MIN(NULL)','MAX((NULL))'] LOOP
+            FOR peer IN SELECT * FROM (VALUES
+                ('1','DECIMAL(131072,0)',ARRAY[]::text[]),
+                ('1e0','FLOAT64',ARRAY[]::text[]),
+                ('1.230','DECIMAL(131075,3)',ARRAY['GL04']),
+                ('''m''','STRING',ARRAY[]::text[]),
+                ('CHAR_LENGTH(''x'')','INT32',ARRAY[]::text[]),
+                ('CAST(NULL AS INT)','INT32',ARRAY['GA05']),
+                ('CAST(NULL AS INT64)','INT64',ARRAY['GA05','GV12']),
+                ('CAST(NULL AS DECIMAL(9,4))','DECIMAL(9,4)',ARRAY['GA05','GV17','GV09']),
+                ('CAST(NULL AS STRING)','STRING',ARRAY['GA05']),
+                ('CAST(NULL AS STRING(12))','STRING(12)',ARRAY['GA05','GV31'])
+            ) AS t(term,declared,flags) LOOP
+                FOR item IN SELECT * FROM (VALUES
+                    ('@ WHEN = #',0,false),
+                    ('# WHEN = @',0,false),
+                    ('NULL WHEN = @ THEN TRUE WHEN = #',1,false),
+                    ('NULL WHEN = # THEN TRUE WHEN = @',1,false),
+                    ('NULL WHEN = @, = #',1,false),
+                    ('@ WHEN = (NULL) THEN TRUE WHEN = #',1,false),
+                    ('# WHEN = -@',0,true),
+                    ('# WHEN = +@',0,true),
+                    ('NULL WHEN = -@, = # THEN TRUE WHEN = +(NULL)',2,true),
+                    ('NULL WHEN = # THEN TRUE WHEN = -@, = -NULL',2,true)
+                ) AS t(body,bare,has_sign) LOOP
+                    CONTINUE WHEN item.has_sign AND peer.declared LIKE 'STRING%';
+                    q := input.prefix||'RETURN CASE '||replace(replace(item.body,'@',extreme),'#',peer.term)
+                         ||' THEN TRUE ELSE FALSE END AS v';
+                    ASSERT pg_temp.case_extrema(q,peer.declared,1,item.bare),q;
+                    flags := CASE WHEN item.body LIKE '# WHEN%' AND peer.term LIKE 'CHAR_LENGTH%'
+                                 THEN ARRAY['PGGQL_SIMPLE_CASE_EXPRESSION'] ELSE peer.flags END;
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags
+                       AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+                    ASSERT (SELECT count(*)=input.rows AND count(*) FILTER (WHERE v IS FALSE)=input.rows
+                            FROM gql.request(q) t(v boolean)),q;
+                    n := n+1;
+                    IF cardinality(flags)=0 THEN ordinary := ordinary+1; END IF;
+                END LOOP;
+            END LOOP;
+            -- A second independent declaration must agree, regardless
+            -- of order. An incompatible pair also prevents ID085.
+            FOR item IN SELECT * FROM (VALUES
+                ('NULL WHEN 1, = @ THEN TRUE WHEN 2','DECIMAL(131072,0)',1),
+                ('@ WHEN 1e0 THEN TRUE WHEN = NULL, 2e0','FLOAT64',1),
+                ('NULL WHEN = @, = (NULL), 1e0 THEN TRUE WHEN 2e0','FLOAT64',2),
+                ('NULL WHEN 1 THEN TRUE WHEN = @, 1e0','',1),
+                ('NULL WHEN 1e0, = @ THEN TRUE WHEN 1','',1),
+                ('@ WHEN 1, = (NULL), 1e0','',1),
+                ('@ WHEN 1e0 THEN TRUE WHEN = NULL, 1','',1),
+                ('NULL WHEN = @, = (1/2) THEN TRUE WHEN 1','',1)
+            ) AS t(body,declared,bare) LOOP
+                q := input.prefix||'RETURN CASE '||replace(item.body,'@',extreme)||' THEN TRUE ELSE FALSE END AS v';
+                ASSERT pg_temp.case_extrema(q,item.declared,1,item.bare),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=input.rows AND count(*) FILTER (WHERE v IS FALSE)=input.rows
+                        FROM gql.request(q) t(v boolean)),q;
+                shared := shared+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=528 AND ordinary=198 AND shared=48,(n,ordinary,shared);
+END $simple_extremum_peers$;
+DROP FUNCTION pg_temp.case_extrema(text,text,integer,integer);
+
+CREATE FUNCTION pg_temp.case_extrema(text,text,integer,integer,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_case_extrema' LANGUAGE C STRICT;
+-- §§20.4 SR 3 and 22.1 SR 5. The frame, even for a null value,
+-- determines the declaration before the first WHEN is evaluated.
+DO $case_extremum_parameters$
+DECLARE
+    input record;
+    peer record;
+    item record;
+    args gql.parameter[];
+    q text;
+    total int := 0;
+BEGIN
+    FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+            ('MATCH (:SliceEmpty) ',0)) AS f(prefix,rows) LOOP
+        FOR peer IN SELECT * FROM (VALUES
+            (gql.pack_exact_scalar(1.230),'DECIMAL(131075,3)'),
+            (gql.pack_null_parameter('numeric',3),'DECIMAL(131075,3)'),
+            (gql.pack_property_scalar(1::float8),'FLOAT64'),
+            (gql.pack_null_parameter('float8'),'FLOAT64'),
+            (gql.pack_property_scalar(1::int4),'INT32'),
+            (gql.pack_null_parameter('int4'),'INT32'),
+            (gql.pack_property_scalar(convert_to('s','UTF8')),'STRING'),
+            (gql.pack_null_parameter('text'),'STRING')
+        ) AS t(val,domain) LOOP
+            args := ARRAY[ROW('p',peer.val)::gql.parameter];
+            q := input.prefix||'RETURN MIN(NULL) = $p AS v';
+            ASSERT pg_temp.extremum_comparison(q,peer.domain,args),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT (SELECT count(*)=input.rows AND count(v)=0 FROM gql.request(q,args) t(v boolean)),q;
+            FOR item IN SELECT * FROM (VALUES
+                ('$p WHEN = MIN(NULL) THEN TRUE WHEN = MAX((NULL))',2,0,false),
+                ('MIN(NULL) WHEN = (NULL), = $p',1,1,false),
+                ('MAX((NULL)) WHEN = MIN(NULL) THEN TRUE WHEN = $p',2,0,false),
+                ('NULL WHEN = $p, = MIN(NULL) THEN TRUE WHEN = $p',1,1,false),
+                ('NULL WHEN = $p THEN TRUE WHEN = -MIN(NULL), = +MAX((NULL))',2,1,true),
+                ('NULL WHEN = +MAX((NULL)), = -MIN(NULL) THEN TRUE WHEN = $p',2,1,true),
+                ('MAX((NULL)) WHEN = -NULL THEN TRUE WHEN = +$p',1,1,true)
+            ) AS f(body,extrema,bare,signed_peer) LOOP
+                CONTINUE WHEN item.signed_peer AND peer.domain='STRING';
+                q := input.prefix||'RETURN CASE '||item.body||' THEN TRUE ELSE FALSE END AS v';
+                ASSERT pg_temp.case_extrema(q,peer.domain,item.extrema,item.bare,args),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=input.rows AND count(*) FILTER (WHERE v IS FALSE)=input.rows
+                        FROM gql.request(q,args) t(v boolean)),q;
+                total := total+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT total=150,total;
+END $case_extremum_parameters$;
+DROP FUNCTION pg_temp.case_extrema(text,text,integer,integer,gql.parameter[]);
+
+-- §§20.7 SR 2 (Cor.1), 20.21 SR 2 and 21.2 SR 67. An untyped
+-- unit extremum cannot supply a numeric declaration. Test all WHENs
+-- before applying ID085, even after an arm that always matches.
+DO $case_extremum_signs$
+DECLARE
+    prefix text;
+    agg text;
+    body text;
+    q text;
+    detail text;
+    n int := 0;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        FOREACH agg IN ARRAY ARRAY['MIN(NULL)','MAX((NULL))'] LOOP
+            FOREACH body IN ARRAY ARRAY[
+                'NULL = -@','@ = +NULL','-@ = MAX(NULL)',
+                'CASE NULL WHEN = -@ THEN TRUE ELSE FALSE END',
+                'CASE @ WHEN = -NULL THEN TRUE ELSE FALSE END',
+                'CASE MAX(NULL) WHEN = -@ THEN TRUE ELSE FALSE END',
+                'CASE NULL WHEN = @ THEN TRUE WHEN = -NULL THEN TRUE ELSE FALSE END',
+                'CASE NULL WHEN = -NULL, = @ THEN TRUE ELSE FALSE END',
+                'CASE NULL WHEN = -@ THEN TRUE WHEN TRUE THEN TRUE ELSE FALSE END',
+                'CASE NULL WHEN = ''abc'' THEN TRUE WHEN = -@ THEN TRUE ELSE FALSE END',
+                'CASE NULL WHEN IS NULL THEN TRUE WHEN = +@ THEN TRUE ELSE FALSE END',
+                'CASE @ WHEN IS NULL THEN TRUE WHEN = -NULL THEN TRUE ELSE FALSE END'
+            ] LOOP
+                q := prefix||'RETURN '||replace(body,'@',agg)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'accepted arithmetic without a numeric declaration in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                       AND detail='Status: error: syntax error or access rule violation',q;
+                END;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=72;
+END $case_extremum_signs$;
 
 -- §§19.3, 20.9 SR 8 c), 20.21 SR 2–3 and 21.2 SR 67.
 -- Look for a concrete numeric type across both operands before

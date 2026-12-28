@@ -16061,6 +16061,53 @@ pg_gql_test_declared_order(PG_FUNCTION_ARGS)
 /* §§20.9 SR 6 and 8 c), 21.2 SR 67. The comparison supplies a type
  * to one bare NULL under MIN or MAX. Its JSONB carrier and the outer
  * Boolean result alone cannot distinguish that type from ID085. */
+static bool
+check_extremum_operand(GqlScalarExpr *operand, const GqlValueType *row, const char *expected)
+{
+	GqlScalarExpr *factor = operand;
+	const GqlExpr *aggregate;
+	const GqlExpr *input;
+	const GqlValueType *context;
+	const GqlValueType *arg;
+	const GqlValueType *result;
+
+	while (operand->left && !operand->right && !operand->arithmetic_steps &&
+		   (operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT))
+		operand = operand->left;
+	if (operand->kind != GQL_SCALAR_REFERENCE)
+		return false;
+	aggregate = operand->reference;
+	if (!aggregate || !gql_is_vertical_aggregate(aggregate) ||
+		(aggregate->aggregate != GQL_AGG_MIN && aggregate->aggregate != GQL_AGG_MAX))
+		return false;
+	input = aggregate->operand;
+	if (!input || input->kind != GQL_EXPR_COMPOUND || !input->compound ||
+		!untyped_null_literal(input->compound))
+		return false;
+	VERIFY(aggregate->unit_extremum && aggregate->type == JSONBOID && input->type == JSONBOID);
+	VERIFY(!input->compound->default_null_type);
+	/* A missing or conflicting peer supplies no declaration. */
+	if (!*expected)
+	{
+		VERIFY(!input->compound->value.comparison_null_type);
+		return true;
+	}
+	VERIFY(check_comparison_null_operand(input->compound, NULL, expected));
+	context = input->compound->value.comparison_null_type;
+	VERIFY(context && (gql_is_numeric_family(context->family) || context->family == GQL_TYPED_STRING));
+	arg = gql_projection_site_type(input, row, false);
+	result = gql_projection_site_type(aggregate, row, true);
+	VERIFY(arg && arg->nullable && !gql_type_precedence(arg, context));
+	VERIFY(result && result->nullable && !gql_type_precedence(result, context));
+	for (; factor != operand; factor = factor->left)
+	{
+		const GqlValueType *signed_type = numeric_site_type(factor, expected, true);
+
+		VERIFY(!gql_type_precedence(signed_type, context));
+	}
+	return true;
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_extremum_comparison);
 
 Datum
@@ -16082,54 +16129,8 @@ pg_gql_test_extremum_comparison(PG_FUNCTION_ARGS)
 	test = item->compound;
 	VERIFY(test->kind == GQL_SCALAR_COMPARE && test->left && test->right);
 	row = query->sites->return_row.record;
-	for (int side = 0; side < 2; side++)
-	{
-		GqlScalarExpr *operand = side ? test->right : test->left;
-		GqlScalarExpr *factor = operand;
-		const GqlExpr *aggregate;
-		const GqlExpr *input;
-		const GqlValueType *context;
-		const GqlValueType *arg;
-		const GqlValueType *result;
-
-		while (operand->left && !operand->right && !operand->arithmetic_steps &&
-			   (operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT))
-			operand = operand->left;
-		if (operand->kind != GQL_SCALAR_REFERENCE)
-			continue;
-		aggregate = operand->reference;
-		if (!aggregate || !gql_is_vertical_aggregate(aggregate) ||
-			(aggregate->aggregate != GQL_AGG_MIN && aggregate->aggregate != GQL_AGG_MAX))
-			continue;
-		input = aggregate->operand;
-		if (!input || input->kind != GQL_EXPR_COMPOUND || !input->compound ||
-			!untyped_null_literal(input->compound))
-			continue;
-		VERIFY(aggregate->unit_extremum && aggregate->type == JSONBOID && input->type == JSONBOID);
-		VERIFY(!input->compound->default_null_type);
-		/* With no saved declaration, a plain SQL NULL parameter
-		 * cannot supply a numeric target to the extremum. */
-		if (!*expected)
-		{
-			VERIFY(!input->compound->value.comparison_null_type);
-			checked++;
-			continue;
-		}
-		VERIFY(check_comparison_null_operand(input->compound, NULL, expected));
-		context = input->compound->value.comparison_null_type;
-		VERIFY(context && (gql_is_numeric_family(context->family) || context->family == GQL_TYPED_STRING));
-		arg = gql_projection_site_type(input, row, false);
-		result = gql_projection_site_type(aggregate, row, true);
-		VERIFY(arg && arg->nullable && !gql_type_precedence(arg, context));
-		VERIFY(result && result->nullable && !gql_type_precedence(result, context));
-		for (; factor != operand; factor = factor->left)
-		{
-			const GqlValueType *signed_type = numeric_site_type(factor, expected, true);
-
-			VERIFY(!gql_type_precedence(signed_type, context));
-		}
-		checked++;
-	}
+	checked += check_extremum_operand(test->left, row, expected);
+	checked += check_extremum_operand(test->right, row, expected);
 	VERIFY(checked == 1);
 	checked_result_field(query, "v", GQL_TYPED_BOOL, true, -1);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
@@ -16628,6 +16629,90 @@ pg_gql_test_signed_set_sites(PG_FUNCTION_ARGS)
 		VERIFY(!operand->deferred_exact_scale && !primary->deferred_exact_scale &&
 			   !factor->deferred_exact_scale && !field->deferred_exact_scale);
 	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §20.7 SR 2. Count actual occurrences, not the CASE operand slot.
+ * Only the comparison operands can share the declaration. */
+static void
+check_case_extrema(GqlScalarExpr *expr, const GqlValueType *row, const char *expected,
+				   int *extrema, int *bare)
+{
+	GqlScalarExpr *primary = expr;
+
+	check_stack_depth();
+	VERIFY(expr);
+	if (expr->kind == GQL_SCALAR_OR)
+	{
+		check_case_extrema(expr->left, row, expected, extrema, bare);
+		check_case_extrema(expr->right, row, expected, extrema, bare);
+		return;
+	}
+	if (expr->kind == GQL_SCALAR_COMPARE)
+	{
+		VERIFY(expr->left && expr->left->kind == GQL_SCALAR_CASE_OPERAND && expr->right);
+		primary = expr = expr->right;
+	}
+	if (check_extremum_operand(expr, row, expected))
+	{
+		(*extrema)++;
+		return;
+	}
+	while (primary->left && !primary->right && !primary->arithmetic_steps &&
+		   (primary->kind == GQL_SCALAR_ADD || primary->kind == GQL_SCALAR_SUBTRACT))
+		primary = primary->left;
+	if (untyped_null_literal(primary))
+	{
+		VERIFY(!primary->default_null_type);
+		if (primary != expr)
+			check_signed_null_operand(expr, expected);
+		if (*expected)
+			VERIFY(check_comparison_null_operand(primary, NULL, expected));
+		else
+			VERIFY(!primary->value.comparison_null_type);
+		(*bare)++;
+	}
+	else if (primary->kind == GQL_SCALAR_CAST && primary->explicit_cast &&
+			 untyped_null_literal(primary->left))
+	{
+		VERIFY(!primary->left->value.comparison_null_type);
+		if (!strcmp(expected, "STRING"))
+			VERIFY(primary->type == TEXTOID && primary->bounds.kind == GQL_BOUND_NONE);
+		else
+			VERIFY(check_comparison_null_operand(primary, NULL, expected));
+	}
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_case_extrema);
+
+Datum
+pg_gql_test_case_extrema(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *expected = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	const GqlQuery *query;
+	const GqlValueType *row;
+	GqlScalarExpr *choice;
+	int			extrema = 0;
+	int			bare = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_NARGS() == 5 ? PG_GETARG_ARRAYTYPE_P(4) : NULL);
+	VERIFY(list_length(query->projections) == 1);
+	choice = ((GqlExpr *) linitial(query->projections))->compound;
+	VERIFY(choice && choice->kind == GQL_SCALAR_SIMPLE_CASE);
+	row = query->sites->return_row.record;
+	check_case_extrema(choice->left, row, expected, &extrema, &bare);
+	for (GqlScalarExpr *arm = choice->right; ; arm = arm->otherwise)
+	{
+		VERIFY(arm && arm->kind == GQL_SCALAR_CASE);
+		check_case_extrema(arm->left, row, expected, &extrema, &bare);
+		if (!arm->continues_conditional)
+			break;
+	}
+	VERIFY(extrema == PG_GETARG_INT32(2) && bare == PG_GETARG_INT32(3));
+	checked_result_field(query, "v", GQL_TYPED_BOOL, false, -1);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

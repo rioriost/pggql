@@ -735,7 +735,23 @@ CHAR_LENGTH の引数が UPPER、LOWER、NORMALIZE、TRIM、LEFT、RIGHT、文�
 宣言型を共有する。`-MIN(NULL)=1/2` では尺度 1000 を各位置で調べ、値だけの一致を除外した。
 両辺とも無型の NULL やその単位極値だけなら、ID085 の BOOL は算術に使えない。
 `-NULL=MAX(NULL)` は 42000、`NULL=MAX(NULL)` は比較可能とする。
-二項算術の結果から個々の入力の宣言を逆算する場合や複数の WHEN が文脈を共有する場合は保留する。
+二項算術の結果から個々の入力の宣言を逆算する場合は保留する。
+
+[simple_extremum_peers](../test/sql/query_minimum.sql) は、§20.7 SR2（Cor.1）で
+単純 CASE の各 WHEN がセレクターとの比較になることを踏まえ、コンマ列と後続の WHEN を
+すべて調べてから型を付ける。たとえば `CASE NULL WHEN = MIN(NULL) THEN TRUE
+WHEN 1e0 THEN TRUE ELSE FALSE END` では、独立した比較相手の 1e0 に従い、
+セレクター、MIN の引数、MIN の結果はすべて NULL 許容 FLOAT64 となる。
+[検査関数](../test/types.c)は各出現の型と、非 NULL の BOOL を返す公開列を別々に検査する。
+宣言の競合、単位集約以外の経路、集約引数が NULL だけの選択式になる場合は、
+この方法で具体的な数値型や文字列型を与えない。
+
+同じファイルの `case_extremum_parameters` は §20.4 SR3 と §22.1 SR5 に照らし、
+明示比較と単純 CASE の両方で数値・文字列の要求引数と同じ型の NULL を比較する。
+`case_extremum_signs` は `WHEN = -MIN(NULL)` などの単項符号を検査する。
+別の WHEN が数値型を与えるかを確認し、数値型の根拠がなく既定 BOOL しか得られない場合や、
+比較相手がすべて非数値型の場合は、先行する WHEN が一致しても空入力でも `42000` とする。
+CHAR_LENGTH を直接セレクターにした例は拡張機能の対照である。
 
 非 NULL の文字列・整数パラメーターでは、文字列と両結果の型は非 NULL だった。
 長さを型付きの整数 NULL にすると、文字列の型は非 NULL のまま、両結果は NULL 許容になり、

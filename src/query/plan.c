@@ -7616,27 +7616,22 @@ untyped_extremum_argument(const GqlScalarExpr *expr)
  * direct NULL argument share a declaration. As for NULL compared
  * directly, use the nullable type of an independently typed peer.
  * Never annotate a NULL inside a choice or a NULLIF comparison. */
-static void
-resolve_extremum_peer(GqlScalarExpr *arg, const GqlExpr *aggregate,
-					  const GqlScalarExpr *peer, GqlValueType *type)
+static GqlValueType *
+extremum_peer_type(const GqlScalarExpr *peer, GqlValueType *type)
 {
-	GqlValue   *literal = scalar_comparison_null(arg);
-
-	if (!literal || literal->comparison_null_type || !aggregate->unit_extremum || !type)
-		return;
+	if (!type)
+		return NULL;
 	/* comparison_context_type has checked the declaration. A monadic
 	 * sign preserves its primary's numeric type (§20.21 SR 2). */
 	while (monadic_sign(peer))
 		peer = peer->left;
 	if (peer->kind == GQL_SCALAR_LITERAL)
 	{
-		/* A NULL parameter can have a declared numeric type from
-		 * its frame or a saved declaration. An untyped SQL NULL
-		 * supplies no independent declaration. */
+		/* A frame or a saved declaration supplies a type even for
+		 * a NULL parameter. An untyped SQL NULL supplies none. */
 		if (peer->comparison_reference_family ||
-			((peer->value.bound_parameter || peer->value.session_parameter) &&
-			 (untyped_null_literal(peer) || !gql_is_numeric_family(type->family))))
-			return;
+			((peer->value.bound_parameter || peer->value.session_parameter) && untyped_null_literal(peer)))
+			return NULL;
 	}
 	else if (peer->kind != GQL_SCALAR_CAST || !peer->explicit_cast)
 	{
@@ -7644,17 +7639,38 @@ resolve_extremum_peer(GqlScalarExpr *arg, const GqlExpr *aggregate,
 		 * infer the operands of a dyadic expression from its result. */
 		if (!gql_is_numeric_family(type->family) ||
 			!comparison_declared_scalar(peer, NUMERIC_COMPARISON))
-			return;
+			return NULL;
 	}
 	if (type->family == GQL_TYPED_STRING)
-		literal->comparison_null_type = gql_type_variant(type, true);
+		return gql_type_variant(type, true);
 	else if ((type->family == GQL_TYPED_DEC || type->family == GQL_TYPED_FLOAT) &&
 			 type->scale >= 0 && !type->deferred_exact_scale)
 	{
 		Oid			carrier = type->family == GQL_TYPED_FLOAT ? FLOAT8OID : NUMERICOID;
 
-		literal->comparison_null_type = gql_numeric_type(carrier, type->bounds, type->scale, true);
+		return gql_numeric_type(carrier, type->bounds, type->scale, true);
 	}
+	return NULL;
+}
+
+/* Only signs can be stripped when locating an extremum. Its operand
+ * can be a choice for the default Boolean case, but only a direct
+ * literal on a unit row accepts a comparison declaration. */
+static const GqlScalarExpr *
+comparison_primary(const GqlScalarExpr *expr)
+{
+	while (monadic_sign(expr) && comparison_inference_source(expr))
+		expr = expr->left;
+	return expr;
+}
+
+static void
+resolve_extremum_peer(GqlScalarExpr *arg, const GqlExpr *aggregate, GqlValueType *type)
+{
+	GqlValue   *literal = scalar_comparison_null(arg);
+
+	if (literal && !literal->comparison_null_type && aggregate->unit_extremum && type)
+		literal->comparison_null_type = type;
 }
 
 /* §20.21 SR 2. A sign shares its primary's type. Do not infer
@@ -7663,12 +7679,10 @@ static void
 resolve_signed_extremum_peer(GqlBindings *bindings, const GqlScalarExpr *sign,
 							 const GqlScalarExpr *peer)
 {
-	const GqlScalarExpr *ref = sign;
+	const GqlScalarExpr *ref = comparison_primary(sign);
 	GqlScalarExpr *arg;
 	GqlValueType *type;
 
-	while (monadic_sign(ref) && comparison_inference_source(ref))
-		ref = ref->left;
 	if (ref == sign)
 		return;
 	arg = untyped_extremum_argument(ref);
@@ -7676,7 +7690,7 @@ resolve_signed_extremum_peer(GqlBindings *bindings, const GqlScalarExpr *sign,
 		return;
 	type = comparison_context_type(bindings, peer);
 	if (type && gql_is_numeric_family(type->family))
-		resolve_extremum_peer(arg, ref->reference, peer, type);
+		resolve_extremum_peer(arg, ref->reference, extremum_peer_type(peer, type));
 }
 
 /* §20.7 SR 2 expands each WHEN operand into a predicate against the
@@ -7689,7 +7703,26 @@ typedef struct
 	bool		conflicting;
 	bool		may_be_numeric;
 	bool		has_untyped_extremum;
+	bool		indirect_extremum;
+	GqlValueType *extremum_type;
 } WhenNullContext;
+
+static GqlScalarExpr *
+collect_case_extremum(const GqlScalarExpr *expr, WhenNullContext *context)
+{
+	const GqlScalarExpr *primary = comparison_primary(expr);
+	GqlScalarExpr *arg = untyped_extremum_argument(primary);
+
+	if (arg)
+	{
+		context->has_untyped_extremum = true;
+		if (!primary->reference->unit_extremum || !scalar_has_comparison_null_literal(arg))
+			context->indirect_extremum = true;
+		if (primary != expr)
+			context->arithmetic = expr;
+	}
+	return arg;
+}
 
 static bool
 collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test, WhenNullContext *context)
@@ -7730,15 +7763,16 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test, When
 			context->arithmetic = witness;
 		return true;
 	}
-	if (untyped_extremum_argument(test->right))
-	{
-		context->has_untyped_extremum = true;
+	if (collect_case_extremum(test->right, context))
 		return true;
-	}
 	peer = comparison_context_type(bindings, test->right);
 	if (!peer || (peer->family != GQL_TYPED_NODE && peer->family != GQL_TYPED_EDGE &&
 				  !known_scalar_result(peer)))
 		return false;
+	/* A peer eligible for a direct comparison can supply a shared
+	 * declaration only if all independently typed WHENs agree. */
+	if (!context->extremum_type)
+		context->extremum_type = extremum_peer_type(test->right, peer);
 	peer = gql_type_variant(peer, true);
 	/* Different declarations prevent a shared annotation. Continue
 	 * collecting: a later peer can still supply a numeric context. */
@@ -7769,13 +7803,13 @@ signed_comparison_null(GqlScalarExpr *expr)
 }
 
 static void
-resolve_when_null(GqlScalarExpr *test, GqlValueType *type, bool default_extrema)
+resolve_when_null(GqlScalarExpr *test, GqlValueType *type, GqlValueType *extremum_type)
 {
 	check_stack_depth();
 	if (test->kind == GQL_SCALAR_OR)
 	{
-		resolve_when_null(test->left, type, default_extrema);
-		resolve_when_null(test->right, type, default_extrema);
+		resolve_when_null(test->left, type, extremum_type);
+		resolve_when_null(test->right, type, extremum_type);
 	}
 	else if (test->kind == GQL_SCALAR_COMPARE && test->left->kind == GQL_SCALAR_CASE_OPERAND)
 	{
@@ -7785,12 +7819,18 @@ resolve_when_null(GqlScalarExpr *test, GqlValueType *type, bool default_extrema)
 			literal = signed_comparison_null(test->right);
 		if (literal)
 			literal->comparison_null_type = type;
-		else if (default_extrema)
+		else
 		{
-			GqlScalarExpr *arg = untyped_extremum_argument(test->right);
+			const GqlScalarExpr *primary = comparison_primary(test->right);
+			GqlScalarExpr *arg = untyped_extremum_argument(primary);
 
-			if (arg)
-				arg->default_null_type = true;
+			if (arg && (primary == test->right || gql_is_numeric_family(type->family)))
+			{
+				if (type->family == GQL_TYPED_BOOL)
+					arg->default_null_type = true;
+				else
+					resolve_extremum_peer(arg, primary->reference, extremum_type);
+			}
 		}
 	}
 }
@@ -7965,13 +8005,12 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
 	{
 		WhenNullContext context = {0};
-		GqlScalarExpr *selector_arg = untyped_extremum_argument(expr->left);
+		GqlScalarExpr *selector_arg = collect_case_extremum(expr->left, &context);
 
 		check_nested_choice_null_signs(expr->left);
 		/* Attach the declaration to the original selector. The WHEN
 		 * placeholder remains a runtime slot. */
 		literal = scalar_comparison_null(expr->left);
-		context.has_untyped_extremum = selector_arg != NULL;
 		if (selector_arg || collect_untyped_null_inputs(expr->left, &context.arithmetic))
 		{
 			for (const GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
@@ -7979,11 +8018,11 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 				if (!collect_when_null_context(bindings, arm->left, &context))
 					return;
 			type = context.type;
-			/* A later WHEN can still constrain the selector. A shared
-			 * Boolean declaration agrees with the nullable default if
-			 * there are no competing types or arithmetic constraints. */
-			if (context.has_untyped_extremum &&
-				((type && type->family != GQL_TYPED_BOOL) || context.arithmetic || context.requires_string))
+			/* §20.7 SR 2 (Cor.1). Do not annotate any shared
+			 * occurrence until all comparisons have been collected.
+			 * Neither ID085 nor a sign supplies a numeric peer. */
+			if (context.indirect_extremum &&
+				(context.arithmetic || (type && type->family != GQL_TYPED_BOOL)))
 				return;
 			/* §20.7 SR 2 (Cor.1), §20.21 SR 2–3. Neither ID085 nor
 			 * exclusively nonnumeric peers can type the arithmetic.
@@ -7992,11 +8031,19 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 			if (context.arithmetic)
 			{
 				if (!context.may_be_numeric && (type || !context.requires_string))
-					check_contextless_arithmetic(context.arithmetic);
+				{
+					/* A signed unit extremum is not a literal. Its
+					 * untyped argument was checked during collection. */
+					if (context.has_untyped_extremum)
+						check_arithmetic_family(context.arithmetic, GQL_DEFAULT_NULL_OID);
+					else
+						check_contextless_arithmetic(context.arithmetic);
+				}
 				if (!type || !gql_is_numeric_family(type->family))
 					return;
 			}
-			if (context.conflicting)
+			if (context.conflicting ||
+				(context.has_untyped_extremum && type && type->family != GQL_TYPED_BOOL && !context.extremum_type))
 				return;
 			/* A NULL-only choice has no single selector literal to
 			 * annotate. Its direct WHEN NULLs still share the context.
@@ -8013,16 +8060,25 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 			if (literal)
 				literal->comparison_null_type = type;
 			if (selector_arg)
-				selector_arg->default_null_type = true;
+			{
+				if (type->family == GQL_TYPED_BOOL)
+					selector_arg->default_null_type = true;
+				else
+					resolve_extremum_peer(selector_arg, comparison_primary(expr->left)->reference,
+										  context.extremum_type);
+			}
 		}
 		else
+		{
 			type = comparison_context_type(bindings, expr->left);
+			context.extremum_type = extremum_peer_type(expr->left, type);
+		}
 		if (type)
 		{
 			type = gql_type_variant(type, true);
 			for (GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
 				 arm = arm->continues_conditional ? arm->otherwise : NULL)
-				resolve_when_null(arm->left, type, type->family == GQL_TYPED_BOOL);
+				resolve_when_null(arm->left, type, context.extremum_type);
 		}
 		return;
 	}
@@ -8079,7 +8135,8 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 			if (type && type->family == GQL_TYPED_BOOL)
 				arg->default_null_type = true;
 			else
-				resolve_extremum_peer(arg, (left_arg ? expr->left : expr->right)->reference, peer, type);
+				resolve_extremum_peer(arg, (left_arg ? expr->left : expr->right)->reference,
+								  extremum_peer_type(peer, type));
 		}
 	}
 	if (literal)

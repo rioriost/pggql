@@ -1622,6 +1622,15 @@ class InventoryTests(unittest.TestCase):
         for key in ("20.8:SR6", "20.22:SR4"):
             self.assertEqual(rules[key].scope, "excluded", key)
         for case, keys in (
+            ("simple_extremum_peers", (
+                "19.3:SR2", "19.3:GR2", "20.7:SR2", "20.9:SR6",
+                "20.9:SR8", "20.21:SR2", "21.2:SR67", "22.13:SR2")),
+            ("case_extremum_parameters", (
+                "19.3:SR2", "19.3:GR2", "20.4:SR3", "20.7:SR2",
+                "20.9:SR6", "20.9:SR8", "20.21:SR2", "21.2:SR67",
+                "22.1:SR5", "22.13:SR2")),
+            ("case_extremum_signs", (
+                "20.7:SR2", "20.21:SR2", "21.2:SR67", "23.1:42000")),
             ("reference_implicit_peers", (
                 "19.3:SR2", "19.3:GR2", "20.7:SR1", "20.7:SR2",
                 "20.7:SR5", "20.21:SR2", "21.2:SR67", "22.13:SR2")),
