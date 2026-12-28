@@ -7774,8 +7774,14 @@ request_operand_families(Oid family)
 	}
 }
 
+static bool
+nullif_runtime_family(Oid family)
+{
+	return family == BOOLOID || family == TEXTOID || family == NUMERICOID;
+}
+
 static void
-check_request_null_pair(const GqlScalarExpr *a, const GqlScalarExpr *b)
+check_request_null_pair(const GqlScalarExpr *a, const GqlScalarExpr *b, bool implicit)
 {
 	bool		left = plain_request_null(a);
 	const GqlScalarExpr *declared;
@@ -7784,7 +7790,14 @@ check_request_null_pair(const GqlScalarExpr *a, const GqlScalarExpr *b)
 		return;
 	declared = comparison_declared_scalar(left ? b : a, SCALAR_COMPARISON);
 	if (declared)
-		constrain_request_null(left ? a : b, request_operand_families(scalar_builtin_family(declared)));
+	{
+		Oid			family = scalar_builtin_family(declared);
+
+		/* IW006. A NULLIF hint must not become a requirement here,
+		 * even for a peer such as CAST that is resolved only now. */
+		if (!implicit || !nullif_runtime_family(family))
+			constrain_request_null(left ? a : b, request_operand_families(family));
+	}
 }
 
 /* A simple CASE uses a placeholder at the comparison site. Examine
@@ -7799,7 +7812,7 @@ check_request_null_when(const GqlScalarExpr *selector, const GqlScalarExpr *test
 		check_request_null_when(selector, test->right);
 	}
 	else if (test->kind == GQL_SCALAR_COMPARE && test->left->kind == GQL_SCALAR_CASE_OPERAND)
-		check_request_null_pair(selector, test->right);
+		check_request_null_pair(selector, test->right, false);
 	else if (boolean_program_normalized(test))
 		constrain_request_null(selector, GQL_TYPED_STRING);
 }
@@ -7817,7 +7830,7 @@ check_request_null_operands(const GqlScalarExpr *expr)
 			check_request_null_when(expr->left, arm->left);
 	}
 	else if (expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_NULLIF)
-		check_request_null_pair(expr->left, expr->right);
+		check_request_null_pair(expr->left, expr->right, expr->kind == GQL_SCALAR_NULLIF);
 	else if (scalar_is_arithmetic(expr))
 	{
 		/* §§20.21, 20.26 and 20.28. Signs and products admit durations.
@@ -18036,12 +18049,11 @@ check_expression_comparison_types(const GqlScalarExpr *expr, Oid left, Oid right
 {
 	/*
 	 * §20.7 SR 1 b and §24.3. NULLIF's implicit equality is evaluated
-	 * when reached. The BOOL/STRING comparison can use the runtime
-	 * scalar comparator, including its NULL behavior.
+	 * when reached. The scalar comparator handles NULL and reports
+	 * 22G04 for incomparable non-NULL values in these families.
 	 */
 	if (expr->request_semantics && expr->kind == GQL_SCALAR_NULLIF &&
-		((left == BOOLOID && right == TEXTOID) ||
-		 (left == TEXTOID && right == BOOLOID)))
+		nullif_runtime_family(left) && nullif_runtime_family(right))
 		return;
 	check_scalar_comparison_types(left, right, scalar_type_sqlstate(expr));
 }
@@ -39661,7 +39673,7 @@ emit_hybrid_comparison(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *t
 	bool		reference = OidIsValid(element_reference_type(left_family)) ||
 		OidIsValid(element_reference_type(right_family));
 
-	check_scalar_comparison_types(left_family, right_family, scalar_type_sqlstate(test));
+	check_expression_comparison_types(test, left_family, right_family);
 	if (right_family == graphid)
 	{
 		StringInfoData identity;
@@ -41001,7 +41013,8 @@ emit_hybrid_frame(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
 	}
 	else if (value->kind == GQL_SCALAR_NULLIF)
 	{
-		GqlScalarExpr equality = {.left = value->left, .right = value->right, .comparison = GQL_COMPARE_EQ,
+		GqlScalarExpr equality = {.kind = GQL_SCALAR_NULLIF, .comparison = GQL_COMPARE_EQ,
+			.left = value->left, .right = value->right,
 			.request_semantics = value->request_semantics};
 
 		if (scalar_natural_type(value) != JSONBOID && emit_hybrid_json_binary(sql, hybrid, value, false))

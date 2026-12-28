@@ -9317,13 +9317,12 @@ parameter_comparison_group(GqlParameterUses *first)
 	 * Conflicting NULLIF hints do not impose a static type error. */
 	if (!adjacent.families)
 	{
-		if (fallback.families == (GQL_TYPED_BOOL | GQL_TYPED_STRING))
-			/* Bind the host default explicitly. Otherwise the planner
-			 * would constrain the shared NULL to both families. */
-			adjacent.families = GQL_TYPED_BOOL;
-		else if (fallback.families == GQL_TYPED_BOOL || fallback.families == GQL_TYPED_STRING ||
-				 !(fallback.families & ~(GQL_TYPED_INT | GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
+		if (fallback.families == GQL_TYPED_BOOL || fallback.families == GQL_TYPED_STRING ||
+			!(fallback.families & ~(GQL_TYPED_INT | GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
 			adjacent = fallback;
+		else
+			/* Incompatible hints leave the host default, nullable BOOL. */
+			adjacent.families = GQL_TYPED_BOOL;
 	}
 	foreach(cell, group)
 	{

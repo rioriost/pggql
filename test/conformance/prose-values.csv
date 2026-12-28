@@ -370,7 +370,7 @@ key,scope,tests,reason,verdict,basis
 4.16.8:D6,excluded,,The GV72 empty type is below every value type,,
 4.16.8:D7,excluded,,GV70 descriptors specify the null family and preferred immaterial name and nullability,,
 4.16.8:D8,excluded,,GV70 equivalence and normalization depend on nullability,,
-4.16.8:D9,required,query_value_types/value_identity query_semantics/truth_tables,The null value is essentially comparable with every value even without GV70,,
+4.16.8:D9,required,query_minimum/nullif_numeric_comparison query_value_types/value_identity query_semantics/truth_tables,The null value is essentially comparable with every value even without GV70,,
 4.16.8:D10,reference,,Null value assignment follows 4.17.3 independently of GV71,,
 4.16.8:D11,excluded,,A GV72 empty site cannot supply or receive an instance,,
 4.17.1:D1,required,query_binding_tables/request_context query_binding_tables/parameter_sources query_graph_ddl/session_validation query_minimum/catalog tap/004_session query_binding_tables/table_rows,Site lifetime is independent of declared type,pass,The same scalar can occupy a graph property and a session slot and a single request argument. Ownership follows the containing graph or session or request independently of type

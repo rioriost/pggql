@@ -3250,6 +3250,143 @@ BEGIN
     END LOOP;
 END $nullif_implicit_comparison$;
 
+-- §§5.3.2.4, 20.7 SR 1(b) and 24.3. Keep the enclosing expressions
+-- from static_order. Only the implicit comparison depends on whether
+-- evaluation reaches two non-null operands.
+DO $nullif_numeric_order$
+DECLARE
+    t record;
+    q text;
+    flags jsonb;
+    observed text;
+    detail text;
+    n integer := 0;
+BEGIN
+    FOR t IN SELECT * FROM (VALUES
+        ('RETURN %s AS ok','22G04','22G04'),
+        ('MATCH (n:#) RETURN %s AS ok','22G04','empty'),
+        ('MATCH (n:# WHERE %s) RETURN TRUE AS ok','22G04','empty'),
+        ('MATCH (n:#) WHERE %s RETURN TRUE AS ok','22G04','empty'),
+        ('MATCH (n:#) OPTIONAL MATCH (m:#) WHERE %s RETURN TRUE AS ok','22G04','empty'),
+        ('MATCH (n:#) MATCH (m:#) WHERE %s RETURN TRUE AS ok','22G04','empty'),
+        ('MATCH (n:#) WHERE FALSE AND %s RETURN TRUE AS ok','empty','empty'),
+        ('RETURN CASE WHEN TRUE THEN TRUE ELSE %s END AS ok','true','true'),
+        ('RETURN TRUE OR %s AS ok','true','true'),
+        ('RETURN COALESCE(TRUE,%s) AS ok','true','true'),
+        ('RETURN CASE WHEN 1/0=0 THEN TRUE ELSE %s END AS ok','22012','22012'),
+        ('RETURN COALESCE(1/0=0,%s) AS ok','22012','22012'),
+        ('RETURN EXISTS { MATCH (m:#) RETURN %s AS v } AS ok','22G04','false'),
+        ('RETURN EXISTS { MATCH (m:#) WHERE %s RETURN TRUE AS v } AS ok','22G04','false'),
+        ('RETURN EXISTS { MATCH (m:#) RETURN %s AS v LIMIT 0 } AS ok','22G04','false'),
+        ('RETURN CASE WHEN FALSE THEN EXISTS { MATCH (m:#) RETURN %s AS v } ELSE TRUE END AS ok',
+            'true','true')
+    ) contexts(enclosing,present,absent)
+    CROSS JOIN (VALUES ('N'),('Missing')) inputs(label)
+    CROSS JOIN (VALUES ('NULLIF(TRUE,1)',NULL),('NULLIF(1,''ant'') IS NULL',NULL),
+        ('TRUE=1','='),('CASE TRUE WHEN 1 THEN NULL ELSE TRUE END','1 THEN NULL')) forms(body,site)
+    WHERE label='N' OR strpos(enclosing,'#')>0
+    LOOP
+        q:=format(replace(t.enclosing,'#',t.label),t.body);
+        flags:=pg_temp.arm_features(q,q,1,'GQ13','LIMIT');
+        IF strpos(q,'OPTIONAL')=0 THEN
+            flags:=flags||pg_temp.arm_features(q,q,1,'GA04','MATCH');
+        END IF;
+        IF t.site IS NOT NULL THEN
+            flags:=flags||pg_temp.arm_features(q,t.body,1,'GA04',t.site);
+        END IF;
+        ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+        BEGIN
+            SELECT coalesce(string_agg(coalesce(ok::text,'null'),','),'empty')
+                INTO observed FROM gql.request(q) r(ok boolean);
+        EXCEPTION WHEN SQLSTATE '22G04' OR division_by_zero OR SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS observed=RETURNED_SQLSTATE, detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail=CASE observed
+                WHEN '22G04' THEN 'Status: error: data exception - values not comparable'
+                WHEN '22012' THEN 'Status: error: data exception - division by zero'
+                ELSE 'Status: error: syntax error or access rule violation' END,q;
+        END;
+        ASSERT observed=CASE WHEN t.site IS NOT NULL THEN '42000'
+            WHEN t.label='N' THEN t.present ELSE t.absent END,q||' returned '||observed;
+        n:=n+1;
+    END LOOP;
+    ASSERT n=104;
+END $nullif_numeric_order$;
+
+-- A NULL or an unselected comparison preserves the first operand.
+-- Check the receiving type and binary representation independently of
+-- GQL equality, including -0, decimal scale and an embedded NUL.
+DO $nullif_numeric_comparison$
+DECLARE
+    t record;
+    args gql.parameter[];
+    q text;
+    ok boolean;
+    detail text;
+    accepted integer := 0;
+    rejected integer := 0;
+BEGIN
+    FOR t IN WITH samples(carrier,num,val,typed,bytes) AS (VALUES
+        ('boolean',false,gql.pack_property_scalar(false),gql.pack_null_parameter('bool'),
+            record_send(ROW(false))),
+        ('integer',true,gql.pack_property_scalar(-2147483647::int4),gql.pack_null_parameter('int4'),
+            record_send(ROW(-2147483647::int4))),
+        ('float8',true,gql.pack_property_scalar('-0'::float8),gql.pack_null_parameter('float8'),
+            record_send(ROW('-0'::float8))),
+        ('numeric',true,gql.pack_exact_scalar(9007199254740993.2500),gql.pack_null_parameter('numeric',4),
+            record_send(ROW(9007199254740993.2500))),
+        ('gql.property_scalar',false,gql.pack_property_scalar(decode('610062','hex')),
+            gql.pack_null_parameter('text'),record_send(ROW(gql.pack_property_scalar(decode('610062','hex')))))
+    )
+    SELECT a.carrier,a.bytes,l_null,r_null,
+           CASE WHEN l_null THEN a.typed ELSE a.val END AS lhs,
+           CASE WHEN r_null THEN b.typed ELSE b.val END AS rhs
+    FROM samples a CROSS JOIN samples b
+    CROSS JOIN (VALUES (false,false),(false,true),(true,false),(true,true)) slots(l_null,r_null)
+    WHERE a.num<>b.num
+    LOOP
+        args:=ARRAY[ROW('p',t.lhs)::gql.parameter,ROW('f',t.rhs)::gql.parameter];
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN NULLIF($p,$f) AS m',
+            'MATCH (:N) RETURN NULLIF($p,$f) AS v NEXT RETURN v AS m',
+            'RETURN CASE WHEN TRUE THEN $p ELSE NULLIF($p,$f) END AS m'
+        ] LOOP
+            ASSERT pg_temp.check_shared_headings(q,'',pg_temp.arm_features(q,q,1,'GQ20','NEXT')),q;
+            BEGIN
+                EXECUTE format('SELECT count(*)=$3 AND count(*) FILTER
+                    (WHERE CASE WHEN $4 THEN m IS NULL ELSE record_send(ROW(m))=$5 END)=$3
+                    FROM gql.request($1,$2) r(m %s)',t.carrier)
+                    INTO STRICT ok USING q,args,CASE WHEN q LIKE 'MATCH %' THEN 2 ELSE 1 END,t.l_null,t.bytes;
+                ASSERT ok AND (t.l_null OR t.r_null OR strpos(q,'ELSE')>0),q;
+                accepted:=accepted+1;
+            EXCEPTION WHEN SQLSTATE '22G04' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT NOT t.l_null AND NOT t.r_null AND strpos(q,'ELSE')=0,q;
+                ASSERT detail='Status: error: data exception - values not comparable',q;
+                rejected:=rejected+1;
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT accepted=120 AND rejected=24;
+
+    -- IW006. Weak comparands can disagree. A derived operand must
+    -- not impose a second declaration on the unframed parameter.
+    args:=ARRAY[ROW('p',NULL)::gql.parameter,
+                ROW('s',gql.pack_property_scalar('cat'::bytea))::gql.parameter,
+                ROW('d',gql.pack_exact_scalar(7.0000))::gql.parameter];
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN NULLIF($p,$s) IS NULL AS x,NULLIF($p,$d) IS NULL AS y,$p AS z',
+        'RETURN NULLIF($p,$d) IS NULL AS x,NULLIF($p,$s) IS NULL AS y,$p AS z'
+    ] LOOP
+        ASSERT (SELECT x AND y AND z IS NULL FROM gql.request(q,args) r(x bool,y bool,z bool)),q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN UPPER($p) IS NULL AS x,NULLIF($p,CAST(1 AS INT)) IS NULL AS y',
+        'RETURN NULLIF($p,CAST(1 AS INT64)) IS NULL AS x,NULLIF($p,CAST(TRUE AS BOOL)) IS NULL AS y'
+    ] LOOP
+        ASSERT (SELECT x AND y FROM gql.request(q,args) r(x bool,y bool)),q;
+    END LOOP;
+END $nullif_numeric_comparison$;
+
 -- §§20.21 SR 2, 20.22 GR 5. A field keeps its own integer range,
 -- including through ABS and extrema. A CASE (including NULLIF) or
 -- dyadic expression combines exact numbers at general precision.
@@ -12057,7 +12194,7 @@ DECLARE
         '1 = TRUE','TRUE < 1','TRUE+1=0','(TRUE-1)=0','UPPER(1) IS NULL',
         'SUM(TRUE) IS NULL','AVG(FALSE) IS NULL','COUNT(missing) = 0',
         'CASE WHEN 1 THEN TRUE ELSE FALSE END','CASE WHEN FALSE THEN 1 ELSE TRUE END',
-        'COALESCE(TRUE,1)','NULLIF(TRUE,1)','1 || TRUE IS NULL','NOT (1=TRUE)','(1=TRUE) IS FALSE',
+        'COALESCE(TRUE,1)','1 || TRUE IS NULL','NOT (1=TRUE)','(1=TRUE) IS FALSE',
         'EXISTS { MATCH (q) RETURN missing AS v }','EXISTS { MATCH (q) RETURN 1 AS v,2 AS v }',
         'EXISTS { MATCH (q) RETURN 1 }','EXISTS { MATCH (q) WHERE missing=1 RETURN q }',
         'EXISTS { MATCH (q) RETURN q ORDER BY unknown_name }','EXISTS { RETURN * }',
