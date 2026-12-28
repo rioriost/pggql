@@ -33553,6 +33553,56 @@ request_integer_literal_cast(const GqlScalarExpr *expr, const GqlScalarSource *s
 		 (use_open_source && scalar_operand_is_open(expr->left, source)));
 }
 
+/* §20.8 GR 4 b, j. Only explicit casts can stringify an exact
+ * number. Keep a dynamic source tagged until evaluation; a JSONB
+ * number alone cannot distinguish exact from approximate. For static
+ * exact sources send the declared scale, including scale zero. */
+static bool
+emit_character_cast(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source,
+					bool conditional, bool json)
+{
+	bool		frame;
+	int			scale = -1;
+
+	if (expr->kind != GQL_SCALAR_CAST || !expr->request_semantics || expr->type != TEXTOID ||
+		expr->assignment_candidates || expr->assignment_bounds)
+		return false;
+	frame = expr->explicit_cast && scalar_operand_is_open(expr->left, source);
+	if (!frame && expr->explicit_cast)
+	{
+		Oid			input = scalar_natural_type(expr->left);
+
+		if (input == INT4OID || input == INT8OID || input == NUMERICOID)
+			scale = scalar_exact_scale(expr->left);
+	}
+	if (scale > GQL_MAX_EXACT_SCALE)
+		scale = -1;
+	if (!frame && scale < 0 && expr->bounds.kind != GQL_BOUND_LENGTH)
+		return false;
+	if (!json)
+		appendStringInfoString(sql, "gql._cast_property(");
+	appendStringInfo(sql, "gql._eval_unit_jsonb(pg_catalog.decode('%02x%08x%08x",
+					 GQL_BOOL_PROGRAM_CHARACTER_CAST, expr->bounds.lower,
+					 expr->bounds.kind == GQL_BOUND_LENGTH ? expr->bounds.upper : GQL_MAX_STRING_CHARS);
+	if (scale >= 0)
+		appendStringInfo(sql, "%08x", scale);
+	appendStringInfoString(sql, "', 'hex'), ROW(), ARRAY[");
+	if (frame)
+	{
+		appendStringInfoString(sql, "]::pg_catalog.jsonb[], ARRAY[gql.property_scalar_send(");
+		emit_scalar_cast(sql, expr->left, source, conditional, gql_type_oid("property_scalar"));
+		appendStringInfoString(sql, ")]::pg_catalog.bytea[])");
+	}
+	else
+	{
+		emit_scalar_value(sql, expr->left, source, conditional);
+		appendStringInfoString(sql, "]::pg_catalog.jsonb[], ARRAY[]::pg_catalog.bytea[])");
+	}
+	if (!json)
+		emit_property_cast_suffix(sql, TEXTOID, true);
+	return true;
+}
+
 static void
 emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
 				 const GqlScalarSource *source, bool conditional, Oid type)
@@ -33717,20 +33767,8 @@ emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
 		emit_request_diagnostics_end(sql, expr->request_semantics);
 		return;
 	}
-	/* The source tag decides whether exceeding MAXL is a warning
-	 * or an exception. Do not fold a warning in an unselected arm. */
-	if (expr->kind == GQL_SCALAR_CAST && expr->request_semantics &&
-		expr->type == TEXTOID && type == TEXTOID && expr->bounds.kind == GQL_BOUND_LENGTH &&
-		!expr->assignment_candidates && !expr->assignment_bounds)
-	{
-		appendStringInfo(sql, "gql._cast_property(gql._eval_unit_jsonb(pg_catalog.decode("
-						 "'%02x%08x%08x', 'hex'), ROW(), ARRAY[",
-						 GQL_BOOL_PROGRAM_CHARACTER_CAST, expr->bounds.lower, expr->bounds.upper);
-		emit_scalar_value(sql, expr->left, source, conditional);
-		appendStringInfoString(sql, "]::pg_catalog.jsonb[], ARRAY[]::pg_catalog.bytea[])");
-		emit_property_cast_suffix(sql, type, true);
+	if (type == TEXTOID && emit_character_cast(sql, expr, source, conditional, false))
 		return;
-	}
 	if (expr->kind == GQL_SCALAR_CAST && expr->request_semantics && expr->type == BYTEAOID &&
 		type == BYTEAOID && expr->bounds.kind == GQL_BOUND_LENGTH && !expr->assignment_bounds)
 	{
@@ -39265,6 +39303,8 @@ emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 				appendStringInfoChar(sql, ')');
 				return;
 			}
+			if (emit_character_cast(sql, expr, source, conditional, true))
+				return;
 			emit_scalar_to_jsonb(sql, expr->type);
 			emit_scalar_cast(sql, expr->bounds.kind == GQL_BOUND_NONE && !expr->assignment_candidates &&
 							 !request_integer_literal_cast(expr, source) ? expr->left : expr,

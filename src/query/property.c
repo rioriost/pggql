@@ -4379,6 +4379,96 @@ read_property_program_inputs(HeapTupleHeader header, GqlBooleanInputs *inputs, u
 	return copies;
 }
 
+/* §4.12.6 and §22.20 SR 5 h. For a material exact value with k
+ * integral digits and minimum scale s, every containing DECIMAL(p,t)
+ * has t >= s and p >= max(1,k+t). Only the least such decimal can win.
+ * Keep just the first containing binary integer by effective precision.
+ * INT64 precedes UINT(18) on the equal 63-bit precision tie (IW021). */
+GqlTypeBounds
+gql_exact_source_type(Numeric number)
+{
+	static const GqlTypeBounds integers[] = {
+		{GQL_BOUND_SIGNED, 0, 8}, {GQL_BOUND_UNSIGNED, 0, 8},
+		{GQL_BOUND_SIGNED, 0, 16}, {GQL_BOUND_UNSIGNED, 0, 16},
+		{GQL_BOUND_SIGNED, 0, 32}, {GQL_BOUND_UNSIGNED, 0, 32},
+		{GQL_BOUND_SIGNED, 0, 64}, {GQL_BOUND_UNSIGNED, 0, 64},
+		{GQL_BOUND_SIGNED, 0, 128}, {GQL_BOUND_UNSIGNED, 0, 128},
+		{GQL_BOUND_SIGNED, 0, 256}, {GQL_BOUND_UNSIGNED, 0, 256}
+	};
+	GqlValueType decimal = {.family = GQL_TYPED_DEC, .max_items = -1};
+	GqlValueType binary = {.family = GQL_TYPED_DEC, .max_items = -1};
+	char	   *text;
+	const char *start;
+	int			scale;
+	int			digits;
+	bool		overflow = false;
+	int64		integer;
+
+	if (numeric_is_nan(number) || numeric_is_inf(number))
+		elog(ERROR, "expected a finite GQL exact number");
+	scale = DatumGetInt32(DirectFunctionCall1(numeric_min_scale, NumericGetDatum(number)));
+	text = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(number)));
+	start = text + (*text == '-');
+	digits = *start == '0' ? 0 : strcspn(start, ".");
+	pfree(text);
+	decimal.scale = scale;
+	decimal.bounds = (GqlTypeBounds) {GQL_BOUND_DECIMAL, scale, Max(1, digits + scale)};
+	if (scale || digits > 78)	/* UINT256 has 78 digits. */
+		return decimal.bounds;
+	integer = numeric_int8_opt_error(number, &overflow);
+	for (int i = 0; i < lengthof(integers); i++)
+	{
+		int			bits = integers[i].upper;
+		bool		uns = integers[i].kind == GQL_BOUND_UNSIGNED;
+
+		if (overflow && (bits < 64 || (bits == 64 && !uns)))
+			continue;
+		binary.bounds = integers[i];
+		if (gql_type_precedence(&binary, &decimal) >= 0)
+			break;
+		if (overflow)
+		{
+			if (gql_type_bounds_match(NumericGetDatum(number), NUMERICOID, binary.bounds))
+				return binary.bounds;
+		}
+		else
+		{
+			int64		limit;
+
+			if (bits == 64)
+				return binary.bounds;
+			limit = INT64CONST(1) << (bits - !uns);
+			if (integer >= (uns ? 0 : -limit) && integer < limit)
+				return binary.bounds;
+		}
+	}
+	return decimal.bounds;
+}
+
+/* §20.8 GR 4 j i. No integer zero before a fractional point is
+ * necessary in an exact literal. A static source retains its declared
+ * scale; a dynamic one uses the selected material type (GR 4 b). */
+static text *
+exact_character_value(Numeric number, int scale)
+{
+	Numeric		scaled;
+	char	   *literal;
+	char	   *start;
+	text	   *result;
+
+	if (scale < 0)
+		scale = gql_exact_source_type(number).lower;
+	scaled = DatumGetNumeric(DirectFunctionCall2(numeric_round, NumericGetDatum(number), Int32GetDatum(scale)));
+	literal = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(scaled)));
+	start = literal + (*literal == '-');
+	if (start[0] == '0' && start[1] == '.')
+		memmove(start, start + 1, strlen(start));
+	result = cstring_to_text(literal);
+	pfree(literal);
+	pfree(scaled);
+	return result;
+}
+
 /* §20.8 GR 4 j iii and v. Only a character source allows
  * truncation. Keep the original tag until that decision, and report
  * 01004 only when a selected arm discards non-space characters. */
@@ -4389,32 +4479,67 @@ eval_character_cast(StringInfo code, const GqlBooleanInputs *inputs)
 	int			maxlen;
 	int			n;
 	int			delta;
-	Jsonb	   *input;
-	JsonbValue	value;
+	int			scale = -1;
+	Jsonb	   *input = NULL;
 	JsonbValue	result = {.type = jbvString};
-	bool		isnull;
-	Datum		converted;
-	text	   *str;
+	bool		character = false;
+	text	   *str = NULL;
 	int			bytes;
 	char	   *data;
+	bool		framed = inputs->nconstants[1] == 1;
 
 	code->cursor++;
 	minlen = pq_getmsgint(code, 4);
 	maxlen = pq_getmsgint(code, 4);
+	if (!framed && code->cursor < code->len)
+	{
+		scale = pq_getmsgint(code, 4);
+		if (scale < 0 || scale > GQL_MAX_EXACT_SCALE)
+			invalid_boolean_program();
+	}
 	pq_getmsgend(code);
-	if (inputs->nconstants[0] != 1 || inputs->nconstants[1] != 0 ||
+	if (inputs->nconstants[0] != (framed ? 0 : 1) || inputs->nconstants[1] > 1 ||
 		inputs->count || inputs->capture_count || minlen < 0 || maxlen < 1 ||
 		minlen > maxlen || maxlen > GQL_MAX_STRING_CHARS)
 		invalid_boolean_program();
-	if (inputs->constant_nulls[0][0])
+	if (inputs->constant_nulls[framed][0])
 		return NULL;
-	input = DatumGetJsonbP(inputs->constants[0][0]);
-	if (!JsonbExtractScalar(&input->root, &value))
-		invalid_boolean_program();
-	converted = gql_cast_property(input, TEXTOID, &isnull, true);
-	if (isnull)
-		return NULL;
-	str = DatumGetTextPP(converted);
+	if (framed)
+	{
+		GqlPropertyScalar scalar;
+
+		gql_decode_property_scalar(DatumGetByteaPP(inputs->constants[1][0]), &scalar);
+		if (scalar.kind == GQL_PROPERTY_EXACT || scalar.kind == GQL_PROPERTY_INT)
+		{
+			Numeric		number = property_as_numeric(&scalar);
+
+			str = exact_character_value(number, -1);
+			pfree(number);
+		}
+		else
+			input = property_scalar_to_jsonb(&scalar);
+	}
+	else
+		input = DatumGetJsonbP(inputs->constants[0][0]);
+	if (input)
+	{
+		JsonbValue	value;
+
+		if (!JsonbExtractScalar(&input->root, &value))
+			invalid_boolean_program();
+		character = value.type == jbvString;
+		if (value.type == jbvNumeric && scale >= 0)
+			str = exact_character_value(value.val.numeric, scale);
+		else
+		{
+			bool		isnull;
+			Datum		converted = gql_cast_property(input, TEXTOID, &isnull, true);
+
+			if (isnull)
+				return NULL;
+			str = DatumGetTextPP(converted);
+		}
+	}
 	bytes = VARSIZE_ANY_EXHDR(str);
 	data = VARDATA_ANY(str);
 	n = pg_mbstrlen_with_len(data, bytes);
@@ -4432,7 +4557,7 @@ eval_character_cast(StringInfo code, const GqlBooleanInputs *inputs)
 	{
 		int			clip = pg_mbcharcliplen(data, bytes, maxlen);
 
-		if (value.type != jbvString)
+		if (!character)
 			ereport(ERROR,
 					(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
 					 errmsg("GQL cast result exceeds the target length"),

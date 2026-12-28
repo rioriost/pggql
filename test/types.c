@@ -17674,3 +17674,23 @@ pg_gql_test_property_inheritance(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §4.12.6. Inspect the actual material source before its use in a
+ * dynamic cast. A formatted string cannot distinguish integer widths. */
+PG_FUNCTION_INFO_V1(pg_gql_test_exact_source);
+
+Datum
+pg_gql_test_exact_source(PG_FUNCTION_ARGS)
+{
+	Numeric		number = PG_GETARG_NUMERIC(0);
+	GqlTypeBounds b = gql_exact_source_type(number);
+	GqlValueType *t = gql_numeric_type(NUMERICOID, b, b.lower, false);
+
+	VERIFY(!t->nullable && t->family == GQL_TYPED_DEC && !t->open);
+	VERIFY(gql_type_bounds_match(NumericGetDatum(number), NUMERICOID, b));
+	VERIFY(b.kind == GQL_BOUND_DECIMAL || b.kind == GQL_BOUND_SIGNED || b.kind == GQL_BOUND_UNSIGNED);
+	if (b.kind == GQL_BOUND_DECIMAL)
+		PG_RETURN_TEXT_P(cstring_to_text(psprintf("DECIMAL(%d,%d)", b.upper, b.lower)));
+	VERIFY(b.lower == 0);
+	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%s%d", b.kind == GQL_BOUND_UNSIGNED ? "UINT" : "INT", b.upper)));
+}

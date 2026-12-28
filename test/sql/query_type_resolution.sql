@@ -364,6 +364,57 @@ BEGIN
 END $exact_order$;
 DROP FUNCTION pg_temp.check_exact_order(numeric,integer);
 
+-- §4.12.6 D1-2 and §22.20 SR 5 h. Compare exact powers instead of
+-- copying the descriptor rank approximation. Exercise both neighbors
+-- of each signed and unsigned endpoint, including the 63-bit tie.
+CREATE FUNCTION pg_temp.exact_source(numeric) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_exact_source' LANGUAGE C STRICT;
+DO $exact_source_types$
+DECLARE
+    r record;
+    actual text;
+    checked integer := 0;
+BEGIN
+    FOR r IN
+        WITH widths AS (
+            SELECT bits, u, power(2::numeric,bits-(NOT u)::int) AS lim
+            FROM unnest(ARRAY[8,16,32,63,64,128,256]) b(bits)
+            CROSS JOIN (VALUES(false),(true)) f(u) WHERE bits<>63 OR u
+        ), samples AS (
+            SELECT DISTINCT s*lim+delta AS v FROM widths
+            CROSS JOIN (VALUES(-1),(1)) a(s) CROSS JOIN generate_series(-1,1) d(delta)
+        ), integers AS (
+            SELECT v,length(abs(v)::numeric(80,0)::text) AS digits FROM samples
+        ), candidates AS (
+            SELECT v,lim AS rank,u::integer AS tie,
+                   (CASE WHEN u THEN 'UINT' ELSE 'INT' END)||bits AS label
+            FROM integers CROSS JOIN widths
+            WHERE v>=CASE WHEN u THEN 0 ELSE -lim END AND v<lim
+            UNION ALL
+            SELECT v,power(10::numeric,digits),2,'DECIMAL('||digits||',0)' FROM integers
+        )
+        SELECT DISTINCT ON (v) v,label FROM candidates ORDER BY v,rank,tie
+    LOOP
+        actual := pg_temp.exact_source(r.v);
+        ASSERT actual = r.label,format('%s got %s expected %s',r.v,actual,r.label);
+        ASSERT pg_temp.exact_source(r.v+0.000) = r.label;
+        checked := checked + 1;
+    END LOOP;
+    ASSERT checked = 72;
+    ASSERT pg_temp.exact_source(0.000)='DECIMAL(1,0)';
+    ASSERT pg_temp.exact_source(1.00)='DECIMAL(1,0)';
+    ASSERT pg_temp.exact_source(-99)='DECIMAL(2,0)';
+    ASSERT pg_temp.exact_source(-100)='INT8';
+    ASSERT pg_temp.exact_source(1e18)='INT64';
+    ASSERT pg_temp.exact_source(1e19)='UINT64';
+    ASSERT pg_temp.exact_source(7.2500)='DECIMAL(3,2)';
+    ASSERT pg_temp.exact_source(-0.2500)='DECIMAL(2,2)';
+    ASSERT pg_temp.exact_source(1e-16383)='DECIMAL(16383,16383)';
+    ASSERT pg_temp.exact_source((repeat('9',131072)||'.'||repeat('1',16383))::numeric)
+        ='DECIMAL(147455,16383)';
+END $exact_source_types$;
+DROP FUNCTION pg_temp.exact_source(numeric);
+
 -- §22.20. Verify ranked members and the mandatory pair directions
 -- even for types that cannot be spelled without optional syntax.
 CREATE FUNCTION pg_temp.check_precedence(boolean) RETURNS boolean
@@ -2485,6 +2536,72 @@ BEGIN
         END;
     END LOOP;
 END $candidate_ranges$;
+
+-- The source of a dynamic cast (§4.12.6, §20.8 GR 4 b) and its
+-- arithmetic target (§4.14.4) need not have the same scale. Only the
+-- plain reference and arithmetic requests are minimum-profile probes.
+DO $exact_source_casts$
+DECLARE
+    args gql.parameter[];
+    item record;
+    q text;
+    value numeric;
+    got text;
+    detail text;
+    n integer;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+BEGIN
+    SELECT ARRAY[ROW('r',gql.pack_node_reference('type_resolution',id))::gql.parameter]
+    INTO STRICT args FROM type_resolution.nodes WHERE 'Numbers'=ANY(labels);
+    FOR item IN SELECT * FROM (VALUES
+        ('$r.d','7.250'), ('+$r.d','7.250'), ('$r.d*1','7.250'),
+        ('$r.u','7.000'), ('+$r.u','7'), ('$r.u*1','7'),
+        ('+$r.i','7'), ('-$r.i','-7'), ('+$r.w','9223372036854775808.000'),
+        ('-$r.w','-9223372036854775808.000'), ('-$r.m',NULL)
+    ) a(e,want) LOOP
+        q:='RETURN '||item.e||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        SELECT (gql.unpack_numeric_scalar(v)).exact INTO STRICT value
+            FROM gql.request(q,args) t(v gql.property_scalar);
+        ASSERT value::text IS NOT DISTINCT FROM item.want,q;
+    END LOOP;
+    -- GA05 controls. Keep compact INT, stored exact, NULL and ordinary
+    -- character sources distinct. A selected static source retains zeros.
+    FOR item IN SELECT * FROM (VALUES
+        ('n.d','7.25'), ('n.u','7'), ('n.i','7'), ('n.s','x'), ('n.m',NULL),
+        ('n.x','-2147483648'), ('n.y','-9223372036854775808'), ('n.w','9223372036854775808'),
+        ('n.d*1','7.25'), ('CASE WHEN n.b THEN n.d ELSE n.u END','7.25'),
+        ('7.2500','7.2500'), ('0.2500','.2500'), ('-0.2500','-.2500'),
+        ('CAST(7.25 AS DECIMAL(6,4))','7.2500'), ('CAST(NULL AS INT)',NULL)
+    ) a(e,want) LOOP
+        FOREACH q IN ARRAY ARRAY[
+            prefix||'CAST('||item.e||' AS STRING) AS v',
+            prefix||item.e||' AS a NEXT RETURN CAST(a AS STRING) AS v',
+            'RETURN CAST('||replace(item.e,'n.','$r.')||' AS STRING) AS v'
+        ] LOOP
+            ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA05'),q;
+            SELECT v INTO STRICT got FROM gql.request(q,args) t(v text);
+            ASSERT got IS NOT DISTINCT FROM item.want,format('%s got %s',q,got);
+        END LOOP;
+        q:=prefix||'CHAR_LENGTH(CAST('||item.e||' AS STRING)) AS v';
+        SELECT v INTO STRICT n FROM gql.request(q,args) t(v integer);
+        ASSERT n IS NOT DISTINCT FROM length(item.want),q;
+    END LOOP;
+    ASSERT (SELECT v='7.25  ' FROM gql.request(prefix||'CAST(n.d AS STRING(6,8)) AS v') t(v text));
+    ASSERT (SELECT v='7.25' FROM gql.request(prefix||
+        'CASE WHEN n.b THEN CAST(n.d AS STRING(4)) ELSE CAST(n.d AS STRING(3)) END AS v') t(v text));
+    FOREACH q IN ARRAY ARRAY[prefix||'CAST(n.d AS STRING(3)) AS v',
+                              'RETURN CAST(7.2500 AS STRING(4)) AS v'] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v text);
+            RAISE EXCEPTION 'numeric CAST silently truncated %',q;
+        EXCEPTION WHEN SQLSTATE '22001' THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - string data, right truncation',detail;
+        END;
+    END LOOP;
+END $exact_source_casts$;
 
 -- §20.22 SR 4 and GR 5. GF01 controls. The result of ABS and
 -- its enclosing operations must not reselect an integer candidate.

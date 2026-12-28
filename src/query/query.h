@@ -2331,6 +2331,7 @@ typedef struct GqlCatalogRequest
 	const char *session_close;
 } GqlCatalogRequest;
 
+extern GqlTypeBounds gql_exact_source_type(Numeric number);
 extern bool gql_type_bounds_match(Datum value, Oid type, GqlTypeBounds bounds);
 extern GqlTypeTest *gql_compile_type_test(GqlValueType *type);
 extern GqlScalarExpr *gql_assign_let_value(GqlScalarExpr *expr, GqlValueType *target, const char *name);
