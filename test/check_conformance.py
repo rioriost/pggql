@@ -1775,10 +1775,15 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/comparison_parameter_peers", rules[key].tests.split(), key)
             self.assertIn("query_minimum/comparison_parameter_sites", rules[key].tests.split(), key)
         for key in ("4.3.6:D20", "4.3.6:D24", "4.15.4:D13"):
-            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertEqual(rules[key].verdict, "pass" if key == "4.15.4:D13" else "partial", key)
             joins = {"query_minimum/join_fixed_fields", "query_minimum/join_bags", "query_minimum/join_widths",
                      "query_binding_tables/working_types", "query_binding_tables/record_amendment"}
             self.assertTrue(joins.issubset(rules[key].tests.split()), key)
+        for key in ("4.3.6:D20", "4.3.6:D24", "4.12.6:D1", "4.12.6:D2"):
+            self.assertIn("query_type_resolution/join_record_candidates", rules[key].tests.split(), key)
+        for key in ("4.12.6:D1", "4.12.6:D2", "4.14.1:D3"):
+            self.assertIn("query_type_resolution/material_scalar_types", rules[key].tests.split(), key)
+            self.assertEqual(rules[key].verdict, "partial", key)
         for key in ("4.3.6:D21", "16.3:GR6"):
             self.assertEqual(rules[key].verdict, "partial", key)
         for key in ("14.10:SR4", "16.3:SR20", "16.3:SR25", "16.17:SR5", "19.4:GR1", "22.6:GR4", "22.13:SR2"):

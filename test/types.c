@@ -2848,14 +2848,15 @@ pg_gql_test_precedence(PG_FUNCTION_ARGS)
 }
 
 /* §22.20 SR5l and SR5t. The four closed record descriptors accept
- * the same Boolean field. The four comparisons forced by their
+ * a common Boolean, node or edge. The four comparisons forced by their
  * closed field types still cannot form a consistent order. */
 PG_FUNCTION_INFO_V1(pg_gql_test_common_record_cycle);
 
 Datum
-pg_gql_test_common_record_cycle(PG_FUNCTION_ARGS pg_attribute_unused())
+pg_gql_test_common_record_cycle(PG_FUNCTION_ARGS)
 {
-	GqlValueType *boolean = gql_value_type(GQL_TYPED_BOOL, false);
+	uint32		family = !PG_NARGS() ? GQL_TYPED_BOOL : (PG_GETARG_BOOL(0) ? GQL_TYPED_NODE : GQL_TYPED_EDGE);
+	GqlValueType *shared = gql_value_type(family, false);
 	GqlValueType *small = gql_numeric_type(INT4OID, (GqlTypeBounds) {0}, 0, false);
 	GqlValueType *medium = gql_numeric_type(INT8OID, (GqlTypeBounds) {0}, 0, false);
 	GqlValueType *large = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {GQL_BOUND_SIGNED, 0, 128},
@@ -2863,14 +2864,13 @@ pg_gql_test_common_record_cycle(PG_FUNCTION_ARGS pg_attribute_unused())
 	GqlValueType *shorter = length_type(GQL_TYPED_STRING, 0, 1);
 	GqlValueType *middle = length_type(GQL_TYPED_STRING, 0, 2);
 	GqlValueType *longer = length_type(GQL_TYPED_STRING, 0, 3);
-	GqlValueType *a = field_record("v", gql_union_type(list_make3(boolean, small, longer)));
-	GqlValueType *b = field_record("v", gql_union_type(list_make2(boolean, medium)));
-	GqlValueType *c = field_record("v", gql_union_type(list_make3(boolean, large, shorter)));
-	GqlValueType *d = field_record("v", gql_union_type(list_make2(boolean, middle)));
-	GqlValueType *common = field_record("v", boolean);
+	GqlValueType *a = field_record("v", gql_union_type(list_make3(shared, small, longer)));
+	GqlValueType *b = field_record("v", gql_union_type(list_make2(shared, medium)));
+	GqlValueType *c = field_record("v", gql_union_type(list_make3(shared, large, shorter)));
+	GqlValueType *d = field_record("v", gql_union_type(list_make2(shared, middle)));
+	GqlValueType *common = field_record("v", shared);
 	List	   *types = list_make4(a, b, c, d);
 	ListCell   *cell;
-
 	foreach(cell, types)
 	{
 		const GqlValueType *candidate = lfirst(cell);
@@ -17693,4 +17693,85 @@ pg_gql_test_exact_source(PG_FUNCTION_ARGS)
 		PG_RETURN_TEXT_P(cstring_to_text(psprintf("DECIMAL(%d,%d)", b.upper, b.lower)));
 	VERIFY(b.lower == 0);
 	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%s%d", b.kind == GQL_BOUND_UNSIGNED ? "UINT" : "INT", b.upper)));
+}
+
+/* Inspect the non-null source selected from the original IV011 frame.
+ * Independently order containing alternatives in reverse, with duplicates.
+ * Include the nearest later minimum and maximum for character types. */
+PG_FUNCTION_INFO_V1(pg_gql_test_material_scalar_type);
+
+Datum
+pg_gql_test_material_scalar_type(PG_FUNCTION_ARGS)
+{
+	GqlPropertyScalar value;
+	GqlValueType *type;
+	GqlValueType *ordered[6];
+	GqlNumericDescriptor number;
+	GqlSimpleDescriptor simple;
+	Numeric		exact;
+	char	   *label;
+	int			count = 0;
+
+	gql_decode_property_scalar(PG_GETARG_BYTEA_PP(0), &value);
+	type = gql_material_scalar_type(&value, &exact);
+	VERIFY(!type->nullable && !type->open && type->family != GQL_TYPED_ANY);
+	if (value.kind == GQL_PROPERTY_INT || value.kind == GQL_PROPERTY_EXACT)
+	{
+		VERIFY(exact && type->family == GQL_TYPED_DEC && gql_numeric_descriptor(type, &number));
+		VERIFY(gql_type_bounds_match(NumericGetDatum(exact), NUMERICOID, type->bounds));
+		pfree(exact);
+		PG_RETURN_TEXT_P(cstring_to_text(number.preferred));
+	}
+	VERIFY(!exact);
+	if (value.kind == GQL_PROPERTY_FLOAT)
+	{
+		bool		single = type->bounds.kind == GQL_BOUND_FLOAT32;
+		GqlValueType *wide = gql_numeric_type(FLOAT8OID, (GqlTypeBounds) {0}, 0, false);
+
+		VERIFY(type->family == GQL_TYPED_FLOAT && gql_numeric_descriptor(type, &number));
+		VERIFY(number.radix == 2 && number.precision == (single ? 23 : 52));
+		VERIFY(number.scale == (single ? 7 : 10));
+		if (single)
+		{
+			GqlTypeBounds b = {GQL_BOUND_FLOAT32, 0, 32};
+
+			ordered[count++] = gql_numeric_type(FLOAT8OID, b, 0, false);
+			ordered[count++] = gql_numeric_type(FLOAT8OID, b, 0, true);
+		}
+		ordered[count++] = wide;
+		ordered[count++] = gql_type_variant(wide, true);
+		label = pstrdup(number.preferred);
+	}
+	else if (value.kind == GQL_PROPERTY_STRING)
+	{
+		int			n = value.value.string.characters;
+		int			limit = Max(1, n);
+
+		VERIFY(type->family == GQL_TYPED_STRING && gql_simple_descriptor(type, &simple));
+		VERIFY(!simple.minimum && simple.maximum == limit);
+		for (int i = 0; i < 3; i++)
+		{
+			int			lo = i == 1 ? n : 0;
+			int			hi = i == 2 ? limit + 1 : limit;
+			GqlValueType *candidate;
+
+			if ((i == 1 && !n) || hi > GQL_MAX_STRING_CHARS)
+				continue;
+			candidate = length_type(GQL_TYPED_STRING, lo, hi);
+			ordered[count++] = candidate;
+			ordered[count++] = gql_type_variant(candidate, true);
+		}
+		label = psprintf("STRING(%d,%d)", simple.minimum, simple.maximum);
+	}
+	else
+	{
+		VERIFY(value.kind == GQL_PROPERTY_BOOL && type->family == GQL_TYPED_BOOL);
+		VERIFY(gql_simple_descriptor(type, &simple) && !simple.nullable);
+		ordered[count++] = gql_value_type(GQL_TYPED_BOOL, false);
+		ordered[count++] = gql_value_type(GQL_TYPED_BOOL, true);
+		label = pstrdup(simple.preferred);
+	}
+	check_order(ordered, count);
+	VERIFY(!gql_type_precedence(type, ordered[0]));
+	PG_RETURN_TEXT_P(cstring_to_text(label));
 }

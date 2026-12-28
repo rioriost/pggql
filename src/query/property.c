@@ -4445,6 +4445,50 @@ gql_exact_source_type(Numeric number)
 	return decimal.bounds;
 }
 
+/* Membership is lossless. In contrast, assignment to FLOAT32 may
+ * round a value within the target's range. */
+static bool
+float32_member(float8 value)
+{
+	return fabs(value) <= FLT_MAX && (float8) (float4) value == value;
+}
+
+/* §4.12.6 D1-2. Select a non-null static source from a decoded
+ * IV011 frame. The caller owns the numeric copy for exact sources.
+ * Do not use these bounds as the target of a generated strict cast. */
+GqlValueType *
+gql_material_scalar_type(const GqlPropertyScalar *value, Numeric *exact)
+{
+	GqlTypeBounds bounds = {0};
+
+	*exact = NULL;
+	switch (value->kind)
+	{
+		case GQL_PROPERTY_BOOL:
+			return gql_value_type(GQL_TYPED_BOOL, false);
+		case GQL_PROPERTY_STRING:
+		{
+			GqlValueType *type = gql_value_type(GQL_TYPED_STRING, false);
+			int			length = value->value.string.characters;
+
+			/* §22.20 SR 5 f and IW021: first minimize the maximum,
+			 * then the minimum. Even the empty string needs MAXL >= 1. */
+			type->bounds = (GqlTypeBounds) {GQL_BOUND_LENGTH, 0, Max(1, length)};
+			return type;
+		}
+		case GQL_PROPERTY_FLOAT:
+			if (float32_member(value->value.floating))
+				bounds = (GqlTypeBounds) {GQL_BOUND_FLOAT32, 0, 32};
+			return gql_numeric_type(FLOAT8OID, bounds, 0, false);
+		case GQL_PROPERTY_INT:
+		case GQL_PROPERTY_EXACT:
+			*exact = property_as_numeric(value);
+			bounds = gql_exact_source_type(*exact);
+			return gql_numeric_type(NUMERICOID, bounds, bounds.lower, false);
+	}
+	pg_unreachable();
+}
+
 /* §20.8 GR 4 j i. No integer zero before a fractional point is
  * necessary in an exact literal. A static source retains its declared
  * scale; a dynamic one uses the selected material type (GR 4 b). */
@@ -4456,8 +4500,7 @@ exact_character_value(Numeric number, int scale)
 	char	   *start;
 	text	   *result;
 
-	if (scale < 0)
-		scale = gql_exact_source_type(number).lower;
+	Assert(scale >= 0);
 	scaled = DatumGetNumeric(DirectFunctionCall2(numeric_round, NumericGetDatum(number),
 												Int32GetDatum(Min(scale, GQL_MAX_EXACT_SCALE))));
 	literal = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(scaled)));
@@ -4521,17 +4564,20 @@ eval_character_cast(StringInfo code, const GqlBooleanInputs *inputs)
 	if (framed)
 	{
 		GqlPropertyScalar scalar;
+		GqlValueType *source;
+		Numeric		number;
 
 		gql_decode_property_scalar(DatumGetByteaPP(inputs->constants[1][0]), &scalar);
-		if (scalar.kind == GQL_PROPERTY_EXACT || scalar.kind == GQL_PROPERTY_INT)
+		source = gql_material_scalar_type(&scalar, &number);
+		character = source->family == GQL_TYPED_STRING;
+		if (source->family == GQL_TYPED_DEC)
 		{
-			Numeric		number = property_as_numeric(&scalar);
-
-			str = exact_character_value(number, -1);
+			str = exact_character_value(number, (int) source->scale);
 			pfree(number);
 		}
 		else
 			input = property_scalar_to_jsonb(&scalar);
+		pfree(source);
 	}
 	else
 		input = DatumGetJsonbP(inputs->constants[0][0]);
@@ -4541,7 +4587,8 @@ eval_character_cast(StringInfo code, const GqlBooleanInputs *inputs)
 
 		if (!JsonbExtractScalar(&input->root, &value))
 			invalid_boolean_program();
-		character = value.type == jbvString;
+		if (!framed)
+			character = value.type == jbvString;
 		if (value.type == jbvNumeric && scale >= 0)
 			str = exact_character_value(value.val.numeric, scale);
 		else
@@ -7251,8 +7298,7 @@ pg_gql_scalar_is_typed(PG_FUNCTION_ARGS)
 			match = value.kind == GQL_PROPERTY_STRING &&
 				character_length_matches(value.value.string.characters, bound.lower, bound.upper);
 		else if (bound.kind == GQL_BOUND_FLOAT32)
-			match = value.kind == GQL_PROPERTY_FLOAT && fabs(value.value.floating) <= FLT_MAX &&
-				(float8) (float4) value.value.floating == value.value.floating;
+			match = value.kind == GQL_PROPERTY_FLOAT && float32_member(value.value.floating);
 		else if (exact != NULL)
 			match = gql_type_bounds_match(NumericGetDatum(exact), NUMERICOID, bound);
 	}

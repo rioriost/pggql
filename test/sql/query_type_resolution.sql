@@ -1159,6 +1159,98 @@ BEGIN
     END LOOP;
 END $type_bases$;
 DROP FUNCTION pg_temp.check_type_bases();
+
+-- §4.12.6 D1-2 and §4.14.1 D3. Membership in FLOAT32 is
+-- lossless, unlike a possibly rounded assignment to that type.
+CREATE FUNCTION pg_temp.material_type(gql.property_scalar) RETURNS text
+AS '$libdir/pg_gql','pg_gql_test_material_scalar_type' LANGUAGE C STRICT;
+DO $material_scalar_types$
+DECLARE
+    f record;
+    b record;
+    r record;
+    args gql.parameter[];
+    frame gql.property_scalar;
+    q text;
+    expected text;
+BEGIN
+    FOREACH frame IN ARRAY ARRAY[gql.pack_property_scalar(true),gql.pack_property_scalar(false)] LOOP
+        ASSERT pg_temp.material_type(frame)='BOOLEAN';
+    END LOOP;
+    FOR f IN SELECT * FROM (VALUES
+        (0::float8,true),('-0'::float8,true),(1,true),(-1,true),
+        (16777215,true),(16777216,true),(16777217,false),(16777218,true),
+        (0.1,false),(0.5,true),(power(2::float8,-149),true),(power(2::float8,-150),false),
+        (power(2::float8,-126),true),(power(2::float8,-126)-power(2::float8,-149),true),
+        ((power(2::float8,24)-1)*power(2::float8,104),true),
+        (power(2::float8,128),false),('5e-324'::float8,false),('1.7976931348623157e308'::float8,false)
+    ) a(x,narrow) LOOP
+        frame:=gql.pack_property_scalar(f.x);
+        expected:=CASE WHEN f.narrow THEN 'FLOAT32' ELSE 'FLOAT64' END;
+        ASSERT pg_temp.material_type(frame)=expected,f.x;
+        ASSERT pg_temp.material_type(gql.pack_property_scalar(-f.x))=expected,f.x;
+        ASSERT gql._scalar_is_typed(frame,0,ARRAY[6,0,32])=f.narrow;
+    END LOOP;
+    FOR b IN SELECT * FROM (VALUES
+        (''::bytea,0), (decode('00','hex'),1), (decode('610062','hex'),3),
+        (decode('c3a9','hex'),1), (decode('65cc81','hex'),2), (decode('f09f8e91','hex'),1),
+        (convert_to(repeat('a',131072),'UTF8'),131072)
+    ) a(raw,n) LOOP
+        frame:=gql.pack_property_scalar(b.raw);
+        ASSERT pg_temp.material_type(frame)=format('STRING(0,%s)',greatest(1,b.n));
+        ASSERT gql._scalar_is_typed(frame,0,ARRAY[4,b.n,greatest(1,b.n)]);
+    END LOOP;
+    SELECT ARRAY[ROW('r',gql.pack_node_reference('type_resolution',id))::gql.parameter]
+    INTO STRICT args FROM type_resolution.nodes WHERE 'X'=ANY(labels);
+    FOR r IN SELECT * FROM (VALUES
+        ('i','DECIMAL(1,0)'),('d','DECIMAL(3,2)'),('f','FLOAT32'),
+        ('s','STRING(0,2)'),('b','BOOLEAN'),('missing',NULL)
+    ) a(k,want) LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN $r.'||r.k||' AS v',
+            'RETURN CASE WHEN TRUE THEN $r.'||r.k||' ELSE $r.i END AS v',
+            'RETURN COALESCE($r.'||r.k||',$r.missing) AS v',
+            'RETURN $r.'||r.k||' AS u NEXT RETURN u AS v'
+        ] LOOP
+            ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q))=
+                array_fill('GQ20'::text,ARRAY[regexp_count(q,' NEXT ')]),q;
+            ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q,'type_resolution'))=
+                array_fill('GQ20'::text,ARRAY[regexp_count(q,' NEXT ')]),q;
+            SELECT x INTO STRICT frame FROM gql.request(q,args) t(x gql.property_scalar);
+            ASSERT pg_temp.material_type(frame) IS NOT DISTINCT FROM r.want,q;
+        END LOOP;
+    END LOOP;
+END $material_scalar_types$;
+DROP FUNCTION pg_temp.material_type(gql.property_scalar);
+
+-- §4.3.6 D20, D24. One material record can belong to all four
+-- closed record types. Their common reference contributes no ordering
+-- direction; the other components force a cycle under §22.20 SR5.
+CREATE FUNCTION pg_temp.check_element_cycle(boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_common_record_cycle' LANGUAGE C STRICT;
+DO $join_record_candidates$
+DECLARE
+    k text;
+    extra text;
+    q text;
+BEGIN
+    FOREACH k IN ARRAY ARRAY['NODE','EDGE'] LOOP
+        FOREACH extra IN ARRAY ARRAY['INT32 NOT NULL | STRING(3) NOT NULL','INT64 NOT NULL',
+                                      'INT128 NOT NULL | STRING(1) NOT NULL','STRING(2) NOT NULL'] LOOP
+            q:=format('MATCH (n:A)-[e:L]->(:B) RETURN {v:%s} IS TYPED
+                RECORD{v ANY<%s NOT NULL | %s>} NOT NULL AS ok',
+                CASE WHEN k='NODE' THEN 'n' ELSE 'e' END,k,extra);
+            ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)),q;
+        END LOOP;
+        BEGIN
+            PERFORM pg_temp.check_element_cycle(k='NODE');
+            RAISE EXCEPTION 'ordered a cyclic % record family',k;
+        EXCEPTION WHEN feature_not_supported THEN
+            ASSERT SQLERRM LIKE '%no consistent pairwise precedence order%';
+        END;
+    END LOOP;
+END $join_record_candidates$;
+DROP FUNCTION pg_temp.check_element_cycle(boolean);
 -- §§4.14.4 and 20.7. Distinguish a static type error from a reached
 -- dynamic mismatch, including unselected WHEN and result expressions.
 -- §§20.7 and 20.9. The physical carrier of a NEXT column does not
