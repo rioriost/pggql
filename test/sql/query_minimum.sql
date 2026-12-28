@@ -98,6 +98,13 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(source,'opening65')),source;
     ASSERT (SELECT count(*)=3 AND bool_and(hit)
             FROM gql.request(source) t(hit boolean)),source;
+    -- The two parallel edges each admit a reverse binding. The loop
+    -- has identical endpoints and contributes only one binding.
+    source := 'MATCH (:Seed)-[:Arc]-(:Seed) RETURN TRUE AS hit';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source)),source;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source,'opening65')),source;
+    ASSERT (SELECT count(*)=5 AND bool_and(hit)
+            FROM gql.request(source) t(hit boolean)),source;
 END $open_model_probe$;
 
 -- §§4.8.2 and 16.3. Retain incoming occurrences and compare the endpoint

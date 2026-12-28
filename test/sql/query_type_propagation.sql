@@ -105,6 +105,42 @@ BEGIN
     PERFORM gql.request('DROP GRAPH profile_g');
 END $property_profile$;
 
+-- §4.16.5.2 D15. Computed static arms share a numeric destination.
+-- Dynamic arms retain distinct numeric tags even for the same value.
+CREATE FUNCTION pg_temp.numeric_admissibility() RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_numeric_admissibility' LANGUAGE C;
+DO $numeric_admissibility$
+DECLARE
+    q text;
+    args gql.parameter[];
+    r record;
+BEGIN
+    ASSERT pg_temp.numeric_admissibility();
+    PERFORM gql.request('SESSION SET GRAPH prop_map');
+    q := 'RETURN CASE WHEN TRUE THEN 1/2 ELSE 1e0/2 END AS a,
+                 COALESCE(1e0/2,1/2) AS b, COALESCE(1/2,1+1) AS c';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'prop_map')),q;
+    SELECT * INTO STRICT r FROM gql.request(q) AS t(a float8,b float8,c numeric);
+    ASSERT r.a=0.5 AND r.b=0.5 AND r.c=0.5 AND scale(r.c)=1000,q;
+    SELECT ARRAY[ROW('n',gql.pack_node_reference('prop_map',id))::gql.parameter]
+        INTO STRICT args FROM prop_map.nodes WHERE 'S'=ANY(labels);
+    -- Direct IV011 arithmetic is the minimum case. The second
+    -- projection combines dynamic results (GV65). Neither flag call
+    -- receives the runtime types of the parameter array.
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN $n.i/2 AS a,$n.f/2 AS b',
+        'RETURN CASE WHEN TRUE THEN $n.i/2 ELSE $n.f/2 END AS a,
+                COALESCE($n.f/2,$n.i/2) AS b'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'prop_map')),q;
+        SELECT * INTO STRICT r FROM gql.request(q,args) AS t(a gql.property_scalar,b gql.property_scalar);
+        ASSERT (gql.unpack_numeric_scalar(r.a)).exact=0.5 AND
+               (gql.unpack_numeric_scalar(r.b)).approximate=0.5,q;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $numeric_admissibility$;
+DROP FUNCTION pg_temp.numeric_admissibility();
+
 -- §4.16.5.2, §20.7. The static suffix is itself a COALESCE even
 -- when an earlier property is dynamic. Compare both execution paths.
 DO $numeric_sites$

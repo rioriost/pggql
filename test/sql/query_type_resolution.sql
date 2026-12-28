@@ -2437,6 +2437,73 @@ BEGIN
     END LOOP;
 END $structured_distinct_publication$;
 
+-- §22.11. Compare each projected occupant with its own source after
+-- a conditional copy. Equality of the two operands is a separate check.
+DO $identity_copies$
+DECLARE
+    pair record;
+    src record;
+    mode text;
+    args gql.parameter[];
+    l gql.property_scalar;
+    r gql.property_scalar;
+    cmp boolean;
+    q text;
+    statement text;
+    wanted integer;
+    actual integer;
+    matches integer;
+BEGIN
+    FOR pair IN SELECT * FROM (VALUES
+        (gql.pack_exact_scalar(1.00),gql.pack_property_scalar(1::float8),true,'numeric','float8'),
+        (gql.pack_property_scalar(0.1::float8),gql.pack_exact_scalar(0.1),false,'float8','numeric'),
+        (gql.pack_exact_scalar(9007199254740993),gql.pack_property_scalar(9007199254740992::float8),false,'numeric','float8'),
+        (gql.pack_exact_scalar(1.00),gql.pack_exact_scalar(1.0000),true,'numeric','numeric'),
+        (gql.pack_property_scalar('-0'::float8),gql.pack_property_scalar(0::float8),true,'float8','float8'),
+        (gql.pack_property_scalar(true),gql.pack_property_scalar(false),false,'boolean','boolean'),
+        (gql.pack_property_scalar(decode('610062','hex')),gql.pack_property_scalar(decode('610062','hex')),true,'text','text'),
+        (gql.pack_property_scalar(decode('610062','hex')),gql.pack_property_scalar(decode('610063','hex')),false,'text','text'),
+        (gql.pack_property_scalar(decode('65cc81','hex')),gql.pack_property_scalar(decode('c3a9','hex')),false,'text','text')
+    ) v(a,b,eq,lt,rt) LOOP
+        -- Keep STRING packed for U+0000. Repack native results to check
+        -- the family tag as well as the scale, signed zero or payload.
+        statement:=format('SELECT count(*), count(*) FILTER (WHERE
+                gql.property_scalar_send(%s) IS NOT DISTINCT FROM gql.property_scalar_send($3)
+            AND gql.property_scalar_send(%s) IS NOT DISTINCT FROM gql.property_scalar_send($4)
+            AND eq IS NOT DISTINCT FROM $5 AND ne IS NOT DISTINCT FROM (NOT $5)
+            AND hit=($5 IS TRUE) AND left_null=($3 IS NULL OR $5 IS TRUE)
+            AND right_null=($4 IS NULL OR $5 IS TRUE))
+            FROM gql.request($1,$2) t(y %s,x %s,eq boolean,ne boolean,hit boolean,left_null boolean,right_null boolean)',
+            CASE pair.lt WHEN 'text' THEN 'x' WHEN 'numeric' THEN 'gql.pack_exact_scalar(x)' ELSE 'gql.pack_property_scalar(x)' END,
+            CASE pair.rt WHEN 'text' THEN 'y' WHEN 'numeric' THEN 'gql.pack_exact_scalar(y)' ELSE 'gql.pack_property_scalar(y)' END,
+            CASE pair.rt WHEN 'text' THEN 'gql.property_scalar' ELSE pair.rt END,
+            CASE pair.lt WHEN 'text' THEN 'gql.property_scalar' ELSE pair.lt END);
+        FOR mask IN 0..3 LOOP
+            l:=CASE WHEN mask & 1=0 THEN pair.a END;
+            r:=CASE WHEN mask & 2=0 THEN pair.b END;
+            cmp:=CASE WHEN mask=0 THEN pair.eq END;
+            args:=ARRAY[ROW('a',coalesce(l,gql.pack_null_parameter(pair.lt::regtype)))::gql.parameter,
+                        ROW('b',coalesce(r,gql.pack_null_parameter(pair.rt::regtype)))::gql.parameter];
+            FOR src IN SELECT * FROM (VALUES
+                ('',1),('MATCH (:MissingTag) ',0),('MATCH (:DistinctPair) ',2),
+                ('MATCH (:DistinctPair),(:DistinctPair) ',4)
+            ) v(prefix,n) LOOP
+                FOREACH mode IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                    q:=src.prefix||'RETURN '||mode||
+                        'COALESCE($b,$b) AS y,CASE WHEN TRUE THEN $a ELSE $a END AS x,
+                         $a=$b AS eq,$b<>$a AS ne,CASE $a WHEN $b THEN TRUE ELSE FALSE END AS hit,
+                         NULLIF($a,$b) IS NULL AS left_null,NULLIF($b,$a) IS NULL AS right_null';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                           NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+                    wanted:=CASE WHEN mode='DISTINCT ' THEN least(1,src.n) ELSE src.n END;
+                    EXECUTE statement INTO actual,matches USING q,args,l,r,cmp;
+                    ASSERT actual=wanted AND matches=wanted,format('%s mask %s %s',pair,mask,q);
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $identity_copies$;
+
 -- §§22.11 and 22.12. Anonymous repetition of a parameter must retain
 -- both numeric families even when the values compare equal. Check the
 -- wire images separately from the number of distinct rows.

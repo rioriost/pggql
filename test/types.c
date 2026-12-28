@@ -17775,3 +17775,86 @@ pg_gql_test_material_scalar_type(PG_FUNCTION_ARGS)
 	VERIFY(!gql_type_precedence(type, ordered[0]));
 	PG_RETURN_TEXT_P(cstring_to_text(label));
 }
+
+/* §4.16.5.2 D15. Site-name equality is stronger than assignment. A
+ * closed union with a common, nonnumeric member makes gql_types_compatible
+ * run can_assign(..., false) in both directions for the other member.
+ * The common member cannot witness a numeric assignment. */
+PG_FUNCTION_INFO_V1(pg_gql_test_numeric_admissibility);
+
+Datum
+pg_gql_test_numeric_admissibility(PG_FUNCTION_ARGS)
+{
+	GqlValueType *property = gql_scalar_property_type();
+	GqlValueType *marker = gql_value_type(GQL_TYPED_NODE, false);
+	GqlValueType *numbers[] = {
+		gql_numeric_type(INT4OID, (GqlTypeBounds) {0}, 0, false),
+		gql_numeric_type(INT8OID, (GqlTypeBounds) {0}, 0, false),
+		gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 0, false),
+		gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, GQL_MAX_EXACT_SCALE, false),
+		gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 17000, false),
+		gql_numeric_type(FLOAT8OID, (GqlTypeBounds) {0}, 0, false),
+		/* Additional bounded controls outside the minimum vocabulary. */
+		gql_numeric_type(NUMERICOID, (GqlTypeBounds) {GQL_BOUND_UNSIGNED, 0, 64}, 0, false),
+		gql_numeric_type(NUMERICOID, (GqlTypeBounds) {GQL_BOUND_DECIMAL, 2, 9}, 2, false),
+		gql_numeric_type(FLOAT8OID, (GqlTypeBounds) {GQL_BOUND_FLOAT32, 0, 32}, 0, false)
+	};
+	GqlValueType *sites[lengthof(numbers)];
+	static const uint32 families[] = {GQL_TYPED_INT, GQL_TYPED_DEC, GQL_TYPED_FLOAT};
+	static const uint32 components[] = {GQL_TYPED_DEC, GQL_TYPED_FLOAT, GQL_TYPED_STRING, GQL_TYPED_BOOL};
+
+	/* INT is also a frame tag. The two signed declarations above
+	 * normalize to DEC with different binary widths. */
+	for (int i = 0; i < lengthof(families); i++)
+		for (int j = 0; j < lengthof(families); j++)
+			VERIFY(gql_common_family(families[i], families[j]) ==
+				   (i == 2 || j == 2 ? GQL_TYPED_FLOAT : GQL_TYPED_DEC));
+	for (int i = 0; i < lengthof(numbers); i++)
+	{
+		sites[i] = gql_union_type(list_make2(marker, numbers[i]));
+		VERIFY(!sites[i]->open && list_length(sites[i]->members) == 2);
+	}
+	for (int i = 0; i < lengthof(numbers); i++)
+	{
+		GqlValueType *a = numbers[i];
+
+		for (int j = 0; j < lengthof(numbers); j++)
+		{
+			GqlValueType *b = numbers[j];
+			bool		approximate = a->family == GQL_TYPED_FLOAT || b->family == GQL_TYPED_FLOAT;
+			List	   *arms = list_make2(a, b);
+			GqlValueType *common = gql_combine_types(arms, GQL_COMBINE_STATIC);
+			GqlValueType *suffix;
+			int			prefix;
+			GqlValueType *choice = gql_coalesce_type(arms, &prefix, &suffix);
+
+			VERIFY(gql_types_compatible(sites[i], sites[j]));
+			VERIFY(common && !common->nullable && common->bounds.kind == GQL_BOUND_NONE);
+			VERIFY(common->family == (approximate ? GQL_TYPED_FLOAT : GQL_TYPED_DEC));
+			VERIFY(common->scale == (approximate ? 10 : Max(a->scale, b->scale)));
+			VERIFY(!prefix && suffix == choice && !gql_type_precedence(common, choice));
+		}
+		/* IV011 has two numeric alternatives. Neither a whole property
+		 * nor its Boolean or string members are statically numeric. */
+		VERIFY(!gql_combine_types(list_make2(property, a), GQL_COMBINE_STATIC));
+		for (int j = 0; j < lengthof(components); j++)
+		{
+			GqlValueType *member = gql_type_component(property, components[j]);
+			GqlValueType *site;
+			GqlValueType *common;
+			bool		numeric = j < 2;
+
+			VERIFY(member && member->nullable);
+			site = gql_union_type(list_make2(marker, gql_type_variant(member, false)));
+			VERIFY(gql_types_compatible(sites[i], site) == numeric);
+			common = gql_combine_types(list_make2(member, a), GQL_COMBINE_STATIC);
+			VERIFY((common != NULL) == numeric);
+			if (common)
+				VERIFY(common->nullable);
+			/* §22.10 store candidacy is a separate control. */
+			VERIFY(gql_store_candidate(member, a) == numeric);
+			VERIFY(gql_store_candidate(a, member) == numeric);
+		}
+	}
+	PG_RETURN_BOOL(true);
+}

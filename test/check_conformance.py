@@ -1923,6 +1923,11 @@ class InventoryTests(unittest.TestCase):
                 self.assertIn("query_minimum/wide_integer_boundaries", rules[key].tests.split(), key)
         for key in ("20.7:GR2", "22.19:SR4", "4.16.5.2:D15", "4.16.5.2:D19"):
             self.assertIn("query_minimum/wide_integer_widths", rules[key].tests.split(), key)
+        admission = rules["4.16.5.2:D15"]
+        self.assertEqual(admission.verdict, "pass")
+        for site in ("query_type_propagation/numeric_admissibility", "query_minimum/union_components",
+                     "query_minimum/wide_mixed_arithmetic"):
+            self.assertIn(site, admission.tests.split())
         for key in ("20.21:GR1", "20.21:GR4", "20.21:GR5", "20.21:GR6"):
             self.assertIn("query_minimum/mixed_replay", rules[key].tests.split(), key)
         for key in ("20.21:SR1", "20.21:SR2", "20.21:SR3", "21.2:SR67"):
@@ -2291,7 +2296,14 @@ class InventoryTests(unittest.TestCase):
                 self.assertIn("query_minimum/" + site, rules[key].tests.split())
             if not key.startswith("22.12:"):
                 self.assertIn("query_minimum/packed_comparands", rules[key].tests.split())
-            self.assertEqual(rules[key].verdict, "pass" if key.endswith(":GR1") else "partial")
+            expected = "pass" if key.endswith(":GR1") or key == "22.11:GR2" else "partial"
+            self.assertEqual(rules[key].verdict, expected, key)
+        for key in ("22.11:GR1", "22.11:GR2"):
+            self.assertIn("query_type_resolution/identity_copies", rules[key].tests.split())
+            for site in ("open_model_probe", "canonical_names", "parameter_rows", "shared_bound_parameter_sites",
+                         "implicit_property_rows", "reference_distinct_parameters", "reference_distinct_incarnations",
+                         "join_bags"):
+                self.assertIn("query_minimum/" + site, rules[key].tests.split())
         for site in ("invocation_sites", "invocation_patterns"):
             self.assertIn("query_minimum/" + site, rules["5.3.4:D2"].tests.split())
         for key in ("5.3.4:D2", "4.12.6:D1", "4.12.6:D2", "22.20:SR5", "22.20:SR6",
@@ -2350,7 +2362,7 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/private_slots", rules[key].tests.split())
         for key in ("21.3:SR22", "21.3:SR23", "6:SR7", "20.21:SR1", "20.21:SR2", "20.21:SR3",
                     "24.2:model", "24.2:semantics", "4.6.4:D1", "4.6.2:P1",
-                    "4.16.5.2:D15", "4.16.5.2:D19", "23.1:22003", "21.2:SR67",
+                    "4.16.5.2:D19", "23.1:22003", "21.2:SR67",
                     "4.17.4.3:L1.1", "4.17.4.3:L1.2"):
             self.assertNotEqual(rules[key].verdict, "pass", key)
         for key in ("11.1:BNF49", "11.2:BNF51", "21.1:BNF607", "21.1:GR3"):
