@@ -12,6 +12,7 @@ typedef struct GqlRequestContext
 	GqlExecutionFrame program;
 	int			completion_status;
 	bool		host_sql;		/* Nested SQL entry, outside request diagnostics. */
+	int64		diagnostic_id;	/* Identifies generated expressions, independent of dispatch. */
 	Oid			dispatch_user;
 	HTAB	   *parameters;
 	NameData	principal;

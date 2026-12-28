@@ -2361,6 +2361,11 @@ extern bool gql_record_request_warning(int sqlstate);
 extern int gql_status_count(void);
 extern const char *gql_status_description(int status);
 extern int gql_status_detail(int status);
+extern int64 gql_diagnostic_id(void);
+extern bool gql_request_origin(int64 id);
+#ifndef __FRAMAC__
+extern Datum gql_host_evaluation(FunctionCallInfo fcinfo, PGFunction evaluate);
+#endif
 extern int gql_request_limit_detail(void);
 extern Numeric gql_request_exact_quotient(Numeric left, Numeric right);
 extern const char *gql_resolve_graph_storage(const char *name);

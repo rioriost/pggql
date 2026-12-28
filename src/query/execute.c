@@ -131,6 +131,52 @@ gql_session_user_name(bool request)
 	return NameStr(current_request->principal);
 }
 
+/* §4.9.2 D5. Policy SQL can invoke the same numerical functions as
+ * the generated query. Use a separate, request-local identifier only
+ * for reporting. It conveys no permission to dispatch a query. */
+int64
+gql_diagnostic_id(void)
+{
+	if (!current_request || current_request->host_sql)
+		return 0;
+	while (!current_request->diagnostic_id)
+	{
+		if (!pg_strong_random(&current_request->diagnostic_id, sizeof(int64)))
+			elog(ERROR, "could not identify GQL request diagnostics");
+	}
+	return current_request->diagnostic_id;
+}
+
+bool
+gql_request_origin(int64 id)
+{
+	return id && current_request && current_request->state.executing &&
+		!current_request->host_sql && current_request->diagnostic_id == id;
+}
+
+/* Retain SQLSTATE and DETAIL while excluding nested host diagnostics
+ * from the request, even if the host catches the error and resumes. */
+Datum
+gql_host_evaluation(FunctionCallInfo fcinfo, PGFunction evaluate)
+{
+	GqlRequestContext *request = current_request;
+	Datum		result;
+
+	if (!request || request->host_sql)
+		return evaluate(fcinfo);
+	PG_TRY();
+	{
+		request->host_sql = true;
+		result = evaluate(fcinfo);
+	}
+	PG_FINALLY();
+	{
+		request->host_sql = false;
+	}
+	PG_END_TRY();
+	return result;
+}
+
 /* Host expressions can supply the same SQLSTATE and DETAIL. Mark only
  * exceptions reported by the request, before enclosing SQL contexts. */
 static int
@@ -1082,6 +1128,7 @@ get_cached_spi_plan(const GqlQueryPlan *plan, const char *sql, int first, int co
 	MemoryContext old_context;
 
 	if (first != 0 || (sql != plan->sql && sql != plan->unrolled_sql) ||
+		(current_request && !current_request->host_sql && current_request->diagnostic_id) ||
 		plan->dispatch_token != NULL || plan->program_literals ||
 		plan->read_batches != NIL || plan->exists_batches != NIL ||
 		plan->wide_fixed_match || strlen(sql) > 16384 ||

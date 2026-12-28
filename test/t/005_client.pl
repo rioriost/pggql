@@ -45,6 +45,30 @@ $node->safe_psql('postgres', q{
         ELSIF policy_error = 'detail' THEN
             RAISE SQLSTATE '22012' USING MESSAGE = 'host SELECT policy after COUNT warning',
                 DETAIL = 'Status: error: data exception - division by zero';
+        ELSIF policy_error IN ('avg0', 'caught_avg') THEN
+            BEGIN
+                PERFORM gql._avg_exact(v,0) FROM (VALUES (1::numeric),(0),(0)) t(v);
+                RAISE EXCEPTION 'expected a nonzero average rounded to zero';
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                IF policy_error <> 'caught_avg' THEN RAISE; END IF;
+            END;
+        ELSIF policy_error = 'avg19' THEN
+            PERFORM gql._avg_exact(v,19) FROM (VALUES (1e-19::numeric),(0),(0)) t(v);
+        ELSIF policy_error = 'avg16383' THEN
+            PERFORM gql._avg_exact(v,16383) FROM (VALUES (1e-16383::numeric),(0),(0)) t(v);
+        ELSIF policy_error = 'sum' THEN
+            PERFORM gql._request_sum_int4(v) FROM (VALUES (9223372036854775807::numeric),(1)) t(v);
+        ELSIF policy_error = 'divide' THEN
+            PERFORM gql._divide_exact(1::numeric,0::numeric,true);
+        -- The arithmetic helpers take GQL_SCALAR_DIVIDE (15).
+        ELSIF policy_error = 'exact' THEN
+            PERFORM gql._request_exact_arithmetic(1::numeric,0::numeric,15);
+        ELSIF policy_error = 'float' THEN
+            PERFORM gql._request_float_arithmetic(1::float8,0::float8,15);
+        ELSIF policy_error = 'wrong_id' THEN
+            PERFORM gql._request_exact_arithmetic(1::numeric,0::numeric,15,0::bigint);
+        ELSIF policy_error = 'operand' THEN
+            PERFORM gql._set_function_operand(NULL::integer,true);
         ELSIF policy_error = 'rows' THEN
             PERFORM v FROM gql.query('client_rows', 'MATCH (n:Two) RETURN GRAPH_ID(n) AS v',
                                      p_max_rows => 1) t(v gql.graphid);

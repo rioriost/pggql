@@ -81,6 +81,7 @@ PG_FUNCTION_INFO_V1(pg_gql_float_binary_fn);
 PG_FUNCTION_INFO_V1(pg_gql_numeric_mod);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_exact_int);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_numeric_fn);
+PG_FUNCTION_INFO_V1(pg_gql_request_sum_step);
 PG_FUNCTION_INFO_V1(pg_gql_request_sum_final);
 PG_FUNCTION_INFO_V1(pg_gql_unit_avg_exact);
 PG_FUNCTION_INFO_V1(pg_gql_avg_exact_step);
@@ -457,7 +458,8 @@ pg_gql_set_function_operand(PG_FUNCTION_ARGS)
 {
 	if (PG_ARGISNULL(0))
 	{
-		report_null_set_operand(PG_NARGS() > 1 && !PG_ARGISNULL(1) && PG_GETARG_BOOL(1));
+		report_null_set_operand(PG_NARGS() == 3 && !PG_ARGISNULL(1) && PG_GETARG_BOOL(1) &&
+								!PG_ARGISNULL(2) && gql_request_origin(PG_GETARG_INT64(2)));
 		PG_RETURN_NULL();
 	}
 	PG_RETURN_DATUM(PG_GETARG_DATUM(0));
@@ -761,8 +763,8 @@ gql_request_exact_quotient(Numeric left, Numeric right)
 	return exact_arithmetic(left, right, GQL_SCALAR_DIVIDE, true);
 }
 
-Datum
-pg_gql_divide_exact(PG_FUNCTION_ARGS)
+static Datum
+divide_exact_sql(PG_FUNCTION_ARGS)
 {
 	Numeric		left = PG_GETARG_NUMERIC(0);
 	Numeric		right = PG_GETARG_NUMERIC(1);
@@ -773,8 +775,16 @@ pg_gql_divide_exact(PG_FUNCTION_ARGS)
 	PG_RETURN_NUMERIC(result);
 }
 
+/* Request expressions use _request_exact_arithmetic. The optional
+ * Boolean on _divide_exact requests a description in ordinary SQL. */
 Datum
-pg_gql_request_exact_arithmetic(PG_FUNCTION_ARGS)
+pg_gql_divide_exact(PG_FUNCTION_ARGS)
+{
+	return gql_host_evaluation(fcinfo, divide_exact_sql);
+}
+
+static Datum
+request_exact_result(PG_FUNCTION_ARGS)
 {
 	Numeric		left = PG_GETARG_NUMERIC(0);
 	Numeric		right = PG_GETARG_NUMERIC(1);
@@ -786,10 +796,24 @@ pg_gql_request_exact_arithmetic(PG_FUNCTION_ARGS)
 }
 
 Datum
-pg_gql_request_float_arithmetic(PG_FUNCTION_ARGS)
+pg_gql_request_exact_arithmetic(PG_FUNCTION_ARGS)
+{
+	return PG_NARGS() == 4 && gql_request_origin(PG_GETARG_INT64(3)) ?
+		request_exact_result(fcinfo) : gql_host_evaluation(fcinfo, request_exact_result);
+}
+
+static Datum
+request_float_result(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_FLOAT8(float_arithmetic(PG_GETARG_FLOAT8(0), PG_GETARG_FLOAT8(1),
 									  PG_GETARG_INT32(2), true));
+}
+
+Datum
+pg_gql_request_float_arithmetic(PG_FUNCTION_ARGS)
+{
+	return PG_NARGS() == 4 && gql_request_origin(PG_GETARG_INT64(3)) ?
+		request_float_result(fcinfo) : gql_host_evaluation(fcinfo, request_float_result);
 }
 
 static inline sigjmp_buf *
@@ -809,8 +833,35 @@ gql_property_exception_stack_frame(sigjmp_buf *frame)
 		{ \
 			PG_exception_stack = gql_property_exception_stack_frame(&_local_sigjmp_buf##__VA_ARGS__)
 
+/* Aggregate finals receive transition state only. Read the generated
+ * constant from the actual aggregate, not the final function's dummy
+ * arguments. Window calls and direct SQL have no such origin. */
+static bool
+request_aggregate_origin(FunctionCallInfo fcinfo, int arity)
+{
+	const Aggref *agg = AggGetAggref(fcinfo);
+	const TargetEntry *arg;
+	const Const *id;
+
+	if (!agg || list_length(agg->args) != arity)
+		return false;
+	arg = llast(agg->args);
+	if (arg->resjunk || !IsA(arg->expr, Const))
+		return false;
+	id = (const Const *) arg->expr;
+	return id->consttype == INT8OID && !id->constisnull && gql_request_origin(DatumGetInt64(id->constvalue));
+}
+
+/* Pass through the operand and state to the existing accumulator.
+ * The diagnostic ID belongs to the call, not the numeric state. */
 Datum
-pg_gql_request_sum_final(PG_FUNCTION_ARGS)
+pg_gql_request_sum_step(PG_FUNCTION_ARGS)
+{
+	return numeric_avg_accum(fcinfo);
+}
+
+static Datum
+request_sum_result(PG_FUNCTION_ARGS)
 {
 	MemoryContext caller = CurrentMemoryContext;
 	Datum		sum;
@@ -857,6 +908,13 @@ pg_gql_request_sum_final(PG_FUNCTION_ARGS)
 		PG_RETURN_INT64(result);
 	}
 	PG_RETURN_DATUM(sum);
+}
+
+Datum
+pg_gql_request_sum_final(PG_FUNCTION_ARGS)
+{
+	return request_aggregate_origin(fcinfo, 2) ? request_sum_result(fcinfo) :
+		gql_host_evaluation(fcinfo, request_sum_result);
 }
 
 static int
@@ -999,7 +1057,7 @@ pg_gql_avg_exact_step(PG_FUNCTION_ARGS)
 	Datum		low;
 	Datum		high;
 	int64		count;
-	int			scale = PG_NARGS() == 3 ? request_average_scale(fcinfo, 2) : -1;
+	int			scale = PG_NARGS() >= 3 ? request_average_scale(fcinfo, 2) : -1;
 
 	if (!AggCheckCallContext(fcinfo, &aggregate))
 		elog(ERROR, "GQL exact average transition called outside an aggregate");
@@ -1036,12 +1094,19 @@ pg_gql_avg_exact_step(PG_FUNCTION_ARGS)
 #include "average_ordinary_division.h"
 #include "average_final.h"
 
-Datum
-pg_gql_avg_exact_final(PG_FUNCTION_ARGS)
+static Datum
+exact_average_result(PG_FUNCTION_ARGS)
 {
 	const GqlExactAvgState *state = (GqlExactAvgState *) PG_GETARG_POINTER(0);
 
 	PG_RETURN_DATUM(average_final_result(state));
+}
+
+Datum
+pg_gql_avg_exact_final(PG_FUNCTION_ARGS)
+{
+	return request_aggregate_origin(fcinfo, 3) ? exact_average_result(fcinfo) :
+		gql_host_evaluation(fcinfo, exact_average_result);
 }
 
 Numeric

@@ -24469,6 +24469,25 @@ emit_aggregate_open(StringInfo sql, const GqlExpr *expr, bool request)
 	appendStringInfo(sql, "pg_catalog.%s(%s", name, expr->distinct ? "DISTINCT " : "");
 }
 
+/* Keep the diagnostic ID constant across all rows, including DISTINCT
+ * keys. An explicit int8 constant is also available to the final function. */
+static void
+emit_diagnostic_id(StringInfo sql)
+{
+	appendStringInfo(sql, ", '" INT64_FORMAT "'::pg_catalog.int8", gql_diagnostic_id());
+}
+
+static void
+emit_operand_end(StringInfo sql, bool request)
+{
+	if (request)
+	{
+		appendStringInfoString(sql, ", true");
+		emit_diagnostic_id(sql);
+	}
+	appendStringInfoChar(sql, ')');
+}
+
 static void
 emit_aggregate_close(StringInfo sql, const GqlExpr *expr, bool request)
 {
@@ -24505,7 +24524,10 @@ emit_aggregate_close(StringInfo sql, const GqlExpr *expr, bool request)
 	{
 		appendStringInfoString(sql, ", ");
 		append_exact_scale_sql(sql, exact_avg_execution_scale(exact_operand_scale(expr->operand, true)));
+		emit_diagnostic_id(sql);
 	}
+	else if (request && expr->aggregate == GQL_AGG_SUM && expr->operand->type != FLOAT8OID)
+		emit_diagnostic_id(sql);
 	if (expr->aggregate == GQL_AGG_SUM && expr->operand->type == FLOAT8OID)
 	{
 		appendStringInfoString(sql, "))");
@@ -25467,7 +25489,10 @@ emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
 	{
 		/* The local ordinal keeps the aggregate in the inner SELECT.
 		 * Include the working row even for a constant NULL operand. */
-		appendStringInfo(sql, ", copies.ordinal IS NOT NULL)) FROM (SELECT "
+		appendStringInfoString(sql, ", copies.ordinal IS NOT NULL");
+		if (plan->request_semantics)
+			emit_diagnostic_id(sql);
+		appendStringInfo(sql, ")) FROM (SELECT "
 						 "pg_catalog.generate_series(0,%d) AS ordinal) AS copies "
 						 "WHERE pg_catalog.num_nulls(i) OPERATOR(pg_catalog.>=) 0)",
 						 expr->sort_repeats);
@@ -25475,7 +25500,7 @@ emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
 			appendStringInfoChar(sql, ')');
 	}
 	else if (warn_null)
-		appendStringInfoString(sql, plan->request_semantics ? ", true)" : ")");
+		emit_operand_end(sql, plan->request_semantics);
 	if (unit)
 		appendStringInfoString(sql, " END)");
 }
@@ -25642,7 +25667,7 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 				appendStringInfoString(sql, "gql._set_function_operand(");
 			appendStringInfo(sql, "result_key%d.key", column);
 			if (warn_null)
-				appendStringInfoString(sql, plan->request_semantics ? ", true)" : ")");
+				emit_operand_end(sql, plan->request_semantics);
 		}
 		else
 			emit_result_operand(sql, plan, column, expr, raw, unit, warn_null, wide_unit_count);
@@ -25659,7 +25684,7 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 					appendStringInfoString(sql, "gql._set_function_operand(");
 				appendStringInfo(sql, "result_key%d.key", column);
 				if (warn_null)
-					appendStringInfoString(sql, plan->request_semantics ? ", true)" : ")");
+					emit_operand_end(sql, plan->request_semantics);
 			}
 			else
 				emit_result_operand(sql, plan, column, expr, raw, unit, warn_null, wide_unit_count);
@@ -26016,7 +26041,7 @@ emit_typed_element_key(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *
 	emit_image_group_key(sql, expr, plan != NULL && plan->grouped_result ?
 						 psprintf("pg_catalog.any_value(i.c%d)", column) : psprintf("i.c%d", column));
 	if (warn_null)
-		appendStringInfoString(sql, plan->request_semantics ? ", true)" : ")");
+		emit_operand_end(sql, plan->request_semantics);
 }
 
 #include "instant_key.h"
@@ -31380,6 +31405,7 @@ emit_scalar_arithmetic_body(StringInfo sql, const GqlScalarExpr *expr,
 			appendStringInfoString(sql, ", ");
 			emit_arithmetic_operand(sql, expr->right, source, conditional, type, GQL_ARITHMETIC_REQUIRED, false);
 			emit_arithmetic_operator(sql, expr);
+			emit_diagnostic_id(sql);
 			appendStringInfoChar(sql, ')');
 			return;
 		}
@@ -31394,7 +31420,10 @@ emit_scalar_arithmetic_body(StringInfo sql, const GqlScalarExpr *expr,
 		appendStringInfoString(sql, ", ");
 		emit_arithmetic_operand(sql, expr->right, source, conditional, type, GQL_ARITHMETIC_REQUIRED, false);
 		if (expr->request_semantics)
+		{
 			emit_arithmetic_operator(sql, expr);
+			emit_diagnostic_id(sql);
+		}
 		appendStringInfoChar(sql, ')');
 		return;
 	}
@@ -32141,7 +32170,7 @@ emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr, const GqlS
 		appendStringInfoString(sql, "gql._set_function_operand(");
 	emit_wide_exact_comparison_operand(sql, operand->compound, &input, true);
 	if (warn)
-		appendStringInfoString(sql, ", true)");
+		emit_operand_end(sql, true);
 	appendStringInfoString(sql, " END");
 	if (ref->staged_input_sql)
 		emit_deferred_scalar_from(sql, ref);

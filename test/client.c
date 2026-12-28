@@ -53,6 +53,7 @@ typedef struct Notices
 	int			eliminations;
 	int			completions;
 	bool		trace_events;
+	bool		host_operand;
 	int			event_count;
 	char		events[16];
 	char		code[6];
@@ -104,6 +105,16 @@ receive_notice(void *arg, const PGresult *notice)
 		}
 		if (code && strcmp(code, "01G11") == 0)
 		{
+			if (seen->host_operand && !detail)
+			{
+				const char *context = PQresultErrorField(notice, PG_DIAG_CONTEXT);
+
+				check(message && !strcmp(message, "null value eliminated in GQL set function") &&
+					  (!context || !strstr(context, PGGQL_REQUEST_EXCEPTION_PREFIX)),
+					  "unexpected SQL set-function warning");
+				record_event(seen, 'H');
+				return;
+			}
 			check(detail && strcmp(detail, "Status: warn: null value eliminated in set function") == 0,
 				  "missing set-function warning detail");
 			seen->eliminations++;
@@ -323,6 +334,131 @@ request_row_limit(PGconn *conn, PggqlClientSession *session, Notices *seen)
 	}
 }
 
+static void
+check_policy_recovery(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	PGresult   *res;
+
+	seen->event_count = 0;
+	seen->events[0] = '\0';
+	res = session_request(conn, session, "SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  !strcmp(PQgetvalue(res, 0, 0), "t") && !strcmp(seen->events, "C") &&
+		  PQtransactionStatus(conn) == PQTRANS_IDLE, "request retained a policy diagnostic");
+	PQclear(res);
+	expect_session_status(session, "00000", "note: successful completion");
+}
+
+/* §4.9.2 D5. The same SQL function runs directly and inside a SELECT
+ * policy, with and without an earlier warning from the request. */
+static void
+request_policy_evaluators(PGconn *conn, PggqlClientSession *session, Notices *seen,
+						  const char *warning_query)
+{
+	static const struct
+	{
+		const char *mode;
+		const char *code;
+		const char *message;
+	} cases[] = {
+		{"avg0", "22003", "nonzero GQL exact average rounded to zero"},
+		{"avg19", "22003", "nonzero GQL exact average rounded to zero"},
+		{"avg16383", "22003", "nonzero GQL exact average rounded to zero"},
+		{"sum", "22003", "GQL INTEGER sum is out of range for bigint"},
+		{"divide", "22012", "division by zero"},
+		{"exact", "22012", "division by zero"},
+		{"float", "22012", "division by zero"},
+		{"wrong_id", "22012", "division by zero"},
+		{"operand", NULL, NULL}
+	};
+	const int	ncases = sizeof(cases) / sizeof(cases[0]);
+	const char *plain = "RETURN EXISTS { MATCH (:Probe) RETURN TRUE AS hit } AS v";
+	PGresult   *res = execute(conn, "SELECT last_value FROM client_host_policy.visits");
+	long long	visits = strtoll(PQgetvalue(res, 0, 0), NULL, 10);
+
+	PQclear(res);
+	for (int i = 0; i < ncases; i++)
+	{
+		const char *mode = cases[i].mode;
+		const char *code = cases[i].code;
+
+		res = PQexecParams(conn, "SELECT set_config('pggql_test.host_policy_error',$1,false)",
+						   1, NULL, &mode, NULL, NULL, 0);
+		check(PQresultStatus(res) == PGRES_TUPLES_OK, PQerrorMessage(conn));
+		PQclear(res);
+		for (int phase = 0; phase < 3; phase++)
+		{
+			const char *query = phase == 2 ? warning_query : plain;
+
+			seen->event_count = 0;
+			seen->events[0] = '\0';
+			seen->host_operand = code == NULL;
+			if (phase == 0)
+				res = PQexec(conn, "SELECT client_host_policy.visible_probe()");
+			else
+			{
+				pggql_client_session_begin(session);
+				expect_session_status(session, NULL, NULL);
+				res = PQexecParams(conn, "SELECT v FROM gql.request($1) t(v boolean)",
+								   1, NULL, &query, NULL, NULL, 0);
+				pggql_client_session_finish(session, conn, res, false);
+			}
+			seen->host_operand = false;
+			check(PQtransactionStatus(conn) == PQTRANS_IDLE, mode);
+			if (code)
+			{
+				const char *state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+				const char *message = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
+				const char *detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+				const char *context = PQresultErrorField(res, PG_DIAG_CONTEXT);
+
+				check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+					  state && !strcmp(state, code) && message && !strcmp(message, cases[i].message) &&
+					  detail && !strcmp(detail, !strcmp(code, "22012") ?
+									   "Status: error: data exception - division by zero" :
+									   "Status: error: data exception - numeric value out of range") &&
+					  context && strstr(context, "client_host_policy.visible_probe()") &&
+					  !strstr(context, PGGQL_REQUEST_EXCEPTION_PREFIX) &&
+					  !strcmp(seen->events, phase == 2 ? "W" : ""), mode);
+				expect(conn, res, false, NULL, NULL);
+				if (phase)
+					expect_session_status(session, NULL, NULL);
+			}
+			else
+			{
+				/* H is the SQL warning. Only W can determine completion. */
+				check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+					  !strcmp(PQgetvalue(res, 0, 0), "t") &&
+					  !strcmp(seen->events, phase == 0 ? "H" : phase == 1 ? "HC" : "WHC"), mode);
+				PQclear(res);
+				if (phase == 1)
+					expect_session_status(session, "00000", "note: successful completion");
+				else if (phase == 2)
+					expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+			}
+			if (phase)
+				check_policy_recovery(conn, session, seen);
+		}
+	}
+
+	/* After a caught SQL error the outer request still owns its 22012. */
+	PQclear(execute(conn, "SET pggql_test.host_policy_error = 'caught_avg'"));
+	seen->event_count = 0;
+	seen->events[0] = '\0';
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('RETURN CASE WHEN EXISTS { MATCH (:Probe) "
+						  "RETURN TRUE AS hit } THEN 1/0 ELSE 1 END AS v') t(v numeric)");
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && !seen->event_count &&
+		  pggql_client_request_exception(res, "22012"), "request exception lost after caught SQL AVG");
+	PQclear(res);
+	expect_session_status(session, "22012", "error: data exception - division by zero");
+	res = execute(conn, "SELECT last_value FROM client_host_policy.visits");
+	check(strtoll(PQgetvalue(res, 0, 0), NULL, 10) == visits + 3 * ncases + 1,
+		  "unexpected evaluator policy visit count");
+	PQclear(res);
+	check_policy_recovery(conn, session, seen);
+}
+
 /* A required CASE reaches the SQL SELECT policy only after the COUNT
  * child warns. An unclassified host error has no GQL terminal status. */
 static void
@@ -512,6 +648,7 @@ request_warning_host_policy(const char *conninfo)
 		  PQtransactionStatus(conn) == PQTRANS_IDLE, "request after host policy retained an earlier status");
 	PQclear(res);
 	expect_session_status(&session, "00000", "note: successful completion");
+	request_policy_evaluators(conn, &session, &seen, query);
 	request_row_limit(conn, &session, &seen);
 	PQfinish(conn);
 }

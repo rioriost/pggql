@@ -101,3 +101,58 @@ BEGIN
     END LOOP;
 END
 $cast_helpers$;
+
+-- Request-generated calls carry a diagnostic identifier. The older SQL
+-- signatures continue to report their own SQL errors and warnings.
+CREATE FUNCTION gql._set_function_operand(pg_catalog.anyelement, pg_catalog.bool, pg_catalog.int8)
+RETURNS pg_catalog.anyelement
+AS 'MODULE_PATHNAME', 'pg_gql_set_function_operand'
+LANGUAGE C VOLATILE PARALLEL RESTRICTED;
+
+CREATE FUNCTION gql._avg_exact_step(pg_catalog.internal, pg_catalog.numeric, pg_catalog.int4, pg_catalog.int8)
+RETURNS pg_catalog.internal
+AS 'MODULE_PATHNAME', 'pg_gql_avg_exact_step'
+LANGUAGE C IMMUTABLE PARALLEL SAFE;
+
+-- Keep these three overloads in the backend that owns the request.
+-- Partial aggregation replaces the final arguments with a transition
+-- state and would discard the diagnostic identifier.
+CREATE AGGREGATE gql._avg_exact(pg_catalog.numeric, pg_catalog.int4, pg_catalog.int8) (
+    SFUNC = gql._avg_exact_step,
+    STYPE = pg_catalog.internal,
+    FINALFUNC = gql._avg_exact_final,
+    PARALLEL = RESTRICTED
+);
+
+CREATE FUNCTION gql._request_sum_step(pg_catalog.internal, pg_catalog.numeric, pg_catalog.int8)
+RETURNS pg_catalog.internal
+AS 'MODULE_PATHNAME', 'pg_gql_request_sum_step'
+LANGUAGE C IMMUTABLE PARALLEL SAFE;
+
+CREATE AGGREGATE gql._request_sum_numeric(pg_catalog.numeric, pg_catalog.int8) (
+    SFUNC = gql._request_sum_step,
+    STYPE = pg_catalog.internal,
+    SSPACE = 128,
+    FINALFUNC = gql._request_sum_numeric_final,
+    PARALLEL = RESTRICTED
+);
+
+CREATE AGGREGATE gql._request_sum_int4(pg_catalog.numeric, pg_catalog.int8) (
+    SFUNC = gql._request_sum_step,
+    STYPE = pg_catalog.internal,
+    SSPACE = 128,
+    FINALFUNC = gql._request_sum_int4_final,
+    PARALLEL = RESTRICTED
+);
+
+CREATE FUNCTION gql._request_exact_arithmetic(pg_catalog.numeric, pg_catalog.numeric,
+    pg_catalog.int4, pg_catalog.int8)
+RETURNS pg_catalog.numeric
+AS 'MODULE_PATHNAME', 'pg_gql_request_exact_arithmetic'
+LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED;
+
+CREATE FUNCTION gql._request_float_arithmetic(pg_catalog.float8, pg_catalog.float8,
+    pg_catalog.int4, pg_catalog.int8)
+RETURNS pg_catalog.float8
+AS 'MODULE_PATHNAME', 'pg_gql_request_float_arithmetic'
+LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED;

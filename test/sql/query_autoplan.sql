@@ -427,15 +427,25 @@ BEGIN
             WHERE pronamespace = 'gql'::regnamespace
               AND proname IN ('query', '_graph_storage_version')),
         'gql.query and storage version check must be parallel safe';
-    ASSERT (SELECT bool_and(p.proparallel = 's')
-            FROM pg_aggregate AS a
-            JOIN pg_proc AS p ON p.oid = a.aggfnoid
-            WHERE p.pronamespace = 'gql'::regnamespace),
-        'all gql vertical aggregates must be parallel safe';
+    -- Only the three new overloads that carry the requesting backend's
+    -- diagnostic identifier must avoid partial and worker aggregation.
+    ASSERT (SELECT count(*) FILTER (WHERE owned) = 3 AND
+                   bool_and(CASE WHEN owned THEN proparallel = 'r' AND aggcombinefn = 0
+                                 ELSE proparallel = 's' END)
+            FROM (SELECT p.proparallel, a.aggcombinefn, p.oid IN (
+                     'gql._avg_exact(numeric,integer,bigint)'::regprocedure,
+                     'gql._request_sum_int4(numeric,bigint)'::regprocedure,
+                     'gql._request_sum_numeric(numeric,bigint)'::regprocedure) AS owned
+                  FROM pg_aggregate AS a
+                  JOIN pg_proc AS p ON p.oid = a.aggfnoid
+                  WHERE p.pronamespace = 'gql'::regnamespace) AS aggregates),
+        'request diagnostics must stay local and other vertical aggregates must remain parallel safe';
     ASSERT (SELECT bool_and(a.aggcombinefn <> 0)
             FROM pg_aggregate AS a
             JOIN pg_proc AS p ON p.oid = a.aggfnoid
             WHERE p.pronamespace = 'gql'::regnamespace
+              AND p.oid NOT IN ('gql._request_sum_int4(numeric,bigint)'::regprocedure,
+                                'gql._request_sum_numeric(numeric,bigint)'::regprocedure)
               AND p.proname IN ('_request_sum_numeric', '_request_sum_int4',
                                 '_min_scalar', '_max_scalar',
                                 '_request_min_scalar', '_request_max_scalar')),
