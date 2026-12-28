@@ -7550,7 +7550,7 @@ BEGIN
         'MATCH (a:X) RETURN %s AS v',
         'MATCH (a:X) RETURN %s AS v ORDER BY v DESC'
     ] LOOP
-        FOREACH expr IN ARRAY ARRAY['$x + a.i','-$x - a.i','$x * a.i','$y * a.d',
+        FOREACH expr IN ARRAY ARRAY['$x + a.i','-$x - a.i','$x * a.i',
             '$x / (a.i - 6)', 'a.i / $x', '$y / a.i','-$m'] LOOP
             q := format(fmt,'('||expr||')=0');
             ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
@@ -7561,6 +7561,14 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                 ASSERT detail='Status: error: data exception - numeric value out of range',q;
             END;
+        END LOOP;
+        -- a.d is 7.25. Its product with y needs scale 16385, but
+        -- only the comparison is projected. Check both significant digits.
+        FOREACH expr IN ARRAY ARRAY['($y * a.d)<>0','(a.d * $y)*4=$y*29'] LOOP
+            q := format(fmt,expr);
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+            SELECT v INTO STRICT reply FROM gql.request(q,args) t(v boolean);
+            ASSERT reply,q;
         END LOOP;
         FOREACH expr IN ARRAY ARRAY['$x - a.i < $x','-$x + a.i > -$x','$x * (a.i - 6) = $x',
             '$y * a.i > 0','$x / $x = 1','0 / $x = 0','+$m = $m'] LOOP

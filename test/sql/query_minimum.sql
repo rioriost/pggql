@@ -9741,6 +9741,223 @@ BEGIN
         END LOOP;
     END LOOP;
 END $wide_reference_bound$;
+
+-- §§4.14.4.3 L1.6 and 20.21 GR 1, 4-6. A significant digit beyond
+-- SQL numeric's scale can still be used by a predicate. Distinguish
+-- a real binary64 underflow from a premature exact conversion.
+SAVEPOINT wide_open_inputs;
+CREATE FUNCTION pg_temp.check_wide_open(q text,args gql.parameter[],wanted boolean[],err text)
+RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+    actual boolean[];
+    detail text;
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+    BEGIN
+        actual := ARRAY(SELECT v FROM gql.request(q,args) t(v boolean));
+        RETURN err IS NULL AND actual=wanted;
+    EXCEPTION WHEN SQLSTATE '22G03' OR numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        RETURN SQLSTATE=err AND CASE err
+            WHEN '22G03' THEN SQLERRM='GQL numeric expression requires a numeric operand'
+                AND detail='Status: error: data exception - invalid value type'
+            WHEN '22003' THEN SQLERRM='value out of range: underflow'
+                AND detail='Status: error: data exception - numeric value out of range'
+            ELSE false END;
+    END;
+END $$;
+
+DO $wide_open_product$
+DECLARE
+    n gql.node_reference;
+    e gql.edge_reference;
+    args gql.parameter[];
+    places int;
+    prefix text;
+    factor text;
+    item record;
+    term text;
+    probe text;
+    q text;
+    err text;
+    wanted boolean[];
+    total int := 0;
+    declarations int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:OpenFactor {x:1,f:1e0,b:TRUE})-[:OpenFactorArc {x:1,f:1e0,b:TRUE}]->(:OpenEnd)');
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'OpenFactor'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='OpenFactorArc';
+    FOREACH places IN ARRAY ARRAY[16382,16383,-16383] LOOP
+        args := ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter,
+                      ROW('s',CASE WHEN places<0 THEN gql.pack_null_parameter('numeric',-places)
+                                   ELSE gql.pack_exact_scalar(('1e-'||places)::numeric) END)::gql.parameter];
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoOpenFactor) '] LOOP
+            FOREACH factor IN ARRAY ARRAY['1','$n.x','$e.x','$n.f','$n.b','$n.m'] LOOP
+                FOR item IN SELECT * FROM (VALUES
+                    ('$s*(@/2)',true),('(@/2)*$s',true),('(@*$s)*(1/2)',false),('($s*(1/2))*@',false)
+                ) t(expr,quotient) LOOP
+                    term := '('||replace(item.expr,'@',factor)||')';
+                    IF item.quotient AND factor<>'1' THEN
+                        q := prefix||'RETURN '||term||' AS v';
+                        ASSERT pg_temp.extremum_domain(q,abs(places)+1000,NULL,args,false),q;
+                        declarations := declarations+1;
+                    END IF;
+                    FOREACH probe IN ARRAY ARRAY['#>0','# IS NULL','(#-#)=0','(#*2)=$s',
+                                                'CASE WHEN FALSE THEN #>0 ELSE TRUE END'] LOOP
+                        q := prefix||'RETURN '||replace(probe,'#',term)||' AS v';
+                        err := NULL;
+                        wanted := ARRAY[probe<>'# IS NULL'];
+                        IF prefix<>'' THEN
+                            wanted := ARRAY[]::boolean[];
+                        ELSIF probe LIKE 'CASE%' THEN
+                            wanted := ARRAY[true];
+                        ELSIF factor='$n.b' AND (places>0 OR item.quotient) THEN
+                            -- The quotient is a separate primary even when $s is NULL.
+                            err := '22G03';
+                        ELSIF places<0 OR factor='$n.m' THEN
+                            wanted := ARRAY[CASE WHEN probe='# IS NULL' THEN true END];
+                        ELSIF factor='$n.f' THEN
+                            err := '22003';
+                        END IF;
+                        ASSERT pg_temp.check_wide_open(q,args,wanted,err),q;
+                        total := total+1;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT total=720 AND declarations=60;
+END $wide_open_product$;
+
+-- A NULL right term guards the recursive left value expression of
+-- addition and subtraction. A product instead evaluates its primaries
+-- from the left, including a parenthesized quotient that can raise 22G03.
+DO $wide_open_peers$
+DECLARE
+    n gql.node_reference;
+    args gql.parameter[];
+    x numeric;
+    a text;
+    b text;
+    lhs text;
+    rhs text;
+    probe text;
+    q text;
+    left_result text;
+    right_result text;
+    additive boolean;
+    err text;
+    wanted boolean;
+    total int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'OpenFactor'=ANY(labels);
+    FOREACH x IN ARRAY ARRAY[1.125::numeric,round(1.125::numeric,16383),1e-16383::numeric,NULL] LOOP
+        args := ARRAY[ROW('n',n)::gql.parameter,
+                      ROW('s',CASE WHEN x IS NULL THEN gql.pack_null_parameter('numeric',16383)
+                                   ELSE gql.pack_exact_scalar(x) END)::gql.parameter];
+        FOREACH a IN ARRAY ARRAY['x','f','m','b'] LOOP
+            FOREACH b IN ARRAY ARRAY['x','f','m','b'] LOOP
+                lhs := '($s*($n.'||a||'/2))';
+                rhs := '(($n.'||b||'/2)*$s)';
+                FOREACH probe IN ARRAY ARRAY[
+                    '@=#','(@-#)=0','(@+#)=$s','(@/#)=1','(@*#)>0','(@*#) IS NULL',
+                    '(@+1)>1','(1-@)<1','(@*2)=$s','(2*@)=$s','(@/$s)>0','($s/@)=2',
+                    '(@+1e0)>1','CASE WHEN FALSE THEN (@-#)=0 ELSE TRUE END'
+                ] LOOP
+                    q := 'RETURN '||replace(replace(probe,'@',lhs),'#',rhs)||' AS v';
+                    left_result := CASE WHEN a='b' THEN '22G03' WHEN a='m' OR x IS NULL THEN 'null'
+                        WHEN a='f' AND x=1e-16383::numeric THEN '22003' ELSE 'number' END;
+                    right_result := CASE WHEN strpos(probe,'#')=0 THEN 'number'
+                        WHEN b='b' THEN '22G03' WHEN b='m' OR x IS NULL THEN 'null'
+                        WHEN b='f' AND x=1e-16383::numeric THEN '22003' ELSE 'number' END;
+                    additive := probe IN ('(@-#)=0','(@+#)=$s');
+                    err := NULL;
+                    wanted := true;
+                    IF probe LIKE 'CASE%' THEN
+                        wanted := true;
+                    ELSIF additive AND right_result='null' THEN
+                        wanted := NULL;
+                    ELSIF additive AND right_result<>'number' THEN
+                        err := right_result;
+                    ELSIF left_result IN ('22G03','22003') THEN
+                        err := left_result;
+                    ELSIF right_result IN ('22G03','22003') THEN
+                        err := right_result;
+                    ELSIF probe='(@*#) IS NULL' THEN
+                        wanted := 'null' IN (left_result,right_result);
+                    ELSIF 'null' IN (left_result,right_result) THEN
+                        wanted := NULL;
+                    ELSIF probe='(@+1e0)>1' AND x=1e-16383::numeric THEN
+                        -- Adding the same tiny positive product to binary64 one rounds back to one.
+                        wanted := false;
+                    END IF;
+                    ASSERT pg_temp.check_wide_open(q,args,ARRAY[wanted],err),q;
+                    total := total+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT total=896;
+END $wide_open_peers$;
+
+-- Keep the exact branch through repeated operators and signs. Only
+-- arithmetic involving FLOAT rounds to binary64. A comparison does not.
+DO $wide_open_depth$
+DECLARE
+    n gql.node_reference;
+    args gql.parameter[];
+    term constant text := '($s*($n.x/2))';
+    probe text;
+    q text;
+    bad bytea;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'OpenFactor'=ANY(labels);
+    args := ARRAY[ROW('n',n)::gql.parameter,ROW('s',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    FOREACH probe IN ARRAY ARRAY['(-@)<0','(+@)>0','-(-@)=@','((-@)*2)<0',
+        '(@*2+0)>0','(2*@+1)>1','(((@*2)*3)*4)>0','@*2*3>0',
+        '(@+1)*2>2','(@+1)/(1+@)=1','(@*($n.x/2))>0','(($n.x/2)*@)>0',
+        '(@+($n.x/2))>0','@>0e0','@<>0e0','@*0e0=0','@<$n.x','@<$n.f',
+        '@=MIN($s*(1/2))','MAX($s*(1/2))=@','(@*2*$n.m) IS NULL',
+        '(@*2*NULLIF(1,1)) IS NULL','(@+NULLIF(1,1)) IS NULL',
+        '($n.x/2)*$s*2=$s','($n.x*$s*(1/2))>0'] LOOP
+        q := 'RETURN '||replace(probe,'@',term)||' AS v';
+        ASSERT pg_temp.check_wide_open(q,args,ARRAY[true],NULL),q;
+    END LOOP;
+    FOREACH probe IN ARRAY ARRAY['@=0e0','($n.f+@)>1','(@+$n.f)>1','@=(@*2)'] LOOP
+        q := 'RETURN '||replace(probe,'@',term)||' AS v';
+        ASSERT pg_temp.check_wide_open(q,args,ARRAY[false],NULL),q;
+    END LOOP;
+    ASSERT pg_temp.check_wide_open('RETURN '||term||'=$n.m AS v',args,ARRAY[NULL::boolean],NULL);
+    ASSERT pg_temp.check_wide_open('RETURN '||term||'+0e0>0 AS v',args,NULL,'22003');
+    ASSERT pg_temp.check_wide_open('RETURN '||term||'/1e0>0 AS v',args,NULL,'22003');
+    BEGIN
+        PERFORM FROM gql.request('RETURN '||term||'/0e0=0 AS v',args) t(v boolean);
+        RAISE EXCEPTION 'missed zero divisor';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    BEGIN
+        PERFORM FROM gql.request('RETURN '||term||'=$n.b AS v',args) t(v boolean);
+        RAISE EXCEPTION 'accepted a Boolean peer';
+    EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+    END;
+    args[2] := ROW('s',gql.pack_null_parameter('numeric',16383))::gql.parameter;
+    ASSERT pg_temp.check_wide_open('RETURN ($n.b/2*$s) IS NULL AS v',args,ARRAY[true],NULL);
+    ASSERT pg_temp.check_wide_open('RETURN (($n.b/2)*$s) IS NULL AS v',args,NULL,'22G03');
+    FOREACH bad IN ARRAY ARRAY[decode('4757','hex'),decode('4757010000000000ff','hex')] LOOP
+        BEGIN
+            PERFORM gql._wide_number_compare(bad,gql._wide_exact_from_numeric(1));
+            RAISE EXCEPTION 'accepted invalid private number';
+        EXCEPTION WHEN invalid_parameter_value THEN NULL;
+        END;
+    END LOOP;
+    BEGIN
+        PERFORM gql._wide_number_step(bad,bad,-1,false,false);
+        RAISE EXCEPTION 'accepted an unknown arithmetic operator';
+    EXCEPTION WHEN invalid_parameter_value THEN
+        ASSERT SQLERRM='invalid GQL arithmetic operator';
+    END;
+END $wide_open_depth$;
+ROLLBACK TO wide_open_inputs;
 DROP FUNCTION pg_temp.signed_union_limit(text,integer,gql.property_scalar,gql.parameter[],boolean,integer,integer);
 
 -- §§20.1, 20.2, 20.9 and 20.21. An ungrouped MIN or MAX reads its

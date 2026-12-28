@@ -58,6 +58,17 @@ RETURNS pg_catalog.bytea
 AS 'MODULE_PATHNAME', 'pg_gql_deferred_exact'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
+CREATE FUNCTION gql._wide_number_step(pg_catalog.bytea, pg_catalog.bytea, pg_catalog.int4,
+    pg_catalog.bool, pg_catalog.bool)
+RETURNS pg_catalog.bytea
+AS 'MODULE_PATHNAME', 'pg_gql_wide_number_step'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._wide_number_compare(pg_catalog.bytea, pg_catalog.bytea)
+RETURNS pg_catalog.int4
+AS 'MODULE_PATHNAME', 'pg_gql_wide_number_compare'
+LANGUAGE C IMMUTABLE PARALLEL SAFE;
+
 CREATE FUNCTION gql._wide_exact_compare(pg_catalog.bytea, pg_catalog.bytea)
 RETURNS pg_catalog.int4
 AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_compare'

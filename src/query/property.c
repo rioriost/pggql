@@ -123,6 +123,8 @@ PG_FUNCTION_INFO_V1(pg_gql_property_scalar_float);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_sign);
 PG_FUNCTION_INFO_V1(pg_gql_jsonb_exact_scalar);
 PG_FUNCTION_INFO_V1(pg_gql_jsonb_scalar);
+PG_FUNCTION_INFO_V1(pg_gql_wide_number_step);
+PG_FUNCTION_INFO_V1(pg_gql_wide_number_compare);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_arithmetic);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_char_length);
 PG_FUNCTION_INFO_V1(pg_gql_require_property_string);
@@ -2466,15 +2468,10 @@ wide_replay_operand(GqlBooleanInputs *inputs, GqlBooleanValue operand, float8 *f
 }
 
 static GqlBooleanValue
-wide_replay_step(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBooleanValue right,
-				 GqlScalarKind op)
+wide_number_step(GqlBooleanValue left, GqlBooleanValue right, float8 x, float8 y, GqlScalarKind op)
 {
 	GqlBooleanValue result = {.kind = GQL_BOOL_INPUT_PROPERTY, .temporary = true};
-	float8		x = 0;
-	float8		y = 0;
 
-	left = wide_replay_operand(inputs, left, &x);
-	right = wide_replay_operand(inputs, right, &y);
 	if (left.wide_exact && right.wide_exact)
 	{
 		result.wide_exact = true;
@@ -2502,6 +2499,18 @@ wide_replay_step(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBooleanValue
 	free_boolean_value(right);
 	free_boolean_value(left);
 	return result;
+}
+
+static GqlBooleanValue
+wide_replay_step(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBooleanValue right,
+				 GqlScalarKind op)
+{
+	float8		x = 0;
+	float8		y = 0;
+
+	left = wide_replay_operand(inputs, left, &x);
+	right = wide_replay_operand(inputs, right, &y);
+	return wide_number_step(left, right, x, y, op);
 }
 
 static __attribute__((unused)) GqlBooleanValue
@@ -5634,6 +5643,94 @@ property_arithmetic_numeric(const GqlPropertyScalar *scalar, bool cure)
 		number = int64_to_numeric(integer);
 	}
 	return number;
+}
+
+/* A private number is either a wide exact value (validated by the wide
+ * operation) or a property frame. Keep binary64 tagged until comparison. */
+static GqlBooleanValue
+wide_number_operand(bytea *frame, bool cure, float8 *floating)
+{
+	GqlBooleanValue value = {.borrowed = true, .value = PointerGetDatum(frame)};
+	GqlPropertyScalar scalar;
+	Numeric		number;
+
+	if (VARSIZE_ANY_EXHDR(frame) >= 2 && memcmp(VARDATA_ANY(frame), "GW", 2) == 0)
+	{
+		value.wide_exact = true;
+		return value;
+	}
+	gql_decode_property_scalar(frame, &scalar);
+	if (floating)
+	{
+		require_numeric_operand(property_is_numeric(&scalar), true);
+		if (scalar.kind == GQL_PROPERTY_FLOAT)
+		{
+			*floating = scalar.value.floating;
+			return value;
+		}
+	}
+	else if (!property_is_numeric(&scalar))
+		ereport(ERROR,
+				(errcode(GQL_STATUS_VALUES_NOT_COMPARABLE),
+				 errmsg("GQL values are not comparable"),
+				 gql_status_detail(GQL_STATUS_VALUES_NOT_COMPARABLE)));
+	number = property_arithmetic_numeric(&scalar, cure);
+	value = (GqlBooleanValue) {.temporary = true, .wide_exact = true,
+		.value = DirectFunctionCall1(pg_gql_wide_exact_from_numeric, NumericGetDatum(number))};
+	pfree(number);
+	return value;
+}
+
+Datum
+pg_gql_wide_number_step(PG_FUNCTION_ARGS)
+{
+	bytea	   *a = PG_GETARG_BYTEA_PP(0);
+	bytea	   *b = PG_GETARG_BYTEA_PP(1);
+	int32		op = PG_GETARG_INT32(2);
+	float8		x = 0;
+	float8		y = 0;
+	GqlBooleanValue left;
+	GqlBooleanValue right;
+	GqlBooleanValue result;
+
+	if (op != GQL_SCALAR_ADD && op != GQL_SCALAR_SUBTRACT &&
+		op != GQL_SCALAR_MULTIPLY && op != GQL_SCALAR_DIVIDE)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid GQL arithmetic operator")));
+	left = wide_number_operand(a, PG_GETARG_BOOL(3), &x);
+	right = wide_number_operand(b, PG_GETARG_BOOL(4), &y);
+	result = wide_number_step(left, right, x, y, op);
+	PG_FREE_IF_COPY(b, 1);
+	PG_FREE_IF_COPY(a, 0);
+	PG_RETURN_DATUM(result.value);
+}
+
+extern Datum pg_gql_wide_exact_compare(PG_FUNCTION_ARGS);
+
+Datum
+pg_gql_wide_number_compare(PG_FUNCTION_ARGS)
+{
+	bytea	   *a;
+	bytea	   *b;
+	GqlBooleanValue left;
+	GqlBooleanValue right;
+	Datum		result;
+
+	/* A known NULL peer must not let the planner discard the other
+	 * expression, which can still raise an arithmetic exception. */
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+		PG_RETURN_NULL();
+	a = PG_GETARG_BYTEA_PP(0);
+	b = PG_GETARG_BYTEA_PP(1);
+	left = wide_number_operand(a, false, NULL);
+	right = wide_number_operand(b, false, NULL);
+	result = DirectFunctionCall2(pg_gql_wide_exact_compare, left.value, right.value);
+	free_boolean_value(right);
+	free_boolean_value(left);
+	PG_FREE_IF_COPY(b, 1);
+	PG_FREE_IF_COPY(a, 0);
+	PG_RETURN_DATUM(result);
 }
 
 static bytea *
