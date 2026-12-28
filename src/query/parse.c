@@ -8980,31 +8980,66 @@ parameter_uses(GqlParser *parser, const GqlScalarExpr *expr)
 	return uses;
 }
 
+/* §§20.9 SR 8, 20.21 SR 2 and 20.22 SR 4. Follow only operators
+ * preserving a numeric literal's type, not a column or a conversion. */
+static const GqlScalarExpr *
+parameter_numeric_literal(const GqlScalarExpr *expr)
+{
+	while (direct_parameter_operand(expr))
+	{
+		if (expr->kind == GQL_SCALAR_LITERAL)
+			return gql_is_numeric_family(case_literal_family(expr)) ? expr : NULL;
+		if ((expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT) &&
+			expr->left && !expr->right && !expr->arithmetic_steps)
+			expr = expr->left;
+		else if (expr->kind == GQL_SCALAR_NUMERIC_FUNC && expr->numeric_func == GQL_NUM_FUNC_ABS)
+			expr = expr->left;
+		else if (expr->kind == GQL_SCALAR_REFERENCE)
+		{
+			const GqlExpr *set = expr->reference;
+
+			if (!set || !gql_is_vertical_aggregate(set) ||
+				(set->aggregate != GQL_AGG_MIN && set->aggregate != GQL_AGG_MAX) ||
+				!set->operand || set->operand->kind != GQL_EXPR_COMPOUND)
+				return NULL;
+			expr = set->operand->compound;
+		}
+		else
+			return NULL;
+	}
+	return NULL;
+}
+
 static void
 parameter_literal_peer(GqlParser *parser, const GqlScalarExpr *operand,
 					   const GqlScalarExpr *peer, bool arithmetic)
 {
 	GqlParameterUses *uses;
+	const GqlScalarExpr *literal;
 	uint32		family;
+	bool		signed_operand = false;
 
-	if (!direct_parameter_operand(peer))
+	while (direct_parameter_operand(operand) && operand->left && !operand->right &&
+		   !operand->arithmetic_steps &&
+		   (operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT))
+	{
+		operand = operand->left;
+		signed_operand = true;
+	}
+	uses = parameter_uses(parser, operand);
+	if (!uses || !direct_parameter_operand(peer))
+		return;
+	literal = parameter_numeric_literal(peer);
+	if (literal)
+		peer = literal;
+	else if (signed_operand || peer->kind != GQL_SCALAR_LITERAL)
 		return;
 	family = case_literal_family(peer);
-	if (gql_is_numeric_family(family))
-		while (direct_parameter_operand(operand) && !operand->right &&
-			   (operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT))
-			operand = operand->left;
-	uses = parameter_uses(parser, operand);
-	if (!uses)
-		return;
 	if (family == GQL_TYPED_DEC)
 	{
 		JsonbValue	number;
 		int			scale;
 
-		/* An outer sign preserves the magnitude's declared scale. */
-		if (peer->kind != GQL_SCALAR_LITERAL)
-			peer = peer->left;
 		if (!direct_parameter_operand(peer) || !peer->value.literal ||
 			!JsonbExtractScalar(&peer->value.literal->root, &number) || number.type != jbvNumeric)
 			return;

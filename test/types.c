@@ -14698,6 +14698,7 @@ check_numeric_site(const GqlValueType *field, const char *name, bool nullable, i
 	int			matches = 0;
 
 	VERIFY(field && field->nullable == nullable);
+	VERIFY(gql_is_numeric_family(field->family));
 	VERIFY(!strcmp(gql_numeric_name(field), name));
 	VERIFY(!strcmp(gql_type_base(field->family)->name,
 				   approximate ? "FLOAT NUMERIC DATA" : "EXACT NUMERIC DATA"));

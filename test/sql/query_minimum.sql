@@ -2624,6 +2624,48 @@ BEGIN
         END;
     END LOOP;
 END $parameter_projection_peers$;
+
+-- §§20.9 SR 8 and 20.21 SR 2. A numeric extremum shares its
+-- argument's declaration. Compare the parameter heading before execution.
+DO $parameter_numeric_extrema$
+DECLARE
+    sample record;
+    q text;
+    args gql.parameter[];
+    flags jsonb;
+    matched boolean;
+    n int := 0;
+BEGIN
+    FOR sample IN SELECT * FROM
+      (VALUES ('1','DECIMAL',0),('1.230','DECIMAL',3),('1e0','FLOAT64',10)) nums(lit,kind,s)
+      CROSS JOIN (VALUES ('#'),('+#'),('-#'),('ABS(#)'),('MIN(#)'),('MAX(#)'),('MIN(-#)'),('MAX(ABS(#))')) ops(op)
+      CROSS JOIN (VALUES (''),('MATCH (:Missing) ')) labels(prefix)
+      CROSS JOIN (VALUES ('#=$p'),('$p=#')) sides(cmp)
+      CROSS JOIN (VALUES (true),(false)) tags(typed)
+    LOOP
+        q:=sample.prefix||'RETURN '||replace(sample.cmp,'#',replace(sample.op,'#',sample.lit))||' AS b,$p AS v';
+        args:=ARRAY[ROW('p',CASE WHEN sample.typed THEN CASE WHEN sample.kind='FLOAT64'
+            THEN gql.pack_null_parameter('float8') ELSE gql.pack_null_parameter('numeric',sample.s) END END)::gql.parameter];
+        flags:=pg_temp.arm_features(q,q,1,'GL04','1[.]230')||pg_temp.arm_features(q,q,1,'GF01','ABS');
+        ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+        ASSERT pg_temp.check_parameter_projection(q,args,sample.kind,sample.s),q;
+        EXECUTE format('SELECT count(*)=$3 AND count(*) FILTER (WHERE v IS NULL AND b IS NULL)=$3
+                        FROM gql.request($1,$2) t(b boolean,v %s)',
+                       CASE sample.kind WHEN 'FLOAT64' THEN 'float8' ELSE 'numeric' END)
+            INTO STRICT matched USING q,args,CASE WHEN sample.prefix='' THEN 1 ELSE 0 END;
+        ASSERT matched,q;
+        n:=n+1;
+    END LOOP;
+    ASSERT n=192;
+    -- Negative control. Diagnose a nonnumeric descriptor before inspecting its numeric name.
+    BEGIN
+        PERFORM pg_temp.check_parameter_projection('RETURN $p AS v',
+            ARRAY[ROW('p',gql.pack_null_parameter('bool'))::gql.parameter],'DECIMAL',0);
+        RAISE EXCEPTION 'accepted a Boolean field as numeric';
+    EXCEPTION WHEN SQLSTATE 'XX000' THEN
+        ASSERT SQLERRM LIKE 'GQL type resolution failed at line %: gql_is_numeric_family(field->family)',SQLERRM;
+    END;
+END $parameter_numeric_extrema$;
 DROP FUNCTION pg_temp.check_parameter_projection(text,gql.parameter[],text,integer);
 
 -- §21.2 SR 67. The wire type applies to a comparison with a NULL
