@@ -2965,6 +2965,189 @@ BEGIN
     ASSERT checked=240 AND rejected=48;
 END $property_parameter_uses$;
 ROLLBACK;
+
+-- §§20.4 SR 3 and 22.1 SR 5. A known comparison operand can supply
+-- the declaration of another parameter, including across equalities.
+DO $comparison_parameter_peers$
+DECLARE
+    peer record;
+    t record;
+    frame gql.property_scalar;
+    peer_null boolean;
+    args gql.parameter[];
+    q text;
+    ok boolean;
+    direct integer := 0;
+    linked integer := 0;
+    rejected integer := 0;
+BEGIN
+    FOR peer IN SELECT * FROM (VALUES
+        ('INT32',0,'integer',gql.pack_property_scalar(1::int4),gql.pack_null_parameter('int4')),
+        ('DECIMAL',4,'numeric',gql.pack_exact_scalar(1.2500),gql.pack_null_parameter('numeric',4)),
+        ('FLOAT64',10,'float8',gql.pack_property_scalar(1::float8),gql.pack_null_parameter('float8')),
+        ('BOOL',0,'boolean',gql.pack_property_scalar(true),gql.pack_null_parameter('bool')),
+        ('STRING',0,'gql.property_scalar',gql.pack_property_scalar(convert_to('a','UTF8')),
+            gql.pack_null_parameter('text'))
+    ) peers(kind,s,carrier,val,typed) LOOP
+        FOREACH peer_null IN ARRAY ARRAY[false,true] LOOP
+            frame:=CASE WHEN peer_null THEN peer.typed ELSE peer.val END;
+            FOR t IN SELECT * FROM (VALUES
+                ('$p=$f',NULL::boolean),('$f=$p',NULL),('MIN($p)=$f',NULL),('$p=MAX($f)',NULL),
+                ('CASE $p WHEN $f THEN TRUE ELSE FALSE END',false),
+                ('CASE $f WHEN $p THEN TRUE ELSE FALSE END',false),
+                ('NULLIF($p,$f) IS NULL',true),('NULLIF($f,$p) IS NULL',peer_null)
+            ) forms(body,expected)
+            CROSS JOIN (VALUES ('MATCH (:N) ',2,false),('MATCH (:Missing) ',0,false),
+                               ('',1,true)) inputs(prefix,n,typed)
+            LOOP
+                args:=ARRAY[ROW('p',CASE WHEN t.typed THEN peer.typed END)::gql.parameter,
+                            ROW('f',frame)::gql.parameter];
+                q:=t.prefix||'RETURN $p AS v,'||t.body||' AS m';
+                ASSERT pg_temp.check_shared_headings(q,''),q;
+                ASSERT pg_temp.check_parameter_projection(q,args,peer.kind,peer.s),q;
+                EXECUTE format('SELECT count(*)=$3 AND count(*) FILTER
+                    (WHERE v IS NULL AND m IS NOT DISTINCT FROM $4)=$3
+                    FROM gql.request($1,$2) r(v %s,m boolean)',peer.carrier)
+                    INTO STRICT ok USING q,args,t.n,t.expected;
+                ASSERT ok,q;
+                direct:=direct+1;
+            END LOOP;
+            -- Reverse the dictionary independently of the written order.
+            -- In the cycle only $r directly compares with the known $f.
+            FOR t IN SELECT * FROM (VALUES
+                ('$p=$q AS a,$q=$f'),('$q=$f AS a,$p=$q'),
+                ('$p=$q AS a,$q=$r AND $r=$p AND $r=$f')
+            ) forms(body)
+            CROSS JOIN (VALUES ('MATCH (:Missing) ',0),('',1)) inputs(prefix,n)
+            CROSS JOIN (VALUES (true),(false)) dictionaries(reversed)
+            LOOP
+                args:=ARRAY[ROW('p',NULL)::gql.parameter,ROW('q',NULL)::gql.parameter,
+                            ROW('r',NULL)::gql.parameter,ROW('f',frame)::gql.parameter];
+                IF t.reversed THEN args:=ARRAY[args[4],args[3],args[2],args[1]]; END IF;
+                q:=t.prefix||'RETURN $p AS v,'||t.body||' AS m';
+                ASSERT pg_temp.check_shared_headings(q,''),q;
+                ASSERT pg_temp.check_parameter_projection(q,args,peer.kind,peer.s),q;
+                EXECUTE format('SELECT count(*)=$3 AND count(v)+count(a)+count(m)=0
+                    FROM gql.request($1,$2) r(v %s,a boolean,m boolean)',peer.carrier)
+                    INTO STRICT ok USING q,args,t.n;
+                ASSERT ok,q;
+                linked:=linked+1;
+            END LOOP;
+            -- An explicit BOOL declaration cannot be replaced by its peer.
+            IF peer.kind<>'BOOL' THEN
+                args:=ARRAY[ROW('p',gql.pack_null_parameter('bool'))::gql.parameter,
+                            ROW('f',frame)::gql.parameter];
+                FOR t IN SELECT * FROM (VALUES (''),('MATCH (:Missing) ')) inputs(prefix)
+                    CROSS JOIN (VALUES ('$p=$f'),('CASE $f WHEN $p THEN TRUE ELSE FALSE END')) forms(body)
+                LOOP
+                    q:=t.prefix||'RETURN $p AS v,'||t.body||' AS m';
+                    ASSERT pg_temp.check_shared_headings(q,''),q;
+                    BEGIN
+                        PERFORM FROM gql.request(q,args) r(v boolean,m boolean);
+                        RAISE EXCEPTION 'accepted a conflicting BOOL declaration in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        rejected:=rejected+1;
+                    END;
+                END LOOP;
+            END IF;
+        END LOOP;
+    END LOOP;
+    ASSERT direct=240 AND linked=120 AND rejected=32;
+END $comparison_parameter_peers$;
+
+-- §20.4 SR 3 and §22.1 SR 5. Inspect the actual argument occurrences,
+-- including comparison-only uses and a group with different numeric anchors.
+CREATE FUNCTION pg_temp.comparison_sites(text,gql.parameter[],text,regtype,integer)
+RETURNS integer AS '$libdir/pg_gql','pg_gql_test_comparison_parameter_sites' LANGUAGE C STRICT;
+DO $comparison_parameter_sites$
+DECLARE
+    t record;
+    sample record;
+    q text;
+    args gql.parameter[];
+    i integer;
+    n integer := 0;
+    cleared boolean;
+BEGIN
+    FOR t IN SELECT * FROM (VALUES
+        ('INT32',0,'int4',gql.pack_property_scalar(7::int4)),
+        ('DECIMAL',4,'numeric',gql.pack_exact_scalar(1.2500)),
+        ('STRING',0,'gql.property_scalar',gql.pack_property_scalar(convert_to('ant','UTF8'))),
+        ('BOOL',0,'bool',gql.pack_property_scalar(true))
+    ) peers(kind,s,carrier,seed) LOOP
+        PERFORM gql.request('SESSION SET VALUE $savedCmp = $seed',ARRAY[ROW('seed',t.seed)::gql.parameter]);
+        FOREACH cleared IN ARRAY ARRAY[false,true] LOOP
+            IF cleared THEN PERFORM gql.request('SESSION SET VALUE $savedCmp = NULL'); END IF;
+            FOR sample IN SELECT * FROM (VALUES
+                ('$p=$savedCmp'),('MIN($p)=$savedCmp'),('$p=MAX($savedCmp)'),
+                ('CASE $savedCmp WHEN $p THEN TRUE ELSE FALSE END'),('NULLIF($p,$savedCmp) IS NULL'),
+                ('$p=$q AS a,$q=$savedCmp')
+            ) forms(body) CROSS JOIN (VALUES (false),(true)) frames(override) LOOP
+                args:=ARRAY[ROW('p',NULL)::gql.parameter,ROW('q',NULL)::gql.parameter];
+                IF sample.override THEN args:=args||ROW('savedCmp',NULL)::gql.parameter; END IF;
+                q:='RETURN '||sample.body||' AS m';
+                ASSERT pg_temp.check_shared_headings(q,''),q;
+                ASSERT pg_temp.comparison_sites(q,args,'p',t.carrier::regtype,t.s)=1,q;
+                ASSERT pg_temp.check_parameter_projection(q||',$p AS v',args,t.kind,t.s),q;
+                n:=n+1;
+            END LOOP;
+        END LOOP;
+        PERFORM gql.request('SESSION RESET PARAMETER $savedCmp');
+    END LOOP;
+    ASSERT n=96;
+
+    args:=ARRAY[ROW('p',NULL)::gql.parameter,ROW('q',NULL)::gql.parameter,
+                ROW('r',NULL)::gql.parameter,ROW('f',gql.pack_null_parameter('float8'))::gql.parameter,
+                ROW('d',gql.pack_null_parameter('numeric',4))::gql.parameter,
+                ROW('b',gql.pack_null_parameter('bool'))::gql.parameter,
+                ROW('s',gql.pack_null_parameter('text'))::gql.parameter];
+    -- The middle name can use both ends without widening either end.
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN $p=$d AS x,$p=$q AS y,$q=$r AS z,$r=$f AS w',
+        'RETURN $r=$f AS w,$q=$r AS z,$p=$q AS y,$p=$d AS x'
+    ] LOOP
+        ASSERT pg_temp.check_shared_headings(q,''),q;
+        ASSERT pg_temp.comparison_sites(q,args,'p','numeric',4)=2,q;
+        ASSERT pg_temp.comparison_sites(q,args,'q','float8',0)=2,q;
+        ASSERT pg_temp.comparison_sites(q,args,'r','float8',0)=2,q;
+        ASSERT pg_temp.check_parameter_projection(q||',$q AS v',args,'FLOAT64',10),q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN NULLIF($p,$s) IS NULL AS x,$p=$b AS y',
+        'RETURN $p=$b AS y,NULLIF($p,$s) IS NULL AS x',
+        'RETURN NULLIF($p,''ant'') IS NULL AS x,$p=$q AS y,$q=$b AS z'
+    ] LOOP
+        ASSERT pg_temp.check_shared_headings(q,''),q;
+        ASSERT pg_temp.comparison_sites(q,args,'p','bool',0)=2,q;
+        ASSERT pg_temp.check_parameter_projection(q||',$p AS v',args,'BOOL',0),q;
+    END LOOP;
+    ASSERT (SELECT x AND y IS NULL FROM gql.request(
+        'RETURN NULLIF($p,$s) IS NULL AS x,$p=$b AS y',args) t(x boolean,y boolean));
+
+    -- Only the two implicit comparisons suggest a type. Neither is a
+    -- requirement. Reversing them preserves the host default and both NULLs.
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN NULLIF($p,$s) IS NULL AS x,NULLIF($p,$b) IS NULL AS y',
+        'RETURN NULLIF($p,$b) IS NULL AS x,NULLIF($p,$s) IS NULL AS y'
+    ] LOOP
+        ASSERT pg_temp.check_shared_headings(q,''),q;
+        ASSERT pg_temp.comparison_sites(q,args,'p','bool',0)=2,q;
+        ASSERT pg_temp.check_parameter_projection(q||',$p AS v',args,'BOOL',0),q;
+        ASSERT (SELECT x AND y FROM gql.request(q,args) t(x boolean,y boolean)),q;
+    END LOOP;
+
+    -- Exercise expansion of the work list and the parameter hash.
+    q:='RETURN $p=$v0 AS a';
+    FOR i IN 0..15 LOOP
+        args:=args||ROW('v'||i,NULL)::gql.parameter;
+        q:=q||format(',$v%s=$%s AS a%s',i,CASE WHEN i=15 THEN 'd' ELSE 'v'||(i+1) END,i);
+    END LOOP;
+    ASSERT pg_temp.check_shared_headings(q,''),q;
+    ASSERT pg_temp.comparison_sites(q,args,'p','numeric',4)=1,q;
+    ASSERT pg_temp.comparison_sites(q,args,'v8','numeric',4)=2,q;
+    ASSERT pg_temp.check_parameter_projection(q||',$p AS v',args,'DECIMAL',4),q;
+END $comparison_parameter_sites$;
+DROP FUNCTION pg_temp.comparison_sites(text,gql.parameter[],text,regtype,integer);
 DROP FUNCTION pg_temp.check_parameter_projection(text,gql.parameter[],text,integer);
 
 -- §21.2 SR 67. The wire type applies to a comparison with a NULL
@@ -4347,7 +4530,11 @@ BEGIN
                 q := route.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
                 control := route.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
                 ASSERT pg_temp.check_shared_headings(q,route.prefix),control;
-                ASSERT pg_temp.check_shared_exists_return_sites(q,control,kind.sites,true,false,arguments,90),control;
+                -- NULLIF($p,99) now has an exact declaration even without
+                -- a direct projection of $p. All 90 copies keep their sites.
+                ASSERT pg_temp.check_shared_exists_return_sites(q,control,
+                    CASE WHEN strpos(form.items,'NULLIF')>0 THEN 180 ELSE kind.sites END,
+                    true,false,arguments,90),control;
                 ASSERT (SELECT count(*)=route.rows AND count(*) FILTER (WHERE v IS FALSE)=route.rows
                         FROM gql.request(q,arguments) t(v boolean)),control;
             END LOOP;

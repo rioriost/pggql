@@ -8934,6 +8934,19 @@ case_literal_family(const GqlScalarExpr *expr)
 	return family ? family : untyped_null_literal(expr) ? GQL_TYPED_NULL : 0;
 }
 
+typedef struct GqlParameterHint
+{
+	uint32		families;
+	int			scale;
+} GqlParameterHint;
+
+typedef enum GqlParameterContext
+{
+	PARAM_ARITHMETIC,
+	PARAM_COMPARISON,
+	PARAM_NULLIF
+} GqlParameterContext;
+
 /* IW006, §§20.4 and 22.1. The SQL caller may supply an unframed NULL.
  * Collect its direct occurrences by dictionary identity. Decide the PVT
  * before planning any output, independently of projection order, the SQL
@@ -8946,8 +8959,11 @@ typedef struct GqlParameterUses
 	List	   *values;
 	uint32		families;
 	int			scale;
-	uint32		peer_families;
-	int			peer_scale;
+	GqlParameterHint arithmetic;
+	GqlParameterHint comparison;
+	GqlParameterHint implicit;
+	List	   *neighbors;
+	bool		visited;
 	bool		projected;
 	bool		arithmetic_peer;
 } GqlParameterUses;
@@ -8987,7 +9003,7 @@ parameter_uses(GqlParser *parser, const GqlScalarExpr *expr)
  * extremum preserves the numeric type of its operand. Stop at
  * conversions, bindings and functions with their own result type. */
 static const GqlScalarExpr *
-parameter_numeric_primary(const GqlScalarExpr *expr, bool through_functions)
+parameter_primary(const GqlScalarExpr *expr, bool through_functions)
 {
 	while (direct_parameter_operand(expr))
 	{
@@ -9016,54 +9032,86 @@ parameter_numeric_primary(const GqlScalarExpr *expr, bool through_functions)
 	return NULL;
 }
 
-/* IW006. Use only an already declared numeric argument. Collect
- * its type separately so that it cannot widen a declaration supplied
- * by a literal elsewhere or depend on the order of dictionary entries.
- * Saved exact values carry their scale in the number, NULLs in the
+/* Saved exact values carry their scale in the number, NULLs in the
  * descriptor. Neither requires evaluating the arithmetic expression. */
 static void
-parameter_bound_peer(GqlParameterUses *uses, const GqlValue *value)
+parameter_bound_peer(GqlParameterHint *hint, const GqlValue *value)
 {
 	JsonbValue	number;
 
 	if (value->approximate || value->bound_type == FLOAT8OID)
-		uses->peer_families |= GQL_TYPED_FLOAT;
+		hint->families |= GQL_TYPED_FLOAT;
 	else if (value->bound_type == INT4OID)
-		uses->peer_families |= GQL_TYPED_INT;
+		hint->families |= GQL_TYPED_INT;
 	else if (value->bound_type == NUMERICOID && value->bound_isnull)
 	{
-		uses->peer_families |= GQL_TYPED_DEC;
-		uses->peer_scale = Max(uses->peer_scale, value->bound_exact_scale);
+		hint->families |= GQL_TYPED_DEC;
+		hint->scale = Max(hint->scale, value->bound_exact_scale);
 	}
 	else if (value->literal && JsonbExtractScalar(&value->literal->root, &number) &&
 			 number.type == jbvNumeric)
 	{
 		int			scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(number.val.numeric)));
 
-		uses->peer_families |= GQL_TYPED_DEC;
-		uses->peer_scale = Max(uses->peer_scale, scale);
+		hint->families |= GQL_TYPED_DEC;
+		hint->scale = Max(hint->scale, scale);
 	}
 }
 
+/* Collect local requirements first. A comparison to a declared
+ * parameter can supply a missing type, but must not widen a type
+ * already determined by a literal or a numeric operation. */
 static void
-parameter_literal_peer(GqlParser *parser, const GqlScalarExpr *operand,
-					   const GqlScalarExpr *peer, bool arithmetic)
+parameter_peer(GqlParser *parser, const GqlScalarExpr *operand,
+			   const GqlScalarExpr *peer, GqlParameterContext context)
 {
-	/* Arithmetic requires a numeric argument even through MIN/MAX.
-	 * A comparison alone does not impose that requirement. */
-	const GqlScalarExpr *primary = parameter_numeric_primary(operand, arithmetic);
-	GqlParameterUses *uses = parameter_uses(parser, primary);
-	const GqlScalarExpr *literal;
+	bool		arithmetic = context == PARAM_ARITHMETIC;
+	const GqlScalarExpr *literal = parameter_primary(peer, true);
+	const GqlScalarExpr *primary;
+	GqlParameterUses *uses;
+	GqlParameterHint *hint;
+	bool		bound;
 	uint32		family;
+	int			scale = 0;
 
-	if (!uses)
-		return;
-	literal = parameter_numeric_primary(peer, true);
 	if (!literal)
 		return;
-	if (arithmetic && (literal->value.bound_parameter || literal->value.session_parameter))
+	bound = literal->value.bound_parameter || literal->value.session_parameter;
+	primary = parameter_primary(operand, arithmetic || bound);
+	uses = parameter_uses(parser, primary);
+	if (!uses)
+		return;
+	hint = context == PARAM_NULLIF ? &uses->implicit : &uses->comparison;
+	if (bound)
 	{
-		parameter_bound_peer(uses, &literal->value);
+		const GqlValue *v = &literal->value;
+		GqlParameterUses *other;
+
+		if (v->bound_reference)
+			return;
+		if (arithmetic)
+		{
+			parameter_bound_peer(&uses->arithmetic, v);
+			return;
+		}
+		other = parameter_uses(parser, literal);
+		if (other)
+		{
+			/* Both directions are collected at the source comparison. */
+			if (context == PARAM_COMPARISON && other != uses)
+				uses->neighbors = lappend(uses->neighbors, other);
+			return;
+		}
+		/* A saved STRING NULL has the text carrier. An explicit
+		 * request frame or override uses property_scalar instead. */
+		family = scalar_literal_family(literal);
+		if (v->bound_type == BOOLOID || family == GQL_TYPED_BOOL)
+			hint->families |= GQL_TYPED_BOOL;
+		else if (v->bound_type == TEXTOID || family == GQL_TYPED_STRING ||
+				 (v->bound_isnull && v->bound_type == gql_type_oid("property_scalar")))
+			hint->families |= GQL_TYPED_STRING;
+		else
+			parameter_bound_peer(hint, v);
 		return;
 	}
 	family = case_literal_family(literal);
@@ -9072,17 +9120,22 @@ parameter_literal_peer(GqlParser *parser, const GqlScalarExpr *operand,
 	if (family == GQL_TYPED_DEC)
 	{
 		JsonbValue	number;
-		int			scale;
 
 		if (!literal->value.literal ||
 			!JsonbExtractScalar(&literal->value.literal->root, &number) || number.type != jbvNumeric)
 			return;
 		scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(number.val.numeric)));
-		uses->scale = Max(uses->scale, scale);
 	}
 	else if (family != GQL_TYPED_FLOAT &&
 			 (arithmetic || (family != GQL_TYPED_BOOL && family != GQL_TYPED_STRING)))
 		return;
+	if (context == PARAM_NULLIF)
+	{
+		hint->families |= family;
+		hint->scale = Max(hint->scale, scale);
+		return;
+	}
+	uses->scale = Max(uses->scale, scale);
 	uses->families |= family;
 	uses->arithmetic_peer |= arithmetic;
 }
@@ -9094,8 +9147,8 @@ parameter_arithmetic_pair(GqlParser *parser, const GqlScalarExpr *left, const Gq
 {
 	if (parser->null_parameters)
 	{
-		parameter_literal_peer(parser, left, right, true);
-		parameter_literal_peer(parser, right, left, true);
+		parameter_peer(parser, left, right, PARAM_ARITHMETIC);
+		parameter_peer(parser, right, left, PARAM_ARITHMETIC);
 	}
 }
 
@@ -9135,8 +9188,8 @@ collect_parameter_when(GqlParser *parser, const GqlScalarExpr *selector, const G
 	}
 	else if (test->kind == GQL_SCALAR_COMPARE && test->left->kind == GQL_SCALAR_CASE_OPERAND)
 	{
-		parameter_literal_peer(parser, selector, test->right, false);
-		parameter_literal_peer(parser, test->right, selector, false);
+		parameter_peer(parser, selector, test->right, PARAM_COMPARISON);
+		parameter_peer(parser, test->right, selector, PARAM_COMPARISON);
 	}
 	else if (test->kind == GQL_SCALAR_IS_TEST && gql_is_truth_test(test->comparison))
 		parameter_requirement(parser, selector, GQL_TYPED_BOOL);
@@ -9172,8 +9225,10 @@ collect_parameter_uses(GqlParser *parser, GqlScalarExpr *expr, bool projected)
 		 * distinct operands. They are not source operators. */
 		if (expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_NULLIF)
 		{
-			parameter_literal_peer(parser, expr->left, expr->right, false);
-			parameter_literal_peer(parser, expr->right, expr->left, false);
+			GqlParameterContext context = expr->kind == GQL_SCALAR_NULLIF ? PARAM_NULLIF : PARAM_COMPARISON;
+
+			parameter_peer(parser, expr->left, expr->right, context);
+			parameter_peer(parser, expr->right, expr->left, context);
 		}
 		else if (expr->arithmetic_start && !expr->arithmetic_steps && expr->right)
 			parameter_arithmetic_pair(parser, expr->left, expr->right);
@@ -9206,8 +9261,8 @@ collect_predicate_parameters(GqlParser *parser, GqlTest *test,
 		parameter_requirement(parser, left, GQL_TYPED_BOOL);
 	else if (right)
 	{
-		parameter_literal_peer(parser, left, right, false);
-		parameter_literal_peer(parser, right, left, false);
+		parameter_peer(parser, left, right, PARAM_COMPARISON);
+		parameter_peer(parser, right, left, PARAM_COMPARISON);
 	}
 	collect_parameter_uses(parser, left, false);
 	if (test->right_expr)
@@ -9222,6 +9277,64 @@ collect_predicate_parameters(GqlParser *parser, GqlTest *test,
 	}
 }
 
+/* IW006. Walk only the still-undecided names connected by explicit
+ * comparisons (including simple CASE). Use their already declared
+ * neighbors as evidence, without unifying those declarations. The
+ * list is also the work queue. Visit each name once, even in cycles. */
+static void
+parameter_comparison_group(GqlParameterUses *first)
+{
+	List	   *group = list_make1(first);
+	GqlParameterHint adjacent = {0};
+	GqlParameterHint fallback = {0};
+	ListCell   *cell;
+
+	first->visited = true;
+	foreach(cell, group)
+	{
+		GqlParameterUses *uses = lfirst(cell);
+		ListCell   *link;
+
+		fallback.families |= uses->implicit.families;
+		fallback.scale = Max(fallback.scale, uses->implicit.scale);
+		foreach(link, uses->neighbors)
+		{
+			GqlParameterUses *peer = lfirst(link);
+
+			if (peer->families)
+			{
+				adjacent.families |= peer->families;
+				adjacent.scale = Max(adjacent.scale, peer->scale);
+			}
+			else if (!peer->visited)
+			{
+				peer->visited = true;
+				group = lappend(group, peer);
+			}
+		}
+	}
+	/* §20.7 SR 1(b), §24.3. An implicit comparison is only a hint.
+	 * Conflicting NULLIF hints do not impose a static type error. */
+	if (!adjacent.families)
+	{
+		if (fallback.families == (GQL_TYPED_BOOL | GQL_TYPED_STRING))
+			/* Bind the host default explicitly. Otherwise the planner
+			 * would constrain the shared NULL to both families. */
+			adjacent.families = GQL_TYPED_BOOL;
+		else if (fallback.families == GQL_TYPED_BOOL || fallback.families == GQL_TYPED_STRING ||
+				 !(fallback.families & ~(GQL_TYPED_INT | GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
+			adjacent = fallback;
+	}
+	foreach(cell, group)
+	{
+		GqlParameterUses *uses = lfirst(cell);
+
+		uses->families = adjacent.families;
+		uses->scale = adjacent.scale;
+	}
+	list_free(group);
+}
+
 static void
 resolve_parameter_declarations(HTAB *parameters)
 {
@@ -9231,18 +9344,31 @@ resolve_parameter_declarations(HTAB *parameters)
 	hash_seq_init(&scan, parameters);
 	while ((uses = hash_seq_search(&scan)) != NULL)
 	{
+		if (uses->arithmetic.families && !(uses->families & (GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
+		{
+			uses->families |= uses->arithmetic.families;
+			uses->scale = uses->arithmetic.scale;
+		}
+		if (!uses->families)
+		{
+			uses->families = uses->comparison.families;
+			uses->scale = uses->comparison.scale;
+		}
+	}
+
+	hash_seq_init(&scan, parameters);
+	while ((uses = hash_seq_search(&scan)) != NULL)
+	{
 		uint8		kind;
 		Oid			carrier = InvalidOid;
 		ListCell   *cell;
 
-		/* A numeric operand is required even when only an aggregate or
-		 * a comparison is projected. Never mask a conflicting use. */
-		if (uses->peer_families && !(uses->families & (GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
-		{
-			uses->families |= uses->peer_families;
-			uses->scale = uses->peer_scale;
-		}
-		if (!uses->families || (!uses->projected && !uses->arithmetic_peer && !uses->peer_families))
+		if (!uses->projected && !uses->arithmetic_peer && !uses->arithmetic.families &&
+			!uses->comparison.families && !uses->neighbors && !uses->implicit.families)
+			continue;
+		if (!uses->families && !uses->visited)
+			parameter_comparison_group(uses);
+		if (!uses->families)
 			continue;
 		if (uses->families == GQL_TYPED_BOOL)
 			kind = GQL_PROPERTY_BOOL;

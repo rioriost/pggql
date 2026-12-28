@@ -16267,3 +16267,68 @@ pg_gql_test_numeric_peer(PG_FUNCTION_ARGS)
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §§20.4 SR 3 and 22.1 SR 5. Check the declaration of every use of
+ * the selected dictionary entry, even without a projected parameter. */
+static int
+comparison_parameter_sites(const GqlScalarExpr *expr, const uint32 *identity,
+						   Oid carrier, int scale)
+{
+	int			count = 0;
+
+	if (!expr)
+		return 0;
+	check_stack_depth();
+	if (expr->kind == GQL_SCALAR_LITERAL && expr->value.request_null_families == identity)
+	{
+		VERIFY(expr->value.bound_parameter && expr->value.bound_isnull);
+		VERIFY(expr->value.bound_type == carrier);
+		VERIFY(expr->value.bound_exact_scale == scale);
+		return 1;
+	}
+	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference &&
+		gql_is_vertical_aggregate(expr->reference))
+	{
+		const GqlExpr *operand = expr->reference->operand;
+
+		VERIFY(operand && operand->kind == GQL_EXPR_COMPOUND);
+		count += comparison_parameter_sites(operand->compound, identity, carrier, scale);
+	}
+	count += comparison_parameter_sites(expr->left, identity, carrier, scale);
+	count += comparison_parameter_sites(expr->right, identity, carrier, scale);
+	count += comparison_parameter_sites(expr->otherwise, identity, carrier, scale);
+	return count;
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_comparison_parameter_sites);
+
+Datum
+pg_gql_test_comparison_parameter_sites(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *name = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	Oid			carrier = PG_GETARG_OID(3);
+	int			scale = PG_GETARG_INT32(4);
+	GqlRootInput root = gql_root_input();
+	HTAB	   *parameters;
+	const GqlBoundParameter *entry;
+	GqlQuery   *query;
+	ListCell   *cell;
+	int			count = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	parameters = gql_read_bound_parameters(PG_GETARG_ARRAYTYPE_P(1), true);
+	entry = hash_search(parameters, name, HASH_FIND, NULL);
+	VERIFY(entry && entry->value.request_null_families);
+	query = gql_parse_query(source, NULL, parameters, &root);
+	foreach(cell, query->projections)
+	{
+		const GqlExpr *item = lfirst(cell);
+
+		VERIFY(item->kind == GQL_EXPR_COMPOUND);
+		count += comparison_parameter_sites(item->compound, entry->value.request_null_families,
+											carrier, scale);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_INT32(count);
+}

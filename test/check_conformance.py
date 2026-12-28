@@ -1652,6 +1652,8 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/saved_parameter_mixed", rules[key].tests.split(), key)
             self.assertIn("query_minimum/parameter_null_families", rules[key].tests.split(), key)
             self.assertIn("query_minimum/property_parameter_uses", rules[key].tests.split(), key)
+            self.assertIn("query_minimum/comparison_parameter_peers", rules[key].tests.split(), key)
+            self.assertIn("query_minimum/comparison_parameter_sites", rules[key].tests.split(), key)
         for key in ("4.3.6:D20", "4.3.6:D24", "4.15.4:D13"):
             self.assertEqual(rules[key].verdict, "pass", key)
             joins = {"query_minimum/join_fixed_fields", "query_minimum/join_bags", "query_minimum/join_widths",
