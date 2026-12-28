@@ -5227,15 +5227,16 @@ check_choice_arithmetic_sites(void)
 	{
 		const char *value;
 		int			scale;
+		bool		integer_arm;
 	} choices[] = {
-		{"CASE WHEN n.b THEN n.i/2 ELSE n.j/4 END", GQL_EXACT_QUOTIENT_SCALE},
-		{"CASE n.b WHEN TRUE THEN n.i/2 ELSE n.j/4 END", GQL_EXACT_QUOTIENT_SCALE},
-		{"COALESCE(n.i/2,n.j/4)", GQL_EXACT_QUOTIENT_SCALE},
-		{"CASE WHEN n.b THEN n.i+1 ELSE n.j+2 END", GQL_MAX_EXACT_SCALE},
-		{"COALESCE(n.i*2,n.j*4)", GQL_MAX_EXACT_SCALE},
-		{"CASE WHEN n.b THEN n.i+0 ELSE CHAR_LENGTH('a') END", GQL_MAX_EXACT_SCALE},
-		{"CASE WHEN n.b THEN CAST(n.i AS INT) ELSE n.j+0 END", GQL_MAX_EXACT_SCALE},
-		{"COALESCE(n.i+0,CAST(NULL AS INT64))", GQL_MAX_EXACT_SCALE}
+		{"CASE WHEN n.b THEN n.i/2 ELSE n.j/4 END", GQL_EXACT_QUOTIENT_SCALE, false},
+		{"CASE n.b WHEN TRUE THEN n.i/2 ELSE n.j/4 END", GQL_EXACT_QUOTIENT_SCALE, false},
+		{"COALESCE(n.i/2,n.j/4)", GQL_EXACT_QUOTIENT_SCALE, false},
+		{"CASE WHEN n.b THEN n.i+1 ELSE n.j+2 END", GQL_MAX_EXACT_SCALE, false},
+		{"COALESCE(n.i*2,n.j*4)", GQL_MAX_EXACT_SCALE, false},
+		{"CASE WHEN n.b THEN n.i+0 ELSE CHAR_LENGTH('a') END", GQL_MAX_EXACT_SCALE, true},
+		{"CASE WHEN n.b THEN CAST(n.i AS INT) ELSE n.j+0 END", GQL_MAX_EXACT_SCALE, true},
+		{"COALESCE(n.i+0,CAST(NULL AS INT64))", GQL_MAX_EXACT_SCALE, true}
 	};
 	static const struct
 	{
@@ -5259,18 +5260,30 @@ check_choice_arithmetic_sites(void)
 																"v", family, true, floating ? 10 : -1);
 
 				VERIFY(!gql_type_precedence(left, right));
-				if (!floating)
+				/* SR 2 preserves the primary's entire union, including
+				 * the static scale-zero partition. A binary operation
+				 * combines the exact alternatives under SR 1 instead. */
+				for (int side = 0; !floating && side < 2; side++)
 				{
+					const GqlValueType *type = side ? right : left;
+					bool		zero = choices[j].integer_arm && k == 0;
 					const GqlValueType *exact;
 					const GqlValueType *approx;
 
-					VERIFY(!left->open && list_length(left->members) == 2);
-					exact = linitial(left->members);
-					approx = lsecond(left->members);
-					VERIFY(exact->family == GQL_TYPED_DEC);
+					VERIFY(!type->open && list_length(type->members) == (zero ? 3 : 2));
+					if (zero)
+					{
+						const GqlValueType *first = linitial(type->members);
+
+						VERIFY(first->family == GQL_TYPED_DEC && first->nullable);
+						VERIFY(first->bounds.kind == GQL_BOUND_NONE && first->scale == 0);
+					}
+					exact = zero ? lsecond(type->members) : linitial(type->members);
+					approx = llast(type->members);
+					VERIFY(exact->family == GQL_TYPED_DEC && exact->nullable && exact->bounds.kind == GQL_BOUND_NONE);
 					VERIFY(exact->scale == (choices[j].scale == GQL_MAX_EXACT_SCALE ?
 											GQL_MAX_EXACT_SCALE : choices[j].scale + ops[k].extra));
-					VERIFY(approx->family == GQL_TYPED_FLOAT);
+					VERIFY(approx->family == GQL_TYPED_FLOAT && approx->nullable && approx->scale == 10);
 				}
 			}
 }
