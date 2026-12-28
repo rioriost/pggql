@@ -7432,6 +7432,77 @@ BEGIN
     ASSERT n=468 AND ordinary=234;
 END $parameter_sum_scales$;
 
+-- §20.21 SR 1 and §21.2 SR 67. A closed operand can type its own
+-- NULL before the dynamic operation. A bare summand and NULL+NULL
+-- still defer the exact scale, even when the quotient has scale 1000.
+DO $closed_operand_scales$
+DECLARE
+    args gql.parameter[] := ARRAY[ROW('p',gql.pack_null_parameter('numeric',4))::gql.parameter];
+    item record;
+    label text;
+    staged boolean;
+    q text;
+    flags jsonb;
+    v gql.property_scalar;
+    nrows int;
+    n int := 0;
+    ordinary int := 0;
+BEGIN
+    FOR item IN
+        SELECT * FROM (VALUES
+            ('(n.x/2)',1000,NULL,NULL),
+            ('(n.x/2)+(1+NULL)',1000,NULL,NULL),
+            ('(1+NULL)+(n.x/2)',1000,NULL,NULL),
+            ('(NULL+1)-(n.x/2)',1000,NULL,NULL),
+            ('(n.x/2)*(1+NULL)',1000,NULL,NULL),
+            ('(n.x/2)+(-(1+NULL))',1000,NULL,NULL),
+            ('(n.x/2)+(ABS(1+NULL))',1000,'GF01','ABS'),
+            ('(n.x/2)+(1.230+NULL)',1000,'GL04','1.230'),
+            ('(n.x/2)*(1.230*NULL)',1003,'GL04','1.230'),
+            ('(n.x/2)*(1+$p)',1004,NULL,NULL),
+            ('(n.x/2)+(1+CAST(NULL AS INT))',1000,'GA05','CAST'),
+            ('(n.x/2)*(NULL/NULL)',2000,NULL,NULL),
+            -- A captured roster can contain both NULL and 1 without
+            -- there being a parenthesized NULL+1 in the source.
+            ('(n.x/2)+NULL'||repeat('+1',256),NULL,NULL,NULL),
+            ('(n.x/2)+(1+NULL)'||repeat('+1',256),1000,NULL,NULL),
+            ('(n.x/2)+(NULL+NULL)',NULL,NULL,NULL),
+            ('(n.x/2)+NULL',NULL,NULL,NULL)
+        ) t(expr,declared,feature,site)
+        UNION ALL
+        SELECT '(n.x/2)'||op||'(1'||repeat(op||'NULL',width)||')',1000,NULL,NULL
+        FROM (VALUES ('+'),('*')) signs(op) CROSS JOIN generate_series(254,256) widths(width)
+    LOOP
+        FOREACH label IN ARRAY ARRAY['SumExact','SumEmpty'] LOOP
+            FOREACH staged IN ARRAY ARRAY[false,true] LOOP
+                q := 'MATCH (n:'||label||') OPTIONAL MATCH (n)-[e:SumArc]->(leaf) RETURN '||
+                    item.expr||CASE WHEN staged THEN ' AS a NEXT RETURN a' ELSE '' END||' AS v';
+                flags := '[]';
+                IF item.feature IS NOT NULL THEN
+                    flags := jsonb_build_array(jsonb_build_array(item.feature,strpos(q,item.site)));
+                END IF;
+                IF staged THEN
+                    flags := flags || jsonb_build_array(jsonb_build_array('GQ20',strpos(q,'NEXT')));
+                END IF;
+                ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+                IF flags='[]' THEN ordinary := ordinary+1; END IF;
+                SELECT count(*),(array_agg(t.v))[1] INTO nrows,v
+                    FROM gql.request(q,args) t(v gql.property_scalar);
+                ASSERT nrows=CASE WHEN label='SumEmpty' THEN 0 ELSE 1 END,q;
+                ASSERT pg_temp.extremum_domain(q,coalesce(item.declared,16383),v,args,item.declared IS NULL),q;
+                IF label='SumExact' AND item.expr='(n.x/2)' THEN
+                    ASSERT (gql.unpack_numeric_scalar(v)).exact=1,q;
+                    ASSERT scale((gql.unpack_numeric_scalar(v)).exact)=1000,q;
+                ELSE
+                    ASSERT v IS NULL,q;
+                END IF;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=88 AND ordinary=36;
+END $closed_operand_scales$;
+
 -- IV011 and §20.21 SR 1 b). Compare the declared exact component
 -- with the independently selected scale of a material property.
 DO $open_scale_limits$

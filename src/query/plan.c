@@ -51889,6 +51889,25 @@ stored_numeric_operand(const GqlScalarExpr *expr)
 		!origin->source_column && !origin->select_input_owner && !origin->operand;
 }
 
+/* A shared program can substitute an operator or an operand below
+ * an otherwise fixed parent. Check the whole expression, including
+ * the distinct operands of a captured run, before using its scale. */
+static bool
+fixed_scale_inputs(const GqlScalarExpr *expr)
+{
+	check_stack_depth();
+	for (; expr; expr = gql_scalar_tail(expr))
+	{
+		if (expr->arithmetic_op_sql || expr->arithmetic_program_sql || expr->arithmetic_leaf_inputs)
+			return false;
+		if (expr->left && !fixed_scale_inputs(expr->left))
+			return false;
+		if (expr->otherwise && expr->right && !fixed_scale_inputs(expr->right))
+			return false;
+	}
+	return true;
+}
+
 /* §20.21 SR 1. Keep bounds through intermediate expressions. The
  * same declared scale can result from every choice of an operand
  * even if that operand alone does not have a unique scale. */
@@ -51903,6 +51922,22 @@ projection_operand_scales(const GqlScalarExpr *expr)
 	expr = projection_numeric_primary(expr);
 	if (!expr)
 		return single_scale(GQL_UNKNOWN_EXACT_SCALE);
+	/* §§20.21 SR 1–2 and 21.2 SR 67. Use a closed subexpression's
+	 * own declaration even under an open parent. A synthetic sum
+	 * recording distinct operands is not a source of NULL context. */
+	if (expr->request_semantics && scalar_is_arithmetic(expr) && expr->right &&
+		(expr->arithmetic_start || expr->arithmetic_steps) && !scalar_is_open_value(expr) &&
+		fixed_scale_inputs(expr) &&
+		comparison_declared_scalar(expr, NUMERIC_COMPARISON) &&
+		scalar_natural_type(expr) == NUMERICOID)
+	{
+		GqlExactScale declared_scale = gql_scalar_declared_scale(expr);
+
+		if (!declared_scale.sql && declared_scale.value != GQL_UNKNOWN_EXACT_SCALE)
+			return single_scale(declared_scale.value);
+		if (declared_scale.sql)
+			pfree(declared_scale.sql);
+	}
 	if (stored_numeric_operand(expr))
 		return (ExactScaleRange) {0, GQL_MAX_EXACT_SCALE};
 	declared = projection_numeric_declaration(expr);
