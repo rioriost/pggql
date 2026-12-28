@@ -5642,6 +5642,35 @@ BEGIN
     PERFORM gql.request('SESSION RESET PARAMETER $witness');
 END $shared_nullable_witness$;
 
+-- Optional controls. A folded VALUE or LET retains its feature flags
+-- while its non-null Boolean carrier still declares a result column.
+DO $shared_folded_witness$
+DECLARE
+    f record;
+    pattern text;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    FOR f IN SELECT * FROM (VALUES
+        ('VALUE { RETURN TRUE AS v }',ARRAY['GQ18']),
+        ('VALUE { RETURN FALSE AS v }',ARRAY['GQ18']),
+        ('LET x TYPED BOOL NOT NULL = TRUE IN x END',ARRAY['GE03','GV90'])
+    ) AS form(expr,flags) LOOP
+        FOREACH pattern IN ARRAY ARRAY[':N',':Missing'] LOOP
+            arms := format('WHEN EXISTS { MATCH (%1$s) RETURN %2$s AS a } THEN FALSE ' ||
+                           'WHEN EXISTS { MATCH (%1$s) RETURN %2$s AS b } THEN TRUE ',pattern,f.expr);
+            q := 'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+            control := 'RETURN CASE '||arms||'ELSE TRUE END AS v';
+            ASSERT ARRAY(SELECT DISTINCT feature_id::text FROM gql.flag(q) ORDER BY 1)=f.flags,control;
+            ASSERT ARRAY(SELECT DISTINCT feature_id::text FROM gql.flag(q,'ctx25') ORDER BY 1)=f.flags,control;
+            ASSERT pg_temp.check_shared_exists_shorthand_sites(q,control,false,false),control;
+            ASSERT (SELECT v=(pattern=':Missing') FROM gql.request(q) t(v boolean)),control;
+            ASSERT (SELECT v=(pattern=':Missing') FROM gql.request(control) t(v boolean)),control;
+        END LOOP;
+    END LOOP;
+END $shared_folded_witness$;
+
 -- §§19.4 SR 2–3 and 21.3 SR 23. Compare each shared occurrence
 -- with its own unshared declaration, even on an empty outer input.
 DO $witness_scope$

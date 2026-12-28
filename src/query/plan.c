@@ -47660,25 +47660,30 @@ exists_witness_occurrence(const GqlExistsRun *run, const GqlQuery *child,
 	}
 	if (!child->projections)
 		return child->implicit_exists_result;
-	if (child->implicit_exists_result)
-	{
-		const GqlExpr *item = linitial(child->projections);
-		JsonbValue	truth;
-
-		return list_length(child->projections) == 1 && !item->alias &&
-			item->kind == GQL_EXPR_COMPOUND && item->compound &&
-			item->compound->kind == GQL_SCALAR_LITERAL && item->compound->value.literal &&
-			JsonbExtractScalar(&item->compound->value.literal->root, &truth) &&
-			truth.type == jbvBool && truth.val.boolean;
-	}
+	if (child->implicit_exists_result && list_length(child->projections) != 1)
+		return false;
 	foreach(cell, child->projections)
 	{
 		const GqlExpr *item = lfirst(cell);
+		const GqlScalarExpr *scalar = item->compound;
 
-		if (!item->alias || gql_closed_field_type(record, item->alias) ||
-			item->kind != GQL_EXPR_COMPOUND || !item->compound ||
-			item->compound->kind != GQL_SCALAR_LITERAL ||
-			!exists_heading_scalar(item->compound, GQL_TYPED_BOOL | GQL_TYPED_NULL, false))
+		if (item->kind != GQL_EXPR_COMPOUND || !scalar || scalar->kind != GQL_SCALAR_LITERAL)
+			return false;
+		if (child->implicit_exists_result ? item->alias != NULL :
+			!item->alias || gql_closed_field_type(record, item->alias))
+			return false;
+		if (scalar->value.literal)
+		{
+			JsonbValue	truth;
+
+			/* Folded VALUE and LET expressions can carry extra annotations.
+			 * The material Boolean still determines the projected type. */
+			if (!JsonbExtractScalar(&scalar->value.literal->root, &truth) ||
+				truth.type != jbvBool || (child->implicit_exists_result && !truth.val.boolean))
+				return false;
+		}
+		else if (child->implicit_exists_result ||
+				 !exists_heading_scalar(scalar, GQL_TYPED_BOOL | GQL_TYPED_NULL, false))
 			return false;
 	}
 	return true;
