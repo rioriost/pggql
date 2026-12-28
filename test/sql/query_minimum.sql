@@ -2666,6 +2666,61 @@ BEGIN
         ASSERT SQLERRM LIKE 'GQL type resolution failed at line %: gql_is_numeric_family(field->family)',SQLERRM;
     END;
 END $parameter_numeric_extrema$;
+
+-- §§20.4 SR 3, 20.9 SR 6 and 22.1 SR 5. Collect the parameter inside
+-- the aggregate even when only the surrounding expression is projected.
+CREATE FUNCTION pg_temp.check_parameter_aggregate(text,gql.parameter[],boolean,boolean,boolean)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_parameter_aggregate' LANGUAGE C STRICT;
+DO $parameter_aggregate_arguments$
+DECLARE
+    t record;
+    args gql.parameter[];
+    q text;
+    approx boolean;
+    ok boolean;
+    n int := 0;
+BEGIN
+    FOR t IN SELECT * FROM
+        (VALUES ('',1),('MATCH (:N) ',2),('MATCH (:Missing) ',0)) inputs(prefix,rows_expected)
+        CROSS JOIN (VALUES ('$p','MIN($p+1e0)'),('$p+1','MAX($p+1e0)'),('$p+1','COUNT($p+1e0)'),
+                           ('$p','COUNT($p+1e0)'),('$p+1e0','MIN($p)'),('$p+1e0','MAX($"p"+1)')) forms(v,m)
+        CROSS JOIN (VALUES (NULL::gql.property_scalar,false),(gql.pack_null_parameter('float8'),false),
+                           (gql.pack_null_parameter('numeric',3),true)) frames(val,is_exact)
+    LOOP
+        q:=t.prefix||'RETURN '||t.v||' AS v,'||t.m||' AS m';
+        args:=ARRAY[ROW('p',t.val)::gql.parameter];
+        approx:=NOT t.is_exact OR t.m LIKE '%1e0%';
+        ASSERT pg_temp.check_shared_headings(q,''),q;
+        ASSERT pg_temp.check_parameter_aggregate(q,args,t.is_exact,approx,t.is_exact AND t.v NOT LIKE '%1e0%'),q;
+        EXECUTE format('SELECT count(*)=$3 AND count(*) FILTER (WHERE v IS NULL AND %s)=$3
+                        FROM gql.request($1,$2) r(v %s,m %s)',
+            CASE WHEN t.m LIKE 'COUNT%' THEN 'm=0' ELSE 'm IS NULL' END,
+            CASE WHEN t.is_exact AND t.v NOT LIKE '%1e0%' THEN 'numeric' ELSE 'float8' END,
+            CASE WHEN t.m LIKE 'COUNT%' THEN 'bigint' WHEN approx THEN 'float8' ELSE 'numeric' END)
+            INTO STRICT ok USING q,args,t.rows_expected;
+        ASSERT ok,q;
+        n:=n+1;
+    END LOOP;
+    ASSERT n=54;
+    args:=ARRAY[ROW('p',NULL)::gql.parameter,ROW('P',NULL)::gql.parameter];
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN $p AS v,$p+1e0 AS b,MIN($p) AS m',
+        'RETURN MAX($p+1) AS m,$p+1e0 AS b,$p AS v',
+        'RETURN $p AS v,$p+1e0 AS b,MIN($p)+1 AS m',
+        'RETURN $p+1 AS v,$p+1e0 AS b,$p+1 AS m'] LOOP
+        ASSERT pg_temp.check_shared_headings(q,''),q;
+        ASSERT (SELECT count(*)=1 AND count(a)+count(b)+count(c)=0
+                FROM gql.request(q,args) r(a float8,b float8,c float8)),q;
+    END LOOP;
+    ASSERT pg_temp.check_parameter_projection('RETURN $p AS v,MIN($P+1e0) AS m,COUNT(*) AS c',args,'BOOL',0);
+    BEGIN
+        PERFORM FROM gql.request('RETURN $p AS v,$p=TRUE AS b,MIN($p+1) AS m',args)
+                     r(v boolean,b boolean,m numeric);
+        RAISE EXCEPTION 'accepted incompatible requirements on an aggregate argument';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+END $parameter_aggregate_arguments$;
+DROP FUNCTION pg_temp.check_parameter_aggregate(text,gql.parameter[],boolean,boolean,boolean);
 DROP FUNCTION pg_temp.check_parameter_projection(text,gql.parameter[],text,integer);
 
 -- §21.2 SR 67. The wire type applies to a comparison with a NULL

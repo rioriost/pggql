@@ -16037,3 +16037,47 @@ pg_gql_test_signed_nullif(PG_FUNCTION_ARGS)
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §§20.4 SR 3 and 20.9 SR 6. COUNT does not expose the declaration
+ * of its input. Check both the primary and the whole argument. */
+PG_FUNCTION_INFO_V1(pg_gql_test_parameter_aggregate);
+
+Datum
+pg_gql_test_parameter_aggregate(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		exact = PG_GETARG_BOOL(2);
+	bool		approximate_arg = PG_GETARG_BOOL(3);
+	bool		exact_result = PG_GETARG_BOOL(4);
+	const GqlQuery *query;
+	const GqlExpr *item;
+	const GqlScalarExpr *primary;
+	const GqlValueType *row;
+	GqlReturnItemSites sites;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(1));
+	VERIFY(list_length(query->projections) == 2);
+	item = llast(query->projections);
+	VERIFY(gql_is_vertical_aggregate(item) && item->operand && item->operand->kind == GQL_EXPR_COMPOUND);
+	primary = item->operand->compound;
+	if (primary->kind == GQL_SCALAR_ADD)
+		primary = primary->left;
+	VERIFY(primary && primary->kind == GQL_SCALAR_LITERAL && primary->value.bound_parameter);
+	VERIFY(primary->value.bound_isnull && primary->value.bound_type == (exact ? NUMERICOID : FLOAT8OID));
+	VERIFY(primary->value.bound_exact_scale == (exact ? 3 : 0));
+	sites = gql_ungrouped_item(query->sites, item);
+	VERIFY(sites.operand && sites.operand->record);
+	check_numeric_site(gql_projection_site_type(item->operand, sites.operand->record, false),
+					   approximate_arg ? "FLOAT64" : "DECIMAL", true, approximate_arg ? 10 : 3);
+	row = query->sites->composite.result->element;
+	check_numeric_site(gql_closed_field_type(row, "v"), exact_result ? "DECIMAL" : "FLOAT64",
+					   true, exact_result ? 3 : 10);
+	if (item->aggregate == GQL_AGG_COUNT)
+		check_numeric_site(gql_closed_field_type(row, "m"), "INT64", false, 0);
+	else
+		check_numeric_site(gql_closed_field_type(row, "m"), approximate_arg ? "FLOAT64" : "DECIMAL",
+						   true, approximate_arg ? 10 : 3);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}

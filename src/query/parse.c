@@ -9173,7 +9173,11 @@ resolve_parameter_declarations(HTAB *parameters)
 		Oid			carrier = InvalidOid;
 		ListCell   *cell;
 
-		if (!uses->projected || !uses->families)
+		/* IW006 also gives repeated numeric uses one declaration when
+		 * no output column exposes the parameter itself. */
+		if (!uses->families ||
+			(!uses->projected && (list_length(uses->values) < 2 ||
+								  (uses->families & ~(GQL_TYPED_DEC | GQL_TYPED_FLOAT)))))
 			continue;
 		if (uses->families == GQL_TYPED_BOOL)
 			kind = GQL_PROPERTY_BOOL;
@@ -13964,6 +13968,16 @@ aggregate_expression(GqlParser *parser, GqlAggregate aggregate, GqlScalarContext
 		parser->inside_aggregate = inside_aggregate;
 	}
 	expect_token(parser, ')');
+	/* §20.4 SR 3. Aggregate arguments share the request dictionary.
+	 * Collect them here once, including aggregates reached through
+	 * scalar references. Neither argument is a direct projection. */
+	if (parser->null_parameters && expr->operand)
+	{
+		if (expr->operand->kind == GQL_EXPR_COMPOUND)
+			collect_parameter_uses(parser, expr->operand->compound, false);
+		if (expr->percentile)
+			collect_parameter_uses(parser, expr->percentile, false);
+	}
 	if (parser->flags != NULL && expr->operand != NULL)
 		parser->flag_scope.group_aggregates = lappend(parser->flag_scope.group_aggregates, expr);
 	return expr;
