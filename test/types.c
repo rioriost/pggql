@@ -10672,6 +10672,76 @@ check_shared_unit_order(const GqlQuery *child, const GqlQuery *control, const Li
 	}
 }
 
+static GqlValueType *numeric_site_type(GqlScalarExpr *scalar, const char *expected, bool nullable);
+
+/* Do not let two identical STRING headings hide a change in the
+ * arithmetic declaration or in the scale of the unit reduction. */
+static void
+check_shared_null_length(const GqlQuery *child, const char *arithmetic, const char *length)
+{
+	const GqlExpr *item = linitial(child->projections);
+	GqlScalarExpr *input;
+	GqlScalarExpr *value;
+	GqlScalarExpr *factor = NULL;
+	bool		count = false;
+
+	VERIFY(item->kind == GQL_EXPR_COMPOUND && item->compound);
+	VERIFY(item->compound->kind == GQL_SCALAR_LEFT || item->compound->kind == GQL_SCALAR_RIGHT);
+	input = value = item->compound->right;
+	VERIFY(input);
+	if (input->kind == GQL_SCALAR_REFERENCE)
+	{
+		const GqlExpr *ref = input->reference;
+
+		VERIFY(ref && gql_is_vertical_aggregate(ref) && ref->operand);
+		VERIFY(ref->operand->kind == GQL_EXPR_COMPOUND && ref->operand->compound);
+		value = ref->operand->compound;
+		count = ref->aggregate == GQL_AGG_COUNT;
+	}
+	numeric_site_type(input, length, !count);
+	VERIFY(value->left && value->right);
+	numeric_site_type(value, arithmetic, true);
+	for (int i = 0; i < 2; i++)
+	{
+		GqlScalarExpr *arg = i ? value->right : value->left;
+		GqlScalarExpr *primary = arg;
+
+		while ((primary->kind == GQL_SCALAR_ADD || primary->kind == GQL_SCALAR_SUBTRACT) &&
+			   !primary->right)
+			primary = primary->left;
+		if (primary->kind == GQL_SCALAR_NULLIF)
+		{
+			/* §20.7 SR 1 b). The approximate peer types the NULL
+			 * in the comparison only, never the implicit ELSE. */
+			VERIFY(!factor && primary->left && untyped_null_literal(primary->left));
+			numeric_site_type(primary->left, "FLOAT64", true);
+			factor = arg;
+		}
+		else if (untyped_null_literal(primary))
+		{
+			/* §20.21 SR 2. Neither a sign nor the outer STRING
+			 * gives the NULL leaf a scale. Compare each sign with
+			 * the primary without counting an unresolved type as
+			 * proof of a specific numeric declaration. */
+			GqlExpr		leaf = {.kind = GQL_EXPR_COMPOUND, .compound = primary};
+			const GqlValueType *type = gql_projection_site_type(&leaf, NULL, true);
+
+			VERIFY(!factor && type && type->nullable && !primary->value.comparison_null_type);
+			VERIFY(type->family == GQL_TYPED_NULL || gql_is_numeric_family(type->family));
+			factor = arg;
+			while (arg != primary)
+			{
+				GqlExpr		sign = {.kind = GQL_EXPR_COMPOUND, .compound = arg};
+				const GqlValueType *actual = gql_projection_site_type(&sign, NULL, true);
+
+				VERIFY(actual && !gql_type_precedence(actual, type));
+				arg = arg->left;
+			}
+		}
+	}
+	VERIFY(factor);
+}
+
 /* §§14.11 SR 11 and 20.7 SR 5. Shared items keep their declared
  * types at the lexical RETURN ordinals. */
 PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_return_sites);
@@ -10687,6 +10757,8 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 	ArrayType  *arguments = PG_GETARG_ARRAYTYPE_P(5);
 	int			expected_second_sites = PG_GETARG_INT32(6);
 	bool		unit_inputs = PG_NARGS() > 7 && PG_GETARG_BOOL(7);
+	const char *arithmetic = PG_NARGS() == 10 ? text_to_cstring(PG_GETARG_TEXT_PP(8)) : NULL;
+	const char *length = PG_NARGS() == 10 ? text_to_cstring(PG_GETARG_TEXT_PP(9)) : NULL;
 	GqlGraphRef working;
 	GqlQuery   *query;
 	GqlQuery   *reference;
@@ -10765,6 +10837,8 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 				VERIFY(local->composite.output.record == input->record);
 				VERIFY(gql_same_working_sites(&local->projection.output, &local->composite.output));
 				output = checked_return_row(nested);
+				if (arithmetic)
+					check_shared_null_length(nested, arithmetic, length);
 				VERIFY(list_length(nested->projections) == list_length(local->composite.output.preferred));
 				forboth(item, nested->projections, column, local->composite.output.preferred)
 				{
@@ -15773,6 +15847,53 @@ frame_in_component(GqlValueType *type, Datum value, bool missing)
 	return DatumGetBool(result);
 }
 
+/* §§4.16.5.1 D9 and 20.21 SR 2. Type precedence does not distinguish
+ * a known scale from an equal bound on a deferred declaration. */
+static void
+check_signed_scale(const GqlQuery *query, const GqlValueType *field, int64 limit, int signs)
+{
+	const GqlValueType *table = query->sites->projection.output.table->element;
+	const GqlValueType *row = query->sites->return_row.record;
+	const GqlValueType *columns[] = {
+		gql_closed_field_type(table, "v"), gql_closed_field_type(table, "u"),
+		gql_closed_field_type(query->sites->composite.result->element, "u")
+	};
+	const GqlExpr *first;
+	GqlScalarExpr *scalar;
+
+	VERIFY(row && list_length(query->projections) == 2);
+	first = linitial(query->projections);
+	VERIFY(first->kind == GQL_EXPR_COMPOUND);
+	scalar = first->compound;
+	VERIFY(signs > 0 && field->deferred_scale_limit == limit);
+	for (int i = 0; i < lengthof(columns); i++)
+	{
+		VERIFY(columns[i] && !gql_type_precedence(field, columns[i]));
+		VERIFY(columns[i]->deferred_exact_scale == field->deferred_exact_scale);
+		VERIFY(columns[i]->deferred_scale_limit == limit);
+	}
+	/* Walk from the outer sign through every inner sign to the
+	 * arithmetic primary, independently projected as u. */
+	for (int i = 0; i <= signs; i++)
+	{
+		GqlExpr		child = {.kind = GQL_EXPR_COMPOUND, .compound = scalar};
+		const GqlValueType *actual;
+		bool		sign;
+
+		VERIFY(scalar);
+		sign = scalar->left && !scalar->right && !scalar->arithmetic_steps &&
+			(scalar->kind == GQL_SCALAR_ADD || scalar->kind == GQL_SCALAR_SUBTRACT);
+		VERIFY(sign == (i < signs));
+		child.map_property = scalar->open_value;
+		actual = gql_projection_site_type(&child, row, true);
+		VERIFY(actual && !gql_type_precedence(field, actual));
+		VERIFY(actual->deferred_exact_scale == field->deferred_exact_scale);
+		VERIFY(actual->deferred_scale_limit == limit);
+		if (sign)
+			scalar = scalar->left;
+	}
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_union_component);
 
 Datum
@@ -15792,7 +15913,7 @@ pg_gql_test_union_component(PG_FUNCTION_ARGS)
 	bool		missing;
 	Datum		value;
 
-	VERIFY(PG_NARGS() >= 3 && PG_NARGS() <= 5);
+	VERIFY((PG_NARGS() >= 3 && PG_NARGS() <= 5) || PG_NARGS() == 7);
 	VERIFY(!PG_ARGISNULL(0) && !PG_ARGISNULL(1));
 	VERIFY(PG_NARGS() < 4 || !PG_ARGISNULL(3));
 	missing = PG_ARGISNULL(2);
@@ -15817,10 +15938,15 @@ pg_gql_test_union_component(PG_FUNCTION_ARGS)
 	VERIFY(field->deferred_exact_scale == projected->deferred_exact_scale);
 	/* A known product can have the same scale as the full exact
 	 * domain. The fifth argument distinguishes their declarations. */
-	if (PG_NARGS() == 5)
+	if (PG_NARGS() >= 5)
 	{
 		VERIFY(!property && !PG_ARGISNULL(4));
 		VERIFY(field->deferred_exact_scale == PG_GETARG_BOOL(4));
+	}
+	if (PG_NARGS() == 7)
+	{
+		VERIFY(!PG_ARGISNULL(5) && !PG_ARGISNULL(6));
+		check_signed_scale(query, field, PG_GETARG_INT32(5), PG_GETARG_INT32(6));
 	}
 	VERIFY(list_length(field->members) == (property ? 4 : 2));
 	foreach(cell, field->members)

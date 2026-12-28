@@ -47026,6 +47026,33 @@ exists_heading_when(const GqlScalarExpr *test, uint32 selector, bool bound_param
 		(test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL);
 }
 
+/* §§20.21 and 21.2 SR 67. A bare NULL, even through signs, may
+ * occur beside a numeric operand. Keep checking the closed operands
+ * and require a numeric declaration for the tree as a whole. A CASE
+ * selector or the comparison of NULLIF is not such a declaration. */
+static bool
+exists_heading_arithmetic(const GqlScalarExpr *expr, bool bound_parameters, bool *has_null)
+{
+	check_stack_depth();
+	if (!exists_heading_input(expr))
+		return false;
+	if (scalar_is_arithmetic(expr))
+	{
+		if (!exists_heading_arithmetic(expr->left, bound_parameters, has_null))
+			return false;
+		return monadic_sign(expr) || exists_heading_arithmetic(expr->right, bound_parameters, has_null);
+	}
+	/* The implicit ELSE of NULLIF has the type of its first
+	 * operand. Check its comparison separately, even when that
+	 * operand is just a literal NULL. */
+	if (gql_untyped_arithmetic_input(expr))
+	{
+		*has_null = true;
+		return exists_heading_scalar(expr, GQL_TYPED_NULL, bound_parameters);
+	}
+	return exists_heading_scalar(expr, GQL_TYPED_DEC | GQL_TYPED_FLOAT, bound_parameters);
+}
+
 /* A closed scalar expression can use ordinary resolution without
  * binding any row names or evaluating the value. */
 static bool
@@ -47089,8 +47116,12 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families, bool bound_p
 		return (families & numeric) && exists_heading_scalar(scalar->left, numeric, bound_parameters) &&
 			(scalar->numeric_func != GQL_NUM_FUNC_MOD || exists_heading_scalar(scalar->right, numeric, bound_parameters));
 	if (scalar_is_arithmetic(scalar))
-		return (families & numeric) && exists_heading_scalar(scalar->left, numeric, bound_parameters) &&
-			(monadic_sign(scalar) || exists_heading_scalar(scalar->right, numeric, bound_parameters));
+	{
+		bool		has_null = false;
+
+		return (families & numeric) && exists_heading_arithmetic(scalar, bound_parameters, &has_null) &&
+			(!has_null || comparison_declared_scalar(scalar, NUMERIC_COMPARISON));
+	}
 	if (scalar->kind == GQL_SCALAR_NOT || scalar->kind == GQL_SCALAR_AND ||
 		scalar->kind == GQL_SCALAR_OR || scalar->kind == GQL_SCALAR_XOR)
 		return (families & GQL_TYPED_BOOL) && exists_heading_scalar(scalar->left, GQL_TYPED_BOOL, bound_parameters) &&

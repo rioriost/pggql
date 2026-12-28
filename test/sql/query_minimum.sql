@@ -4853,6 +4853,76 @@ BEGIN
     END LOOP;
 END $shared_exists_unit_slices$;
 
+-- §§20.9, 20.21, 20.24 and 21.2 SR 67. Two STRING results can
+-- conceal different declarations on the way to the slice length.
+CREATE FUNCTION pg_temp.check_shared_null_lengths(text,text,integer,boolean,boolean,
+    gql.parameter[],integer,boolean,text,text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_return_sites' LANGUAGE C STRICT;
+DO $shared_exists_null_lengths$
+DECLARE
+    t record;
+    route record;
+    q text;
+    original text;
+    control text;
+    stmt text;
+    arms text;
+    length_type text;
+    pair constant text := 'WHEN EXISTS { RETURN %1$s(''ab'',%2$s) AS a } THEN FALSE ' ||
+                          'WHEN EXISTS { RETURN %1$s(''ab'',%2$s) AS z } THEN TRUE ';
+BEGIN
+    FOR t IN SELECT * FROM (VALUES
+        ('1+NULL','DECIMAL(131072,0)','DECIMAL(131091,19)'),
+        ('(NULL)*1','DECIMAL(131072,0)','DECIMAL(131091,19)'),
+        ('1/NULL','DECIMAL(132072,1000)','DECIMAL(132091,1019)'),
+        ('NULL-1','DECIMAL(131072,0)','DECIMAL(131091,19)'),
+        ('1+(-NULL)','DECIMAL(131072,0)','DECIMAL(131091,19)'),
+        ('-(NULL)+1e0','FLOAT64','FLOAT64'),
+        ('CHAR_LENGTH(''x'')+NULL','DECIMAL(131072,0)','DECIMAL(131091,19)'),
+        ('(1/2)*NULL','DECIMAL(132072,1000)','DECIMAL(132091,1019)'),
+        ('NULLIF(NULL,1e0)+1','DECIMAL(131072,0)','DECIMAL(131091,19)'),
+        ('1+NULLIF(NULL,1e0)','DECIMAL(131072,0)','DECIMAL(131091,19)'),
+        ('NULL+NULL',NULL,NULL),('NULL+NULLIF(NULL,1e0)',NULL,NULL),
+        ('NULL*(-NULL)',NULL,NULL)
+    ) cases(expr,decl,average)
+    CROSS JOIN (VALUES ('#'),('MIN(#)'),('MAX(#)'),('SUM(#)'),('AVG(#)'),('COUNT(#)')) f(agg)
+    CROSS JOIN (VALUES ('LEFT'),('RIGHT')) op(fn) LOOP
+        arms := format(pair,t.fn,replace(t.agg,'#',t.expr));
+        length_type := CASE t.agg WHEN 'COUNT(#)' THEN 'INT64' WHEN 'AVG(#)' THEN t.average ELSE t.decl END;
+        FOR route IN SELECT * FROM (VALUES
+            ('',1),('MATCH (:N) ',2),('OPTIONAL MATCH (:Missing) ',1),('MATCH (:Missing) ',0)
+        ) r(prefix,nrows) LOOP
+            q := route.prefix||'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+            original := route.prefix||'RETURN CASE '||arms||'ELSE TRUE END AS v';
+            IF t.decl IS NULL THEN
+                FOREACH stmt IN ARRAY ARRAY[q,original] LOOP
+                    BEGIN
+                        PERFORM * FROM gql.request(stmt) r(v boolean);
+                        RAISE EXCEPTION 'accepted untyped arithmetic in %',original;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        ASSERT SQLSTATE='42000',original;
+                    END;
+                END LOOP;
+                CONTINUE;
+            END IF;
+            control := route.prefix||'RETURN CASE '||format(pair,t.fn,
+                CASE WHEN t.agg='COUNT(#)' THEN '0' ELSE 'NULLIF(1,1)' END)||'ELSE TRUE END AS v';
+            ASSERT pg_temp.check_shared_null_lengths(q,original,180,true,false,
+                ARRAY[]::gql.parameter[],-1,true,t.decl,length_type),original;
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false,
+                ARRAY[]::gql.parameter[],-1,true),original;
+            ASSERT pg_temp.check_shared_headings(q,''),original;
+            ASSERT pg_temp.check_shared_headings(original,''),original;
+            FOREACH stmt IN ARRAY ARRAY[q,original] LOOP
+                ASSERT (SELECT count(*)=route.nrows AND count(*) FILTER (WHERE v IS FALSE)=route.nrows
+                        FROM gql.request(stmt) r(v boolean)),original;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $shared_exists_null_lengths$;
+DROP FUNCTION pg_temp.check_shared_null_lengths(text,text,integer,boolean,boolean,
+    gql.parameter[],integer,boolean,text,text);
+
 -- Additional controls for fixed inherited bindings. Named MATCH
 -- can require GA04. A group in a quantified pattern is not a singleton.
 BEGIN;
@@ -8739,6 +8809,87 @@ BEGIN
     END LOOP;
     ASSERT total=468;
 END $reference_scale_limits$;
+
+-- §§4.16.5.1 D9 and 20.21 SR 2. The signed expression and its
+-- primary have the same declaration even without a material result.
+-- Scale 16383 can be either a bound or the exact declared scale.
+CREATE FUNCTION pg_temp.signed_union_limit(text,integer,gql.property_scalar,gql.parameter[],boolean,integer,integer)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_union_component' LANGUAGE C;
+DO $reference_signed_scale_limits$
+DECLARE
+    node_arg gql.node_reference;
+    edge_arg gql.edge_reference;
+    args gql.parameter[];
+    high int;
+    attr record;
+    item record;
+    op record;
+    prefix text;
+    expr text;
+    q text;
+    v gql.property_scalar;
+    u gql.property_scalar;
+    rows_seen int;
+    total int := 0;
+    signs int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT node_arg
+        FROM ctx25.nodes WHERE 'RefScale'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT edge_arg
+        FROM ctx25.edges WHERE label='RefScaleArc';
+    FOREACH high IN ARRAY ARRAY[16382,16383] LOOP
+        args := ARRAY[ROW('n',node_arg)::gql.parameter, ROW('e',edge_arg)::gql.parameter,
+                      ROW('h',gql.pack_exact_scalar(round(1::numeric,high)))::gql.parameter,
+                      ROW('p',gql.pack_exact_scalar(2.0000))::gql.parameter,
+                      ROW('nh',gql.pack_null_parameter('numeric',high))::gql.parameter,
+                      ROW('np',gql.pack_null_parameter('numeric',4))::gql.parameter];
+        FOR attr IN SELECT * FROM (VALUES
+            ('$n.x',-2,false),('$n.f',-2,true),('$n.absent',NULL,false),
+            ('$e.x',5,false),('$e.f',5,true),('$e.absent',NULL,false)
+        ) a(ref,x,approx) LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('+$h',16383,CASE WHEN high=16382 THEN 16383 ELSE 0 END,attr.x+1,high),
+                ('*$p',16383,16387,attr.x*2,4),
+                ('/2',1000,0,attr.x/2::numeric,1000),
+                ('+$nh',16383,CASE WHEN high=16382 THEN 16383 ELSE 0 END,NULL,NULL),
+                ('*$np',16383,16387,NULL,NULL)
+            ) a(suffix,places,upper_scale,wanted,material_scale) LOOP
+                -- The typed NULL product is independent of the high-scale addend.
+                CONTINUE WHEN high=16383 AND item.suffix='*$np';
+                expr := attr.ref||item.suffix;
+                FOR op IN SELECT * FROM (VALUES
+                    ('+(#)',1,1),('-(#)',1,-1),('+(-(#))',2,-1),('-(+(#))',2,-1)
+                ) s(pattern,depth,factor) LOOP
+                    FOREACH prefix IN ARRAY ARRAY['','MATCH (:Missing) '] LOOP
+                        q := prefix||'RETURN '||replace(op.pattern,'#',expr)||' AS v, '||expr||' AS u';
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                        SELECT count(*),(array_agg(t.v))[1],(array_agg(t.u))[1] INTO rows_seen,v,u
+                            FROM gql.request(q,args) t(v gql.property_scalar,u gql.property_scalar);
+                        ASSERT rows_seen=(prefix='')::int,q;
+                        ASSERT pg_temp.signed_union_limit(q,item.places,v,args,item.upper_scale>0,
+                            item.upper_scale,op.depth),q;
+                        IF rows_seen=0 OR item.wanted IS NULL THEN
+                            ASSERT v IS NULL AND u IS NULL,q;
+                        ELSIF attr.approx THEN
+                            ASSERT (gql.unpack_numeric_scalar(u)).approximate=item.wanted::float8,q;
+                            ASSERT (gql.unpack_numeric_scalar(v)).approximate=(op.factor*item.wanted)::float8,q;
+                        ELSE
+                            ASSERT (gql.unpack_numeric_scalar(u)).exact=item.wanted,q;
+                            ASSERT (gql.unpack_numeric_scalar(v)).exact=op.factor*item.wanted,q;
+                            ASSERT scale((gql.unpack_numeric_scalar(u)).exact)=item.material_scale,q;
+                            ASSERT scale((gql.unpack_numeric_scalar(v)).exact)=item.material_scale,q;
+                        END IF;
+                        total := total+1;
+                        signs := signs+op.depth;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT total=432 AND signs=648;
+END $reference_signed_scale_limits$;
+DROP FUNCTION pg_temp.signed_union_limit(text,integer,gql.property_scalar,gql.parameter[],boolean,integer,integer);
 
 -- §20.7 SR 5 and §20.21 SR 1. A larger bound on either arm
 -- matters even when the selected value and its scale are unchanged.
