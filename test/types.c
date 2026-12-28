@@ -11731,6 +11731,8 @@ numeric_child(GqlStatementTypes *parent, GqlStatementTypes *child)
 	VERIFY(gql_same_working_sites(&parent->input, &child->input));
 }
 
+static GqlValueType *test_scalar_property_domain(const char *name);
+
 static GqlValueType *
 numeric_site_type(GqlScalarExpr *scalar, const char *expected, bool nullable)
 {
@@ -11738,6 +11740,14 @@ numeric_site_type(GqlScalarExpr *scalar, const char *expected, bool nullable)
 	GqlValueType *type = gql_projection_site_type(&child, NULL, false);
 	GqlNumericDescriptor d;
 
+	if (type && type->family == GQL_TYPED_ANY)
+	{
+		GqlValueType *domain = test_scalar_property_domain(expected);
+
+		VERIFY(domain && type->nullable == nullable && !type->deferred_exact_scale &&
+			   !gql_type_precedence(type, domain));
+		return type;
+	}
 	VERIFY(type && gql_numeric_descriptor(type, &d));
 	VERIFY(d.nullable == nullable && !strcmp(d.preferred, expected));
 	return type;

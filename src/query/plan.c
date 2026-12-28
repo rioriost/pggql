@@ -5990,6 +5990,23 @@ known_scalar_result(const GqlValueType *type)
 		(gql_is_numeric_family(type->family) && type->scale >= 0);
 }
 
+/* §21.2 SR 67. A closed union is a single declaration, but the
+ * membership bound of an unresolved product does not fix its scale. */
+static bool
+fixed_numeric_alternatives(const GqlValueType *type)
+{
+	return known_scalar_result(type) && numeric_alternatives(type) && !type->deferred_exact_scale;
+}
+
+/* §§20.21 SR 2 and 21.2 SR 67. A sign can carry a numeric
+ * comparison context down to its NULL primary. An open property
+ * or a union with nonnumeric alternatives cannot supply it. */
+static bool
+signed_null_context(const GqlValueType *type)
+{
+	return type && (gql_is_numeric_family(type->family) || fixed_numeric_alternatives(type));
+}
+
 /* §§20.7, 22.18 and 22.19. Use the same combination for the result
  * heading and for a comparison whose other operand is a NULL literal. */
 static GqlValueType *
@@ -6233,7 +6250,9 @@ expression_descriptor(const GqlScalarExpr *expr)
 				((monadic_sign(expr) && untyped_null_literal(primary)) ||
 				 (!expr->default_null_type && gql_untyped_arithmetic_input(primary))))
 				return input;
-			if (gql_is_numeric_family(input->family))
+			if (gql_is_numeric_family(input->family) ||
+				(primary->kind == GQL_SCALAR_LITERAL && primary->value.comparison_null_type &&
+				 fixed_numeric_alternatives(input)))
 				return input;
 		}
 	}
@@ -7446,14 +7465,6 @@ bound_reference_property(const GqlScalarExpr *expr)
 
 static GqlValueType *comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr);
 
-/* §21.2 SR 67. A closed union is a single declaration, but the
- * membership bound of an unresolved product does not fix its scale. */
-static bool
-fixed_numeric_alternatives(const GqlValueType *type)
-{
-	return known_scalar_result(type) && numeric_alternatives(type) && !type->deferred_exact_scale;
-}
-
 static GqlValueType *
 next_numeric_peer(const GqlExpr *ref, bool arithmetic_input)
 {
@@ -7970,7 +7981,7 @@ resolve_when_null(GqlScalarExpr *test, GqlValueType *type, GqlValueType *extremu
 	{
 		GqlValue   *literal = scalar_comparison_null(test->right);
 
-		if (!literal && gql_is_numeric_family(type->family))
+		if (!literal && signed_null_context(type))
 			literal = signed_comparison_null(test->right);
 		if (literal)
 			literal->comparison_null_type = type;
@@ -8194,7 +8205,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 					else
 						check_contextless_arithmetic(context.arithmetic);
 				}
-				if (!type || !gql_is_numeric_family(type->family))
+				if (!signed_null_context(type))
 					return;
 			}
 			if (context.conflicting ||
@@ -8318,7 +8329,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	if (!literal || (left && right))
 		return;
 	type = comparison_context_type(bindings, left ? expr->right : expr->left);
-	if (type && gql_is_numeric_family(type->family))
+	if (signed_null_context(type))
 		literal->comparison_null_type = gql_type_variant(type, true);
 }
 

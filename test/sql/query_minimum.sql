@@ -10343,6 +10343,185 @@ BEGIN
 END $reference_implicit_peers$;
 DROP FUNCTION pg_temp.reference_peer(text,text,text,integer,gql.parameter[]);
 
+-- §20.21 SR 2 and §21.2 SR 67. Check each sign and its NULL primary
+-- against the peer's numeric declaration. An empty domain below means
+-- an open property or a product with only a scale bound.
+CREATE FUNCTION pg_temp.signed_comparison(text,text,boolean,integer,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_signed_comparison' LANGUAGE C STRICT;
+DO $signed_reference_peers$
+DECLARE
+    n gql.node_reference;
+    e gql.edge_reference;
+    args gql.parameter[];
+    attr text;
+    item record;
+    prefix text;
+    stage text;
+    term text;
+    expr text;
+    c record;
+    q text;
+    flags text[];
+    total int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'RefScale'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='RefScaleArc';
+    args := ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter,
+                  ROW('p',gql.pack_exact_scalar(2.0))::gql.parameter,
+                  ROW('z',gql.pack_null_parameter('numeric',1))::gql.parameter];
+    FOREACH attr IN ARRAY ARRAY['$n.x','$n.f','$n.absent','$e.x','$e.f','$e.absent'] LOOP
+      FOR item IN SELECT * FROM (VALUES
+          ('#/2','DECIMAL(132072,1000) | FLOAT64'),
+          ('($p*(#/2))','DECIMAL(132073,1001) | FLOAT64'),
+          ('($z*(#/2))','DECIMAL(132073,1001) | FLOAT64'),
+          ('-NULLIF(#/2,0)','DECIMAL(132072,1000) | FLOAT64'),
+          ('(#*$p)/2','DECIMAL(132072,1000) | FLOAT64'),
+          ('($p*#)',''),('#',''),('#/2e0','FLOAT64'),
+          ('CAST(# AS INT)','INT32'),('CAST(# AS INT64)','INT64')
+      ) t(pattern,domain) LOOP
+        term := replace(item.pattern,'#',attr);
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoRefScale) '] LOOP
+          FOREACH stage IN ARRAY ARRAY['','RETURN '||term||' AS a NEXT '] LOOP
+            expr := CASE WHEN stage='' THEN term ELSE 'a' END;
+            FOR c IN SELECT * FROM (VALUES
+                ('-NULL = %s',true,1),('%s <> +(NULL)',false,1),
+                ('%s < -(-NULL)',false,2),('%s = -CAST(NULL AS INT32)',false,1),
+                ('NULLIF(%s,+(NULL))',false,1),
+                ('CASE %s WHEN = -NULL THEN TRUE ELSE FALSE END',false,1)
+            ) t(pattern,lhs,signs) LOOP
+              flags := CASE item.domain WHEN 'INT32' THEN ARRAY['GA05']
+                  WHEN 'INT64' THEN ARRAY['GA05','GV12'] ELSE ARRAY[]::text[] END;
+              IF stage<>'' THEN flags := flags||ARRAY['GQ20']; END IF;
+              IF c.pattern LIKE '%CAST%' THEN
+                flags := flags||ARRAY['GA05','GV07'];
+              END IF;
+              -- A direct selector must be a primary. COALESCE combines
+              -- the two integer declarations at exact scale zero.
+              IF stage='' AND c.pattern LIKE 'CASE %' THEN
+                q := prefix||'RETURN '||format(c.pattern,'COALESCE('||term||','||term||')')||' AS v';
+                flags := flags||flags;
+              ELSE
+                q := prefix||stage||'RETURN '||format(c.pattern,expr)||' AS v';
+              END IF;
+              ASSERT pg_temp.signed_comparison(q,CASE WHEN c.pattern LIKE '%CAST%' THEN 'INT32'
+                       WHEN stage='' AND c.pattern LIKE 'CASE %' AND item.domain IN ('INT32','INT64')
+                       THEN 'DECIMAL(131072,0)' ELSE item.domain END,c.lhs,c.signs,args),q;
+              -- Inspect the comparison in NULLIF before wrapping its
+              -- result in IS NULL to use a common Boolean carrier.
+              IF c.pattern LIKE 'NULLIF%' THEN
+                q := replace(q,' AS v',' IS NULL AS v');
+              END IF;
+              ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags AND
+                     ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q||' '||flags::text;
+              ASSERT ARRAY(SELECT v FROM gql.request(q,args) t(v boolean))=
+                     CASE WHEN prefix<>'' THEN ARRAY[]::boolean[]
+                          WHEN c.pattern LIKE 'CASE %' THEN ARRAY[false]
+                          WHEN c.pattern LIKE 'NULLIF%' THEN ARRAY[attr LIKE '%.absent' OR item.pattern LIKE '%$z%']
+                          ELSE ARRAY[NULL::boolean] END,q;
+              total := total+1;
+            END LOOP;
+          END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT total=1440,total;
+END $signed_reference_peers$;
+DROP FUNCTION pg_temp.signed_comparison(text,text,boolean,integer,gql.parameter[]);
+
+-- §20.7 SR 2 (Cor.1). Check a shared selector and each signed WHEN
+-- only after collecting the peer declarations. SR 1 b) gives NULLIF
+-- a separate ELSE occurrence with no type from the comparison.
+CREATE FUNCTION pg_temp.shared_when(text,text,integer,integer,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_shared_when_signs' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.signed_nullif(text,gql.parameter[],boolean,integer,text,text,text,boolean)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_signed_nullif' LANGUAGE C STRICT;
+DO $signed_choice_peers$
+DECLARE
+    n gql.node_reference;
+    e gql.edge_reference;
+    args gql.parameter[];
+    attr text;
+    item record;
+    c record;
+    prefix text;
+    stage text;
+    term text;
+    peer text;
+    expanded boolean;
+    expr text;
+    q text;
+    flags text[];
+    total int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'RefScale'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='RefScaleArc';
+    args := ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter,
+                  ROW('p',gql.pack_exact_scalar(2.0))::gql.parameter,
+                  ROW('z',gql.pack_null_parameter('numeric',1))::gql.parameter];
+    FOREACH attr IN ARRAY ARRAY['$n.x','$n.f','$n.absent','$e.x','$e.f','$e.absent'] LOOP
+      FOR item IN SELECT * FROM (VALUES
+          ('#/2','DECIMAL(132072,1000) | FLOAT64'),
+          ('($p*(#/2))','DECIMAL(132073,1001) | FLOAT64'),
+          ('($z*(#/2))','DECIMAL(132073,1001) | FLOAT64'),
+          ('COALESCE(#/2,#/2)','DECIMAL(132072,1000) | FLOAT64'),
+          ('NULLIF(#/2,0)','DECIMAL(132072,1000) | FLOAT64'),
+          ('($p*#)',''),('#','')
+      ) t(pattern,domain) LOOP
+        term := replace(item.pattern,'#',attr);
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoRefScale) '] LOOP
+          FOREACH stage IN ARRAY ARRAY['','RETURN '||term||' AS a NEXT '] LOOP
+            peer := CASE WHEN stage='' THEN term ELSE 'a' END;
+            flags := CASE WHEN stage='' THEN ARRAY[]::text[] ELSE ARRAY['GQ20'] END;
+            FOR c IN SELECT * FROM (VALUES
+                ('= -NULL THEN TRUE WHEN = @',1,1,false),
+                ('= @, = +(-(NULL))',1,2,false),
+                ('= -NULL, = @, = +(NULL), = @',2,2,false),
+                ('= @ THEN TRUE WHEN = -NULL, = 1e0',1,1,true),
+                ('= -NULL, = 1e0 THEN TRUE WHEN = @',1,1,true),
+                ('IS NULL THEN FALSE WHEN = @, = +NULL',1,1,false),
+                ('= @, = (NULL+NULL), = -NULL',1,1,false)
+            ) t(pattern,operands,signs,conflict) LOOP
+              q := prefix||stage||'RETURN CASE NULL WHEN '||replace(c.pattern,'@',peer)||
+                   ' THEN TRUE ELSE FALSE END AS v';
+              ASSERT pg_temp.shared_when(q,CASE WHEN c.conflict THEN '' ELSE item.domain END,
+                                         c.operands,c.signs,args),q;
+              ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags AND
+                     ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+              ASSERT ARRAY(SELECT v FROM gql.request(q,args) t(v boolean))=
+                     CASE WHEN prefix='' THEN ARRAY[false] ELSE ARRAY[]::boolean[] END,q;
+              total := total+1;
+            END LOOP;
+          END LOOP;
+          FOREACH expanded IN ARRAY ARRAY[false,true] LOOP
+            expr := CASE WHEN expanded
+                THEN format('CASE WHEN (-NULL)=(%s) THEN NULL ELSE -NULL END',term)
+                ELSE format('NULLIF(-NULL,%s)',term) END;
+            -- IS NULL supplies no numeric declaration for the ELSE
+            -- occurrence. The equality context alone cannot type it.
+            q := prefix||'RETURN ('||expr||') IS NULL AS v';
+            BEGIN
+              PERFORM FROM gql.request(q,args) t(v boolean);
+              RAISE EXCEPTION 'accepted signed NULL without result context in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+              ASSERT SQLERRM='GQL arithmetic requires numeric operands',q;
+            END;
+            total := total+1;
+            expr := '$p * '||expr;
+            q := prefix||'ORDER BY '||expr||' RETURN '||expr||' AS v';
+            ASSERT pg_temp.signed_nullif(q,args,expanded,1,item.domain,'','DECIMAL(131073,1)',prefix=''),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT ARRAY(SELECT v FROM gql.request(q,args) t(v numeric))=
+                   CASE WHEN prefix='' THEN ARRAY[NULL::numeric] ELSE ARRAY[]::numeric[] END,q;
+            total := total+1;
+          END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT total=1512,total;
+END $signed_choice_peers$;
+DROP FUNCTION pg_temp.signed_nullif(text,gql.parameter[],boolean,integer,text,text,text,boolean);
+DROP FUNCTION pg_temp.shared_when(text,text,integer,integer,gql.parameter[]);
+
 -- §20.7 SR 5 and §20.21 SR 1. A larger bound on either arm
 -- matters even when the selected value and its scale are unchanged.
 DO $choice_scale_limits$
