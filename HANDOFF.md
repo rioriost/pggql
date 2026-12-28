@@ -1,3 +1,91 @@
+<a id="p1-static256"></a>
+## P1　開放属性の商と独立に型が決まる部分式（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `c199ef7` から継続した。ローカル main は `470e17a`。
+検証候補 `dde6af134f597f32799b0ba21a18a15ecc12644c`（tree `554aced64b74c7ca4825ef77110ca506dc521c4c`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-static256/dde6af1/open.csv)を参照。
+[整数 CAST](HANDOFF.md#p1-int78)と[極値を含む比較](HANDOFF.md#p1-extreme250)も再検査した。
+
+[整数の対照](.local-work/p0/p1-static256/dde6af1/integer-casts.log)は各版で値 256 件、
+範囲外の診断 136 件、直接式と NEXT の比較 120 組が一致した。§4.16.5.1 D8 は合格を維持した。
+
+### §4.16.5.1 D9、§20.21 SR1～2、§21.2 SR67
+
+`(n.x/2)+(1+NULL)` は、結果が NULL のときでも十進成分の宣言尺度を 1000 と決定できる。
+商は尺度 1000、受理した右辺の結果は尺度 0。加減算では最大値、乗算では和を取る。
+[プランナ](src/query/plan.c)は、演算子や引数が出現ごとに変わらず単独で数値と決まる
+部分式の宣言を使う。長い加算を表すために内部で作った加算には型の根拠を与えない。
+`(n.x/2)+NULL`、`(n.x/2)+(NULL+NULL)` は保留した。
+
+[回帰](test/sql/query_minimum.sql)の `closed_operand_scales` は 88 件（両形式のフラグなし 36 件）。
+直接式と NEXT、空入力、符号、ABS、型付き NULL、254～256 回の反復で
+公開列と投影列の精度・尺度・未確定の区別、結果行数と値を検査した。
+[両版の配布物](.local-work/p0/p1-static256/dde6af1/static256.log)を
+[観察用ビルド](.local-work/p0/p1-static255/README.md)と照合した。
+前候補から宣言が変わったのは各版で短い式 1,440 件中 360 件（無印 96 件）、反復を含む
+396 件中 160 件（無印 62 件）。系列間には重複がある。加算の対照 288 件も一致した。
+54000 の 8 件と 42000 の 6 件は診断の対照。成功件数に含めない。
+[台帳の差分](.local-work/p0/p1-static256/dde6af1/bookworm/delta.json)は上記 4 件の根拠と試験参照のみで、いずれも部分を維持した。
+
+### 次の調査　圧縮した加減算での積の宣言
+
+[両版の配布物](.local-work/p0/p1-term257/README.md)で、`(n.x/2)+1*NULL` に `+1` を
+251 回足すと尺度 1000、252 回では未確定になる。括弧で積を囲むと 1000 を保つ。
+[パーサー](src/query/parse.c)は長い加減算を圧縮する際、積の演算子位置を保持しない。
+[試作](.local-work/p0/p1-term258/plan.diff)は元の積と内部の加算を区別した。
+各版 880 件中 76 件の宣言が修正され、[反復 240 件と回帰案 84 件](.local-work/p0/p1-term258/README.md)も通過。
+[二つの EXISTS の対照](.local-work/p0/p1-shared259/README.md)は各版 WHERE 126 件と FILTER 126 件で
+期待値が一致した。SQL の戻り型を int とした初回の 42804 は除外した。計画を実際に共有したかは未確認。
+次は試作と [回帰案](.local-work/p0/p1-term258/products.sql)をレビューし、共有プログラムを対照に検証する。
+NEXT 経由の NULL だけの算術、候補ごとに尺度が異なる開放属性、要求引数の文脈型は未確定。
+試作はこの候補と合格判定に含めていない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-static256/dde6af1/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 704 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-static256/dde6af1/icu256.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-static256/dde6af1/verify-aux.log)各版 246 本、
+[クラスターごとの入力照合](.local-work/p0/p1-static256/dde6af1/groups256.log)、[追加の数値試験](.local-work/p0/p1-static256/dde6af1/scales.log)と[丸めの対照](.local-work/p0/p1-static256/dde6af1/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-static256/dde6af1/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 8 ファイル 397 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,209 / 1,326 | 117 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,205 / 1,326 | 117 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-static256/dde6af1/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,208、部分 117、未検証 0。追加対照は合格 1,204、部分 117、未検証 4。
+追加の 1 件は §23.1 D9。今回の判定変更はない。
+
+[部分 117 件](.local-work/p0/p1-static256/dde6af1/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,199・部分 115。[807 方向](.local-work/p0/p1-static256/dde6af1/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-static256/dde6af1/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-static256/dde6af1/audits.log)、
+[抽出した C コード](.local-work/p0/p1-static256/dde6af1/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-static256/dde6af1/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-static256/dde6af1/type256.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-static256/finish.sh)で照合後に展開コピー 704 ファイルと
+アーカイブ・パッケージ 9 点の計 404.1 MiB を削除した。
+[削除記録](.local-work/p0/p1-static256/dde6af1/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+追加 SQL は [コンテナを共用](.local-work/p0/p1-static256/batches214.py)した。SQL ごとにクラスターを初期化し、配布モジュールと入力を照合した。
+事前検査と試作の中間生成物 308.3 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。libpq の出力先は候補ディレクトリ内の `wire127.log`。
+各版 7,148 件を照合した。終了処理の前に
+[内部キー](.local-work/p0/p1-static256/storage71.sh)、[配布物](.local-work/p0/p1-static256/supplement69.sh)、
+[型比較](.local-work/p0/p1-static256/type119.sh)、[libpq](.local-work/p0/p1-static256/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-static256/client133.sh)、[単位 AVG](.local-work/p0/p1-static256/client135.sh)、[広い尺度](.local-work/p0/p1-static256/client139.sh)、[集約の中間値](.local-work/p0/p1-static256/client140.sh)、[極値と BOOL](.local-work/p0/p1-static256/client144.sh)、[論理式と診断](.local-work/p0/p1-static256/client147.sh)、[積と比較位置](.local-work/p0/p1-static256/client151.sh)、[単位極値](.local-work/p0/p1-static256/client154.sh)、[投影と変換](.local-work/p0/p1-static256/client157.sh)、[グループ集約](.local-work/p0/p1-static256/client159.sh)、[極値と比較相手](.local-work/p0/p1-static256/client164.sh)、[長さと単位極値](.local-work/p0/p1-static256/client169.sh)、[独立した算術式](.local-work/p0/p1-static256/client174.sh)、[極値を含む比較](.local-work/p0/p1-static256/client181.sh)、[積と集約](.local-work/p0/p1-static256/client186.sh)、[固定の加減算](.local-work/p0/p1-static256/client192.sh)、[格納尺度の上限](.local-work/p0/p1-static256/client197.sh)、[参照プロパティ](.local-work/p0/p1-static256/client201.sh)、[行数の検査](.local-work/p0/p1-static256/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-static256/count206.sh)、[参照の診断](.local-work/p0/p1-static256/client214.sh)、[分離水準](.local-work/p0/p1-static256/client218.sh)、[取引回復](.local-work/p0/p1-static256/client222.sh)、[接続の分離](.local-work/p0/p1-static256/client228.sh)、[参照と重複排除](.local-work/p0/p1-static256/client233.sh)、[要求引数の型族](.local-work/p0/p1-static256/client238.sh)、[要求引数の宣言](.local-work/p0/p1-static256/client245.sh)、[数値の極値と要求引数](.local-work/p0/p1-static256/client250.sh)、[閉じた部分式と尺度](.local-work/p0/p1-static256/client256.sh)、[補助監査](.local-work/p0/p1-static256/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `ef487f238064f165289608c3f83102599567a6e6773235cd216e20dbcdba36cd`
+- ソースアーカイブ `99667e1b870894322debdd82bb32022faef8e588ba30c0290a392635b8f7dd7c`
+- 実行入力 `d5a0d12168913334557ed3011d2eb35e444030a6931ac9f16d2e8b8a64a1b9eb`
+- 台帳入力 `8929f194852e906a3cf92079075b1ce7b60f8844e5439977f4ae4fc1172fd819`
+- [証拠一覧](.local-work/p0/p1-static256/evidence.sha256) `f30d0d3b2bbdcc189f40b7628f867b31bc741c5551412582efe4215d7e3eea06`
+
 <a id="p1-extreme250"></a>
 ## P1　数値リテラルの極値と直接投影の要求引数（2026-12-28 JST）
 
