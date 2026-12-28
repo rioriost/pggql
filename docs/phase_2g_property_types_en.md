@@ -33,9 +33,12 @@ arguments, domains and alternate SQL result types are not accepted.
 Unsigned integer tokens have a limit of 131,072 digits (`IL010`), counting
 leading zeros but not `_` separators or a radix prefix. Exceeding this spelling
 limit reports `42000` in `gql.request` and `54000` in direct SQL and `gql.flag`.
-Integer counts still have their own value ranges. Exact decimal literals outside
-the `numeric` precision or scale range report `22003`; requests include the
-standard status description even when the literal is in an unselected branch.
+Integer counts still have their own value ranges. If an exact decimal
+literal exceeds the supported `numeric` precision or scale, `gql.request`
+reports `42000` with the status description, even in an unselected branch
+(§21.2 SR18, IE005). Direct SQL and `gql.flag` retain `22003`.
+At runtime, converting an out-of-range string to an integer raises
+`22003` when the conversion is evaluated.
 
 For the regular ISO GQL `FLOAT` and unsuffixed scientific literals such
 as `.125E+1` and `1.E0`, pggql selects IEEE binary64 (ISO/IEC 39075:2024
@@ -43,9 +46,9 @@ as `.125E+1` and `1.E0`, pggql selects IEEE binary64 (ISO/IEC 39075:2024
 literals and integer counts accept all Unicode `Nd` digits (§21.4),
 including mixed scripts. `_` can separate digits, including in an exponent.
 Base-prefixed counts and hexadecimal escape digits remain ASCII-only.
-A literal larger in magnitude than the
-largest finite binary64 value raises `22003`, even if it would round to
-that value. Conversion rounds to nearest, ties to even (`IA004`–`IA006`), and
+An approximate literal whose magnitude exceeds the largest finite
+binary64 value violates §21.2 SR20 even if it would round to that value.
+A request reports `42000`. Direct SQL and the Flagger report `22003`. Conversion rounds to nearest, ties to even (`IA004`–`IA006`), and
 accepts subnormals. In requests and the Flagger this includes rounding a
 nonzero literal to signed zero. Direct SQL query and write entry points
 retain `22003` for that underflow.

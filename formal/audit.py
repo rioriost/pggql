@@ -375,7 +375,7 @@ GROUPS = {
     "StringUtf8Oracle": ("4.16.3.1 24.2", "External UTF-8 verifier applied only to the bounded non-ASCII prefix"),
     "positional10": ("4.16.5.2 21.2", "Checked decimal digits, base-ten fold, exact coefficient, positional split and fractional scale"),
     "DecimalMantissa.ratio": ("4.16.5.2 21.2", "Scientific input as a rational number of binary64 subnormal units, exponent supplied"),
-    "literalMagnitude": ("4.16.5.2 21.2", "Unsuffixed literal at a supplied grid. Strict upper bound and half-step tie to zero under IA004"),
+    "literalMagnitude": ("4.7.3 4.16.5.2 21.2", "Unsuffixed approximate literal in a request. Upper bound checked before rounding (42000) and half-step tie to zero under IA004"),
     "SignedMagnitude": ("20.21 21.2", "Unary signs preserving both IEEE zero encodings after rounding a literal"),
     "signed_divisor": ("20.21 21.2", "Dividing by a signed literal. Division by zero after underflow, arithmetic range checks excluding GA01"),
     "annotateParameter": ("22.1 20.4", "SR5 only. Rightmost preceding session assignment or dynamic parameter type under a supplied subtype test"),

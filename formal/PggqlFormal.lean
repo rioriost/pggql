@@ -18210,22 +18210,23 @@ theorem decimal_ratio_value (m : DecimalMantissa) (e : Int) :
   simp only [DecimalMantissa.ratio,Nat.pow_add,Nat.mul_assoc]
   exact ⟨Nat.mul_pos (Nat.pow_pos (by decide)) (Nat.pow_pos (by decide)),trivial⟩
 
-/-- Literal conversion (§21.2) has a different lower boundary from
-a strict assignment or a nonzero arithmetic result (§20.21). The upper
-boundary still tests the unrounded exact apparent value. -/
+/-- A request rejects a literal above the finite limit before rounding
+(§21.2 SR20, §4.7.3 L1.4(e)). At the lower boundary a literal can round
+to zero, unlike a nonzero arithmetic result (§20.21). -/
 def literalMagnitude (g : BinaryGrid) (n d : Nat) : Except String Nat :=
-  if g.top*d < n then .error "22003" else .ok (g.round n d)
+  if g.top*d < n then .error "42000" else .ok (g.round n d)
 
 theorem literal_range (g : BinaryGrid) (n d r : Nat) (hd : 0 < d) :
-    literalMagnitude g n d = .ok r ↔
-      n ≤ g.top*d ∧ r = g.round n d ∧ r ≤ g.top := by
+    (literalMagnitude g n d = .ok r ↔
+      n ≤ g.top*d ∧ r = g.round n d ∧ r ≤ g.top) ∧
+    (literalMagnitude g n d = .error "42000" ↔ g.top*d < n) := by
   have := (grid_upper g n d hd).1
   unfold literalMagnitude
   split <;> simp <;> grind
 
 theorem literal_zero_iff (g : BinaryGrid) (n d : Nat) (hd : 0 < d) :
     literalMagnitude g n d = .ok 0 ↔ 2*n ≤ d := by
-  rw [literal_range _ _ _ _ hd]
+  rw [(literal_range _ _ _ _ hd).1]
   by_cases lt : n < d
   · have ht : 0 < g.top :=
       Nat.mul_pos (Nat.sub_pos_of_lt (Nat.one_lt_two_pow (by omega))) (Nat.pow_pos (by decide))
@@ -18239,7 +18240,7 @@ theorem literal_zero_iff (g : BinaryGrid) (n d : Nat) (hd : 0 < d) :
 theorem literal_or_strict (g : BinaryGrid) (n d r : Nat) (hd : 0 < d)
     (ok : literalMagnitude g n d = .ok r) :
     g.checkedRound n d = some r ↔ n = 0 ∨ d ≤ n := by
-  obtain ⟨le,rfl,_⟩ := (literal_range _ _ _ _ hd).mp ok
+  obtain ⟨le,rfl,_⟩ := (literal_range _ _ _ _ hd).1.mp ok
   simp [checkedRound_iff _ _ _ _ hd,le]
 
 structure SignedMagnitude where

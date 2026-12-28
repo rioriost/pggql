@@ -197,16 +197,16 @@ client_session_status(const char *conninfo)
 							 "ELSE 1/0 END AS v') t(v double precision)");
 	raw = PQresultErrorField(result, PG_DIAG_SQLSTATE);
 	check(PQresultStatus(result) == PGRES_FATAL_ERROR && PQntuples(result) == 0 &&
-		  raw && strcmp(raw, "22003") == 0 &&
+		  raw && strcmp(raw, "42000") == 0 && pggql_client_request_exception(result, raw) &&
 		  PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY) &&
 		  strcmp(PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY), "GQL FLOAT literal is out of range") == 0 &&
 		  PQresultErrorField(result, PG_DIAG_MESSAGE_DETAIL) &&
 		  strcmp(PQresultErrorField(result, PG_DIAG_MESSAGE_DETAIL),
-				 "Status: error: data exception - numeric value out of range") == 0 &&
+				 "Status: error: syntax error or access rule violation") == 0 &&
 		  seen.eliminations == 1 && seen.completions == 3 &&
 		  PQtransactionStatus(first) == PQTRANS_IDLE, "literal validation did not precede evaluation");
 	PQclear(result);
-	expect_session_status(&session, "22003", "error: data exception - numeric value out of range");
+	expect_session_status(&session, "42000", "error: syntax error or access rule violation");
 
 	result = session_request(first, &session,
 							 "SELECT v FROM gql.request('RETURN CASE "

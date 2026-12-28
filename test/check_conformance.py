@@ -1697,6 +1697,11 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/when_arithmetic", rules[key].tests.split())
         for key in ("4.7.3:L1.4", "5.3.2.4:D4", "20.7:SR1", "20.21:SR3", "21.2:SR67", "23.1:42000"):
             self.assertIn("query_minimum/exists_numeric_inputs", rules[key].tests.split())
+        for key in ("4.7.3:L1.4", "21.2:SR18", "21.2:SR20", "23.1:42000", "23.1:22003"):
+            self.assertIn("query_semantics/literal_range_status", rules[key].tests.split(), key)
+            if key != "23.1:22003":
+                self.assertIn("query_semantics/numeric_literals", rules[key].tests.split(), key)
+            self.assertEqual(rules[key].verdict, "pass" if key in ("21.2:SR18", "21.2:SR20") else "partial", key)
         for key in ("16.17:SR5", "20.7:SR1", "20.21:SR1", "21.2:SR67"):
             self.assertIn("query_minimum/approximate_context", rules[key].tests.split())
         for key in ("20.21:GR1", "20.21:GR4", "20.21:GR6"):

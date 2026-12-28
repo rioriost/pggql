@@ -20,7 +20,8 @@ from check_sites import (alias_branch, alias_guard, case_guard, case_sources, ce
                          repeated_routes, session_guard, session_probe, site_form, slot_guard, slot_sources,
                          source_guard, source_probe, terminal_guard,
                          substitution_guard, syntax_parts, temporal_guard, temporal_probe, written_part)
-from check_sql import average_expectations, clock_expectations, exact_expectations, expected_result
+from check_sql import (average_expectations, clock_expectations, exact_expectations,
+                       expected_result, mantissa_expectations)
 
 
 class AuditTests(unittest.TestCase):
@@ -1046,6 +1047,15 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(cases["2001 2 2"][1], "('1001e-2'::numeric)::text")
         self.assertEqual(cases["-1 3 16383"][1], "'22003'")
         self.assertEqual(cases["0 3 16383"][1], "('0e-16383'::numeric)::text")
+
+    def test_literal_and_quotient_statuses(self):
+        cases = mantissa_expectations()
+        for minus, bits in (("false", "7fefffffffffffff"), ("true", "ffefffffffffffff")):
+            self.assertEqual(cases[f"mantissa raw 13 {minus}"][1], bits)
+            for i in (14, 15):
+                self.assertEqual(cases[f"mantissa raw {i} {minus}"][1], "42000")
+            self.assertEqual(cases[f"mantissa divide 1 {minus}"][1], "22012")
+            self.assertEqual(cases[f"mantissa divide 2 {minus}"][1], "22003")
 
     def test_direct_binary32_rounding(self):
         # These decimals collapse to one binary64 value but round to

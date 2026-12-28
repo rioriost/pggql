@@ -126,8 +126,10 @@ rules,scope,tests,reason
 21.2:SR30,required,query_minimum/quoted_literals,Escape defaults for quoted forms
 21.2:BNF661 21.2:SR58 21.2:GR9,excluded,,GV35 byte literal per Cor.1
 21.2:BNF662 21.2:BNF663 21.2:BNF664 21.2:BNF665 21.2:BNF667 21.2:BNF668 21.2:BNF669 21.2:BNF671 21.2:BNF672,required,query_minimum/values query_semantics/numeric_literals,Integers with underscores and scientific notation with exponent sign
-21.2:BNF673 21.2:BNF677 21.2:SR2 21.2:SR9 21.2:SR15 21.2:SR20 21.2:GR4,required,query_minimum/values query_semantics/numeric_literals,Integers with underscores and scientific notation with exponent sign
-21.2:SR18 21.2:SR19,required,query_minimum/values query_semantics/numeric_literals query_minimum/result_sites,Integers with underscores and scientific notation with exponent sign
+21.2:BNF673 21.2:BNF677 21.2:SR2 21.2:SR9 21.2:SR15 21.2:GR4,required,query_minimum/values query_semantics/numeric_literals,Integers with underscores and scientific notation with exponent sign
+21.2:SR20,required,query_minimum/values query_semantics/numeric_literals query_semantics/literal_range_status,Check the apparent magnitude against both finite endpoints before rounding and distinguish source errors from execution errors
+21.2:SR18,required,query_minimum/values query_semantics/numeric_literals query_minimum/result_sites query_semantics/literal_range_status,Check exact representability and declared scale with an excessive fractional scale as a GL04 control
+21.2:SR19,required,query_minimum/values query_semantics/numeric_literals query_minimum/result_sites,Integers with underscores and scientific notation with exponent sign
 21.2:GR5 21.2:GR6,required,query_minimum/values query_semantics/numeric_literals,Integers with underscores and scientific notation with exponent sign
 21.2:BNF670 21.2:GR2 21.2:GR3,required,query_semantics/numeric_literals,Decimal fractions in mantissas and positional integer counts
 21.2:SR14,required,query/integer_limit,IL010 counts digits independently of bytes and underscores

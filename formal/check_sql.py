@@ -779,7 +779,7 @@ def mantissa_expectations():
             signed = sign + token
             label = f"{i} {str(sign == '-').lower()}"
             if Fraction(token) > largest:
-                add("raw " + label, signed, "22003")
+                add("raw " + label, signed, "42000")
                 continue
             value = float(signed)
             add("raw " + label, signed, pack(">d", value).hex())

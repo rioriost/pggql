@@ -52,9 +52,9 @@ BEGIN
         BEGIN
             PERFORM FROM gql.request('RETURN ' || literal || ' AS v') AS t(v float8);
             RAISE EXCEPTION 'accepted an out-of-range literal';
-        EXCEPTION WHEN numeric_value_out_of_range THEN
+        EXCEPTION WHEN SQLSTATE '42000' THEN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-            ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
+            ASSERT detail = 'Status: error: syntax error or access rule violation', detail;
         END;
     END LOOP;
     -- IE005: the Flagger also rejects this nonconforming literal, but it
@@ -87,6 +87,111 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
     END;
 END $numeric_literals$;
+
+-- §§4.7.3 step 4(e) and 21.2 SR 18, 20. An unrepresentable literal
+-- violates a syntax rule even if its value would never be evaluated.
+DO $literal_range_status$
+DECLARE
+    t record;
+    q text;
+    route text;
+    detail text;
+    marker text;
+    rows_seen integer;
+    requests integer := 0;
+    controls integer := 0;
+    evaluated integer := 0;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH literal_range_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH literal_range_probe');
+    FOR t IN SELECT * FROM (VALUES
+        ('1e309','GQL FLOAT literal is out of range'),
+        ('-1e309','GQL FLOAT literal is out of range'),
+        ('1.'||repeat('0',16384),'GQL exact numeric literal is out of range')
+    ) literals(token,reason)
+    CROSS JOIN (VALUES
+        ('RETURN %s AS v',NULL,true),
+        ('RETURN CASE WHEN FALSE THEN %s ELSE 1e0 END AS v',NULL,true),
+        ('MATCH (:Absent) RETURN %s AS v',NULL,true),
+        ('RETURN %s AS v,',NULL,true),
+        ('RETURN EXISTS { RETURN %s AS v } AS v',NULL,true),
+        ('RETURN FALSE AND EXISTS { RETURN %s AS v, } AS x',NULL,false),
+        ('RETURN (%s AS v',NULL,false),
+        ('RETURN ,%s AS v','expected a GQL scalar expression',false),
+        ('RETURN %s AS v,$missing AS x',NULL,false),
+        ('RETURN $missing AS x,%s AS v','missing GQL parameter "missing"',false),
+        ('RETURN 1/0 AS x,%s AS v',NULL,false),
+        ('RETURN %s AS v,1/0 AS x',NULL,false)
+    ) forms(pattern,prior,compare_routes)
+    LOOP
+        q:=format(t.pattern,t.token);
+        BEGIN
+            PERFORM FROM gql.request(q) r(v float8);
+            RAISE EXCEPTION 'accepted invalid literal in %',t.pattern;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL,marker=PG_EXCEPTION_CONTEXT;
+            ASSERT detail='Status: error: syntax error or access rule violation',detail;
+            ASSERT split_part(marker,E'\n',1)='GQL request exception 42000',marker;
+            -- The first parser diagnostic distinguishes failures sharing 42000.
+            ASSERT SQLERRM=coalesce(t.prior,t.reason),t.pattern||': '||SQLERRM;
+            requests:=requests+1;
+        END;
+        IF t.compare_routes THEN
+            FOREACH route IN ARRAY ARRAY['query','flag','graph'] LOOP
+                BEGIN
+                    IF route='query' THEN PERFORM FROM gql.query(NULL,q) r(v float8);
+                    ELSIF route='flag' THEN PERFORM FROM gql.flag(q);
+                    ELSE PERFORM FROM gql.flag(q,'literal_range_probe'); END IF;
+                    RAISE EXCEPTION '% accepted an out-of-range literal in %',route,t.pattern;
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL,marker=PG_EXCEPTION_CONTEXT;
+                    ASSERT detail='' AND strpos(marker,'GQL request exception ')=0,route;
+                    controls:=controls+1;
+                END;
+            END LOOP;
+        END IF;
+    END LOOP;
+    ASSERT requests=36 AND controls=45;
+
+    -- The same token inside a string is data. CAST and arithmetic can
+    -- overflow only after syntax validation and only on a reached row.
+    FOR t IN SELECT * FROM (VALUES
+        ('CAST(''1e309'' AS INT)','integer'),('CAST(''2147483648'' AS INT)','integer'),
+        ('CAST(2147483648 AS INT)','integer'),('1e308 * 2e0','float8')
+    ) expressions(body,carrier) LOOP
+        q:=format('RETURN CASE WHEN FALSE THEN %s ELSE 1e0 END AS v',t.body);
+        ASSERT (SELECT v=1 FROM gql.request(q) r(v float8)),q;
+        q:=format('MATCH (:Absent) RETURN %s AS v',t.body);
+        EXECUTE format('SELECT v FROM gql.request($1) r(v %s)',t.carrier) USING q;
+        GET DIAGNOSTICS rows_seen=ROW_COUNT;
+        ASSERT rows_seen=0,q;
+        evaluated:=evaluated+2;
+        FOREACH q IN ARRAY ARRAY[format('RETURN %s AS v',t.body),
+                                format('RETURN EXISTS { RETURN %s AS v } AS v',t.body)] LOOP
+            BEGIN
+                EXECUTE format('SELECT v FROM gql.request($1) r(v %s)',
+                    CASE WHEN strpos(q,'EXISTS')>0 THEN 'boolean' ELSE t.carrier END) USING q;
+                RAISE EXCEPTION 'missed value overflow in %',q;
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL,marker=PG_EXCEPTION_CONTEXT;
+                ASSERT detail='Status: error: data exception - numeric value out of range',detail;
+                ASSERT split_part(marker,E'\n',1)='GQL request exception 22003',marker;
+                evaluated:=evaluated+1;
+            END;
+        END LOOP;
+        BEGIN
+            PERFORM FROM gql.request(format('RETURN %s AS v,',t.body)) r(v float8);
+            RAISE EXCEPTION 'accepted trailing comma after %',t.body;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: syntax error or access rule violation',detail;
+            ASSERT SQLERRM='expected a GQL scalar expression',SQLERRM;
+        END;
+        evaluated:=evaluated+1;
+    END LOOP;
+    ASSERT evaluated=20;
+    PERFORM gql.request('DROP GRAPH literal_range_probe SESSION CLOSE');
+END $literal_range_status$;
 
 -- §18.9 SR 32, 39, 44. The full-width preferred name of an inferred
 -- decimal must be usable without constructing the exclusive limit 10^131072.

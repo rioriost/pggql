@@ -1082,9 +1082,9 @@ BEGIN
         BEGIN
             PERFORM FROM gql.request(source) AS t(n double precision);
             RAISE EXCEPTION 'a request accepted an out-of-range FLOAT literal';
-        EXCEPTION WHEN numeric_value_out_of_range THEN
+        EXCEPTION WHEN SQLSTATE '42000' THEN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-            ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
+            ASSERT detail = 'Status: error: syntax error or access rule violation', detail;
         END;
     END LOOP;
     ASSERT (SELECT n::numeric = '1e-16383'::numeric AND scale(n::numeric) = 16383
@@ -1097,9 +1097,9 @@ BEGIN
         BEGIN
             PERFORM FROM gql.request(source) AS t(n numeric);
             RAISE EXCEPTION 'a request accepted an exact literal outside the numeric range';
-        EXCEPTION WHEN numeric_value_out_of_range THEN
+        EXCEPTION WHEN SQLSTATE '42000' THEN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-            ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
+            ASSERT detail = 'Status: error: syntax error or access rule violation', detail;
         END;
         BEGIN
             PERFORM FROM gql.query(NULL, source) AS t(n numeric);

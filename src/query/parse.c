@@ -248,7 +248,7 @@ parse_error(GqlParser *parser, int code, const char *message)
 		numeric_cast_error(code);
 	/* §4.7.3 step 4. These parser failures describe invalid source or
 	 * declarations. Keep SQL API diagnostics and explicit GQL conditions
-	 * (such as literal overflow) separate. */
+	 * separate. */
 	if (parser->request_syntax &&
 		(code == ERRCODE_SYNTAX_ERROR || code == ERRCODE_DUPLICATE_COLUMN ||
 		 code == ERRCODE_DUPLICATE_OBJECT || code == ERRCODE_UNDEFINED_OBJECT ||
@@ -3126,6 +3126,16 @@ comparison(GqlParser *parser)
 	return op;
 }
 
+/* §§4.7.3(4e), 21.2 SR 18 and 20. An unrepresentable literal
+ * violates a syntax rule. A string converted at runtime is data. */
+static pg_noreturn void
+numeric_literal_range_error(GqlParser *parser, const char *message)
+{
+	if (parser->request_syntax && !parser->flags && !parser->numeric_cast)
+		parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION, message);
+	parse_error(parser, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, message);
+}
+
 static GqlValue
 numeric_literal(GqlParser *parser, bool negative)
 {
@@ -3163,11 +3173,11 @@ numeric_literal(GqlParser *parser, bool negative)
 			result.float_value = float8in_internal(number, NULL, "double precision", number,
 												  (Node *) &escontext);
 			if (escontext.error_occurred)
-				parse_error(parser, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "GQL FLOAT literal is out of range");
+				numeric_literal_range_error(parser, "GQL FLOAT literal is out of range");
 		}
 		if (!isfinite(result.float_value) ||
 			gql_float_literal_exceeds_max(number, result.float_value))
-			parse_error(parser, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "GQL FLOAT literal is out of range");
+			numeric_literal_range_error(parser, "GQL FLOAT literal is out of range");
 		pfree(number);
 	}
 	else if (parser->token == TOKEN_NUMBER || parser->token == TOKEN_EXTENDED_INTEGER)
@@ -3223,7 +3233,7 @@ numeric_literal(GqlParser *parser, bool negative)
 			if (error == NULL)
 				elog(ERROR, "GQL numeric input failed without error details");
 			if (error->sqlerrcode == ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
-				parse_error(parser, error->sqlerrcode, "GQL exact numeric literal is out of range");
+				numeric_literal_range_error(parser, "GQL exact numeric literal is out of range");
 			if (parser->numeric_cast)
 				numeric_cast_error(error->sqlerrcode);
 			ReThrowError(error);

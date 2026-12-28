@@ -765,6 +765,14 @@ contexts, 84 checks of closed record operations, 76 checks of variable
 initialization and inline calls, 86 checks of correlated calls, 242 checks
 of numeric candidate selection and operand evaluation, and 26 integer
 storage checks.
+For approximate literals in a request, `literal_range` checks the
+unrounded magnitude against the finite upper bound (§21.2 SR20).
+Both signs of the first integer beyond the binary64 maximum and of
+`1e309` produce `42000` during request validation (§4.7.3 L1.4(e)).
+A quotient outside the arithmetic range still produces `22003`.
+A divisor rounded to zero produces `22012`. The exact mantissa model
+computes the coefficient and scale. It does not enforce the engine's
+exact literal limits (§21.2 SR18).
 The octet checks cover slicing and explicit casts, including 18 diagnostic
 sequences for casts. General descriptor propagation remains unverified. The dynamic
 dispatch proofs assume a complete static type table and a checked order

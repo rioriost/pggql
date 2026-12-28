@@ -3745,7 +3745,9 @@ example : positional10 [0,0,4,5,6] = 456 := by decide
 example : (DecimalMantissa.mk [0,1] [2,3,0]).exact true = ⟨-1230,3⟩ := by decide
 example : (SignedMagnitude.mk true 0).applySign true = ⟨false,0⟩ := by decide
 example : literalMagnitude binary32Grid 1 2 = .ok 0 := by rfl
-example : literalMagnitude binary32Grid 2 3 = .ok 1 := by rfl
+example : literalMagnitude binary32Grid 2 3 = .ok 1 ∧
+    literalMagnitude binary32Grid (binary32Grid.top + 1) 1 = .error "42000" := by
+  exact ⟨rfl, rfl⟩
 
 private def decimalSource (s : String) : List (Fin 10) :=
   s.toList.map fun c => ⟨(c.toNat - 48) % 10,Nat.mod_lt _ (by decide)⟩
