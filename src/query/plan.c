@@ -7036,6 +7036,7 @@ typedef enum
 static const GqlScalarExpr *comparison_declared_scalar(const GqlScalarExpr *expr, ScalarDeclarationUse use);
 
 static bool comparison_inference_source(const GqlScalarExpr *expr);
+static bool stored_scalar_property(const GqlScalarExpr *expr);
 
 /* §20.21 SR 1 a and ID063. A declared approximate operand fixes
  * the result of the arithmetic even if a written NULL has no known
@@ -7386,6 +7387,68 @@ gql_flag_numeric_type(const GqlScalarExpr *expr)
 	if (declared->kind == GQL_SCALAR_NULLIF && type->family == GQL_TYPED_DEC)
 		return gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, type->scale, true);
 	return type;
+}
+
+static bool
+bound_reference_property(const GqlScalarExpr *expr)
+{
+	return expr && expr->kind == GQL_SCALAR_PROPERTY && expr->left &&
+		expr->left->kind == GQL_SCALAR_LITERAL && expr->left->value.bound_parameter &&
+		expr->left->value.bound_reference && stored_scalar_property(expr);
+}
+
+/* §§20.9 SR 8 c), 20.21 SR 2 and 20.22 SR 4. A unit extremum,
+ * sign or ABS preserves its input declaration. In an explicit
+ * comparison, use a bound reference even without a named graph. */
+static GqlValueType *
+explicit_comparison_peer(const GqlScalarExpr *expr)
+{
+	const GqlScalarExpr *other;
+	GqlValueType *type;
+	bool		numeric = false;
+
+	check_stack_depth();
+	for (;;)
+	{
+		if (!expr || !expr->request_semantics || !comparison_inference_source(expr))
+			return NULL;
+		if (sign_or_abs(expr))
+		{
+			numeric = true;
+			expr = expr->left;
+		}
+		else if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->unit_extremum)
+		{
+			const GqlExpr *arg = expr->reference->operand;
+
+			expr = arg && arg->kind == GQL_EXPR_COMPOUND ? arg->compound : NULL;
+		}
+		else
+			break;
+	}
+	if (bound_reference_property(expr))
+		return numeric ? NULL : gql_scalar_property_type();
+	if (numeric && !scalar_is_open_value(expr))
+	{
+		const GqlScalarExpr *declared = comparison_declared_scalar(expr, NUMERIC_COMPARISON);
+
+		type = declared ? comparison_scalar_descriptor(declared) : NULL;
+		return known_scalar_result(type) && gql_is_numeric_family(type->family) ? type : NULL;
+	}
+	if (!ordinary_scalar_arithmetic(expr) || !expr->right || !scalar_is_open_value(expr))
+		return NULL;
+	if (bound_reference_property(expr->left))
+		other = expr->right;
+	else if (bound_reference_property(expr->right))
+		other = expr->left;
+	else
+		return NULL;
+	if (!bound_reference_property(other) && !comparison_declared_scalar(other, NUMERIC_COMPARISON))
+		return NULL;
+	/* §21.2 SR 67. A membership bound on a product is not a
+	 * fixed scale, even when the current property value is known. */
+	type = gql_open_arithmetic_type(expr);
+	return known_scalar_result(type) && numeric_alternatives(type) && !type->deferred_exact_scale ? type : NULL;
 }
 
 static GqlValueType *
@@ -8015,6 +8078,8 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 		 * still supply one. NULLIF's comparison is not its ELSE. */
 		type = untyped_nested_choice(peer) ? gql_null_static_type() :
 			comparison_context_type(bindings, peer);
+		if (!type && expr->kind == GQL_SCALAR_COMPARE && expr->left->kind != GQL_SCALAR_CASE_OPERAND)
+			type = explicit_comparison_peer(peer);
 		if (type)
 			literal->comparison_null_type = gql_type_variant(type, true);
 		return;
@@ -33313,13 +33378,18 @@ request_integer_literal_cast(const GqlScalarExpr *expr, const GqlScalarSource *s
 	/* Preserve the frame of a projected open property until the
 	 * explicit integer conversion, just as for a direct read. */
 	if (signed_target && expr->bounds.kind == GQL_BOUND_NONE &&
-		expr->request_semantics && expr->explicit_cast && expr->left &&
-		expr->left->kind == GQL_SCALAR_REFERENCE && expr->left->reference &&
-		expr->left->reference->kind == GQL_EXPR_SOURCE_COLUMN)
+		expr->request_semantics && expr->explicit_cast && expr->left)
 	{
-		const GqlExpr *origin = projection_origin(expr->left->reference);
+		if (expr->left->kind == GQL_SCALAR_REFERENCE && expr->left->reference &&
+			expr->left->reference->kind == GQL_EXPR_SOURCE_COLUMN)
+		{
+			const GqlExpr *origin = projection_origin(expr->left->reference);
 
-		use_open_source = origin->kind == GQL_EXPR_PROPERTY && origin->map_property;
+			use_open_source = (origin->kind == GQL_EXPR_PROPERTY && origin->map_property) ||
+				(origin->kind == GQL_EXPR_COMPOUND && bound_reference_property(origin->compound));
+		}
+		else
+			use_open_source = bound_reference_property(expr->left);
 	}
 
 	return expr->request_semantics && expr->explicit_cast && (signed_target || unsigned_target) &&

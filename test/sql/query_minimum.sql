@@ -4262,6 +4262,101 @@ BEGIN
     END LOOP;
     ASSERT ns=672;
 END $projected_integer_casts$;
+
+-- §§20.8, 20.9 SR 8 c) and 20.21 SR 2. Read through a dictionary
+-- reference before or after NEXT. The property tag survives until CAST.
+DO $reference_integer_casts$
+DECLARE
+    n gql.node_reference;
+    e gql.edge_reference;
+    args gql.parameter[];
+    src record;
+    item record;
+    base text;
+    op text;
+    stage int;
+    term text;
+    fallback text;
+    q text;
+    kind text;
+    carrier text;
+    flags text[];
+    want bigint[];
+    got bigint[];
+    err text;
+    total int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:RefInt {x:-2,s:''-23'',f:7e0,b:TRUE,bad:''x'',wide:9007199254740993})
+        -[:RefIntArc {x:5,s:''31'',f:1e0,b:FALSE,bad:''q'',wide:9007199254740993}]->(:RefIntEnd)');
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'RefInt'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='RefIntArc';
+    args := ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter];
+    FOR src IN SELECT * FROM (VALUES ('$n.',-2,-23,7),('$e.',5,31,1)) s(ref,x,sval,f) LOOP
+      FOREACH base IN ARRAY ARRAY['INT','INT64'] LOOP
+        fallback := 'CAST('||src.ref||'x AS '||base||')';
+        FOR item IN SELECT * FROM (VALUES
+            ('x',src.x,NULL),('s',src.sval,NULL),('f',src.f,NULL),('absent',NULL,NULL),
+            ('b',NULL,'22G03'),('bad',NULL,'22018'),
+            ('wide',9007199254740993,CASE WHEN base='INT' THEN '22003' END)
+        ) t(key,v,diagnostic) LOOP
+          term := 'CAST('||src.ref||item.key||' AS '||base||')';
+          FOREACH op IN ARRAY ARRAY['#','+(#)','-(#)','ABS(#)','MIN(#)','MAX(#)'] LOOP
+            -- For failing inputs, also check empty input and whether
+            -- CASE or COALESCE reaches the conversion inside MIN.
+            FOR stage IN 0..(CASE WHEN op='MIN(#)' AND item.diagnostic IS NOT NULL THEN 7 ELSE 2 END) LOOP
+              q := CASE WHEN stage=3 THEN 'MATCH (:Missing) ' ELSE '' END||'RETURN '||CASE stage
+                WHEN 1 THEN term||' AS a NEXT RETURN '||replace(op,'#','a')
+                WHEN 2 THEN src.ref||item.key||' AS a NEXT RETURN '||replace(op,'#','CAST(a AS '||base||')')
+                WHEN 4 THEN 'MIN(CASE WHEN TRUE THEN '||fallback||' ELSE '||term||' END)'
+                WHEN 5 THEN 'MIN(CASE WHEN FALSE THEN '||fallback||' ELSE '||term||' END)'
+                WHEN 6 THEN 'MIN(COALESCE('||fallback||','||term||'))'
+                WHEN 7 THEN 'MIN(COALESCE(CAST('||src.ref||'absent AS '||base||'),'||term||'))'
+                ELSE replace(op,'#',term)
+              END||' AS v';
+              kind := CASE WHEN stage>=4 THEN 'DECIMAL' WHEN base='INT' THEN 'INT32' ELSE 'INT64' END;
+              ASSERT pg_temp.numeric_site(q,kind,true,0,args),q;
+              flags := CASE base WHEN 'INT' THEN ARRAY['GA05'] ELSE ARRAY['GA05','GV12'] END;
+              IF stage>=4 THEN flags := flags||flags; END IF;
+              IF op='ABS(#)' THEN
+                  flags := CASE WHEN stage=1 THEN flags||ARRAY['GQ20','GF01'] ELSE ARRAY['GF01']||flags END;
+              ELSIF stage=1 THEN
+                  flags := flags||ARRAY['GQ20'];
+              END IF;
+              IF stage=2 THEN flags := ARRAY['GQ20']||flags; END IF;
+              ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags AND
+                     ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+              err := CASE WHEN stage NOT IN (3,4,6) THEN item.diagnostic END;
+              want := CASE WHEN stage=3 THEN NULL WHEN stage IN (4,6) THEN ARRAY[src.x::bigint]
+                           ELSE ARRAY[CASE op WHEN '-(#)' THEN -item.v WHEN 'ABS(#)' THEN abs(item.v)
+                                              ELSE item.v END] END;
+              carrier := CASE kind WHEN 'DECIMAL' THEN 'numeric' WHEN 'INT32' THEN 'integer' ELSE 'bigint' END;
+              BEGIN
+                EXECUTE format('SELECT array_agg(v::bigint) FROM gql.request($1,$2) r(v %s)',carrier)
+                    INTO got USING q,args;
+                ASSERT err IS NULL AND got IS NOT DISTINCT FROM want,q;
+              EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '22018' OR SQLSTATE '22003' THEN
+                ASSERT SQLSTATE IS NOT DISTINCT FROM err,q;
+              END;
+              total := total+1;
+            END LOOP;
+          END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT total=554,total;
+
+    -- A typed NULL owner also retains the target across projection.
+    args := ARRAY[ROW('n',gql.pack_null_parameter('gql.node_reference'))::gql.parameter,
+                  ROW('e',gql.pack_null_parameter('gql.edge_reference'))::gql.parameter];
+    FOREACH term IN ARRAY ARRAY['$n.x','$e.x'] LOOP
+        q := 'RETURN CAST('||term||' AS INT) AS v';
+        ASSERT pg_temp.numeric_site(q,'INT32',true,0,args),q;
+        ASSERT (SELECT array_agg(v) FROM gql.request(q,args) t(v integer))=ARRAY[NULL::integer],q;
+        q := 'RETURN '||term||' AS a NEXT RETURN MIN(CAST(a AS INT64)) AS v';
+        ASSERT pg_temp.numeric_site(q,'INT64',true,0,args),q;
+        ASSERT (SELECT array_agg(v) FROM gql.request(q,args) t(v bigint))=ARRAY[NULL::bigint],q;
+    END LOOP;
+END $reference_integer_casts$;
 ROLLBACK;
 DROP FUNCTION pg_temp.numeric_site(text,text,boolean,integer,gql.parameter[]);
 
@@ -8996,6 +9091,65 @@ BEGIN
 END $reference_signed_extrema$;
 DROP FUNCTION pg_temp.signed_extremum_limit(text,integer,gql.property_scalar,gql.parameter[],
     boolean,integer,integer,text);
+
+-- §§21.2 SR 67 and 22.13 SR 2. The declaration of a dictionary
+-- reference is independent of the current value and input cardinality.
+CREATE FUNCTION pg_temp.reference_peer(text,text,text,integer,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
+DO $reference_peer_context$
+DECLARE
+    n gql.node_reference;
+    e gql.edge_reference;
+    args gql.parameter[];
+    attr text;
+    item record;
+    prefix text;
+    predicate text;
+    q text;
+    flags text[];
+    got boolean[];
+    total int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'RefScale'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='RefScaleArc';
+    args := ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter,
+                  ROW('h',gql.pack_exact_scalar(round(1::numeric,16383)))::gql.parameter,
+                  ROW('p',gql.pack_exact_scalar(2.0000))::gql.parameter,
+                  ROW('z',gql.pack_null_parameter('numeric',4))::gql.parameter];
+    FOREACH attr IN ARRAY ARRAY['$n.x','$n.f','$n.absent','$e.x','$e.f','$e.absent'] LOOP
+      FOR item IN SELECT * FROM (VALUES
+          ('#','IV011'),('MAX(#)','IV011'),
+          ('#/2','DECIMAL(132072,1000) | FLOAT64'),
+          ('2/#','DECIMAL(132072,1000) | FLOAT64'),
+          ('#/#','DECIMAL(132072,1000) | FLOAT64'),
+          ('-MIN(#/2)','DECIMAL(132072,1000) | FLOAT64'),
+          ('+MAX($h+#)','DECIMAL(147455,16383) | FLOAT64'),
+          ('-(#-$h)','DECIMAL(147455,16383) | FLOAT64'),
+          ('#/2e0','FLOAT64'),
+          ('ABS(#/2)','DECIMAL(132072,1000) | FLOAT64'),
+          ('ABS(CAST(# AS INT))','INT32'),('MIN(CAST(# AS INT64))','INT64'),
+          -- A scale limit of 16387 cannot supply a fixed declaration.
+          ('#*$p','UNRESOLVED PRODUCT'),('$z*#','UNRESOLVED PRODUCT')
+      ) t(pattern,domain) LOOP
+        flags := CASE item.pattern WHEN 'ABS(#/2)' THEN ARRAY['GF01']
+            WHEN 'ABS(CAST(# AS INT))' THEN ARRAY['GF01','GA05']
+            WHEN 'MIN(CAST(# AS INT64))' THEN ARRAY['GA05','GV12'] ELSE ARRAY[]::text[] END;
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoRefScale) '] LOOP
+          FOREACH predicate IN ARRAY ARRAY['NULL = %s','%s = NULL','(NULL) <> %s','%s <> (NULL)'] LOOP
+            q := prefix||'RETURN '||format(predicate,replace(item.pattern,'#',attr))||' AS v';
+            ASSERT pg_temp.reference_peer('ctx25',q,item.domain,1,args),q;
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags AND
+                   ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+            SELECT array_agg(v) INTO got FROM gql.request(q,args) t(v boolean);
+            ASSERT got IS NOT DISTINCT FROM CASE WHEN prefix='' THEN ARRAY[NULL::boolean] END,q;
+            total := total+1;
+          END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT total=672,total;
+END $reference_peer_context$;
+DROP FUNCTION pg_temp.reference_peer(text,text,text,integer,gql.parameter[]);
 
 -- §20.7 SR 5 and §20.21 SR 1. A larger bound on either arm
 -- matters even when the selected value and its scale are unchanged.

@@ -1612,6 +1612,15 @@ class InventoryTests(unittest.TestCase):
         for key in ("4.16.5.1:D9", "20.21:SR2"):
             self.assertIn("query_minimum/reference_signed_scale_limits", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
+        for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.9:SR6", "20.9:SR8", "20.11:SR3", "20.21:SR2"):
+            self.assertIn("query_minimum/reference_integer_casts", rules[key].tests.split(), key)
+        for key in ("4.16.5.1:D9", "19.3:SR2", "19.3:GR2", "20.9:SR6", "20.9:SR8", "20.11:SR3",
+                    "20.21:SR1", "20.21:SR2", "21.2:SR67", "22.13:SR2"):
+            self.assertIn("query_minimum/reference_peer_context", rules[key].tests.split(), key)
+            verdict = "pass" if key in ("19.3:GR2", "20.11:SR3") else "partial"
+            self.assertEqual(rules[key].verdict, verdict, key)
+        for key in ("20.8:SR6", "20.22:SR4"):
+            self.assertEqual(rules[key].scope, "excluded", key)
         extrema = "query_minimum/reference_signed_extrema"
         for key in ("4.16.5.1:D9", "20.9:SR6", "20.9:SR8", "20.21:SR2"):
             self.assertIn(extrema, rules[key].tests.split(), key)

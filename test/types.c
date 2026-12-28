@@ -14404,6 +14404,11 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 		VERIFY((strcmp(expected, "UNKNOWN") == 0 || strcmp(expected, "BOOLEAN") == 0) && !type);
 		return true;
 	}
+	if (!strcmp(expected, "UNRESOLVED PRODUCT"))
+	{
+		VERIFY(scalar && untyped_null_literal(scalar) && !type);
+		return true;
+	}
 	if (!type)
 		return false;
 	VERIFY(type->nullable);
@@ -14412,6 +14417,9 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	{
 		VERIFY(type->family == GQL_TYPED_ANY && !type->open &&
 			   list_length(type->members) == list_length(domain->members));
+		/* Membership alone cannot distinguish a fixed scale from its bound. */
+		VERIFY(type->deferred_exact_scale == domain->deferred_exact_scale &&
+			   type->deferred_scale_limit == domain->deferred_scale_limit);
 		VERIFY(gql_type_precedence(type, domain) == 0);
 	}
 	else if (strcmp(expected, "STRING(12)") == 0)
