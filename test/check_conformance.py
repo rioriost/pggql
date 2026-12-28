@@ -2506,13 +2506,13 @@ class InventoryTests(unittest.TestCase):
             log += f"# All {len(names)} tests passed.\n"
         taps = list((iso.ROOT / "test/t").glob("*.pl"))
         log += "".join(f"test/t/{t.name} .. ok\n" for t in taps)
-        log += f"Files={len(taps)}, Tests=398,  3 wallclock secs\nResult: PASS\n"
+        log += f"Files={len(taps)}, Tests=399,  3 wallclock secs\nResult: PASS\n"
         self.assertIn("tap/004_session", iso.check_log(log, 18))
         self.assertIn("tap/006_isolation", iso.check_log(log, 18))
         self.assertIn("tap/007_enclosing", iso.check_log(log, 18))
         self.assertIn("tap/008_agents", iso.check_log(log, 18))
         for invalid in (log.replace("18.7", "19.0"), log + log,
-                        *(log.replace("Tests=398,", f"Tests={n},") for n in (397, 399, 396, 298, 297, 299, 250, 249, 248, 247, 239, 238, 231, 230,
+                        *(log.replace("Tests=399,", f"Tests={n},") for n in (398, 400, 397, 396, 298, 297, 299, 250, 249, 248, 247, 239, 238, 231, 230,
                             226, 225, 223, 222, 219, 209, 191, 196, 197, 206, 205, 185, 162, 251)),
                         log + "not ok 1\n",
                         log.replace("ok 2 - ", "ok 1 - ", 1), log + "ok 1 - bootstrap 20 ms\n",

@@ -11,6 +11,8 @@ SET pg_gql.legacy_select_grouping = off;
 
 -- §14.12 SR 27b, §14.10 SR 4c. The last projection determines the
 -- DISTINCT key. A computed sort key must not affect the result arity.
+-- Discard the fixture after the caught execution failures.
+BEGIN;
 DO $$
 DECLARE
     q text := ' FROM gr MATCH (n)';
@@ -574,5 +576,6 @@ BEGIN
 END;
 $$;
 
+ROLLBACK;
 DROP EXTENSION pg_gql;
 SELECT 'SELECT DISTINCT sort scope and typed projections checked';

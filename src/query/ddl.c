@@ -1830,6 +1830,8 @@ execute_graph_type_ddl(const GqlGraphDdl *ddl, const char *source, const char *q
 		if (HeapTupleIsValid(replaced))
 		{
 			ReleaseSysCache(replaced);
+			if (request)
+				gql_begin_catalog_execution();
 			if (SPI_execute(psprintf("DROP DOMAIN %s RESTRICT", qualified), false, 0) != SPI_OK_UTILITY)
 				elog(ERROR, "could not drop the replaced GQL graph type");
 		}
@@ -1851,6 +1853,8 @@ execute_graph_type_ddl(const GqlGraphDdl *ddl, const char *source, const char *q
 		ReleaseSysCache(tuple);
 		sql = psprintf("DROP DOMAIN %s RESTRICT", qualified);
 	}
+	if (request)
+		gql_begin_catalog_execution();
 	if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
 		elog(ERROR, "could not execute named GQL graph type DDL");
 	/* A SQL event trigger can run managed graph DDL under the same name lock. */
@@ -2663,6 +2667,8 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 		else if (ddl->kind == GQL_CREATE_GRAPH_LIKE)
 			definition = load_graph_declaration(ddl->like_graph, &source, false);
 
+		if (request)
+			gql_begin_catalog_execution();
 		if (OidIsValid(graph_to_drop) &&
 			drop_graph_storage(graph, graph_to_drop, argtype, name, request) &&
 			ddl->kind != GQL_DROP_GRAPH)
@@ -2776,6 +2782,8 @@ pg_gql_execute_ddl(PG_FUNCTION_ARGS)
 	if (request && (XactReadOnly || sequence))
 		sites = annotate_catalog_request_names(statements,
 											   XactReadOnly || gql_is_open_graph_ddl_sequence(statements));
+	if (request && XactReadOnly)
+		gql_begin_catalog_execution();
 	if (XactReadOnly)
 		ereport(ERROR,
 				(errcode(GQL_STATUS_READ_ONLY_TRANSACTION),

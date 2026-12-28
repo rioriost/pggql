@@ -9,6 +9,8 @@ CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
 SET TIME ZONE 'UTC';
 
+-- Discard the fixture after the caught execution failures.
+BEGIN;
 DO $$
 BEGIN
     PERFORM gql.request('CREATE GRAPH gr ANY');
@@ -204,5 +206,6 @@ BEGIN
     ASSERT (SELECT count(*)=1 FROM gr.edges);
     PERFORM gql.request('DROP GRAPH gr');
 END $$;
+ROLLBACK;
 DROP EXTENSION pg_gql;
 SELECT 'typed paths and nested assignments checked';

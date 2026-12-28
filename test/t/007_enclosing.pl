@@ -120,7 +120,7 @@ sub exercise
         SELECT pg_current_xact_id() = :'xid'::xid8;
         $view
     } : '';
-    my $finish = $recover || $action eq 'PREPARE' ? "PREPARE TRANSACTION '$gid'" : 'COMMIT';
+    my $finish = $action eq 'PREPARE' ? "PREPARE TRANSACTION '$gid'" : 'COMMIT';
     # Capture the failing statement and recovery in one exchange. Background
     # psql retains stderr from a failed query until the connection closes.
     my ($trace, $failed) = $reader->query(qq{
@@ -135,42 +135,41 @@ sub exercise
         \\echo :SQLSTATE
         \\set ON_ERROR_STOP on
         $resume
+        \\set ON_ERROR_STOP off
         \\set QUIET off
         $finish;
+        \\if :ERROR
+            \\echo :SQLSTATE :LAST_ERROR_MESSAGE
+        \\endif
         \\set QUIET on
+        \\set ON_ERROR_STOP on
         SELECT v, pg_current_xact_id_if_assigned() IS NULL
         FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
     });
     $reader->quit;
     my $caught = $form eq 'catch';
-    is(!!$failed, !$caught, 'only the handler absorbs the error');
+    ok($failed, 'the request or transaction end returns an error');
     my @lines = split /\n/, $trace;
     my @expected = $caught ? ('00000', 'alive', '00000') : ("$state $message", '25P02');
     is_deeply([splice @lines, 0, scalar @expected], \@expected, 'request diagnostic and host state');
     is_deeply([splice @lines, 0, 2], ['t', $kept], 'outer XID and only the surviving writes')
         if $recover;
-    is_deeply(\@lines, [$recover ? 'PREPARE TRANSACTION' : 'ROLLBACK', 't|t'],
-              'actual command tag and a fresh request');
+    is(shift @lines, '40000 cannot commit after a failed GQL procedure',
+       'recovery cannot publish or prepare the enclosing transaction') if $recover;
+    is_deeply(\@lines, [$recover ? () : 'ROLLBACK', 't|t'],
+              'transaction end and a fresh request');
 
     my $branch = qq{
         SELECT count(*), count(*) FILTER (WHERE transaction::text = '$xid')
         FROM pg_prepared_xacts WHERE gid = '$gid';
     };
     is($node->safe_psql('postgres', $branch . $view),
-       ($recover ? '1|1' : '0|0') . "\n$empty", 'branch identity and unpublished writes');
-    if ($recover)
-    {
-        is($node->safe_psql('postgres', qq{
-            SELECT pg_backend_pid() <> $pid;
-            $action PREPARED '$gid';
-        }), 't', 'independent coordinator');
-    }
-    my $published = $recover && $action eq 'COMMIT' ? $kept : $empty;
+       "0|0\n$empty", 'branch identity and unpublished writes');
     is($node->safe_psql('postgres', qq{
         $branch
         $view
         SELECT '$victim._graph'::regclass::oid = $new_oid;
-    }), "0|0\n$published\nt", 'final SQL rows, catalog and peer replacement');
+    }), "0|0\n$empty\nt", 'final SQL rows, catalog and peer replacement');
 }
 
 for my $level ('READ UNCOMMITTED', 'READ COMMITTED', 'REPEATABLE READ', 'SERIALIZABLE')
@@ -182,7 +181,7 @@ for my $level ('READ UNCOMMITTED', 'READ COMMITTED', 'REPEATABLE READ', 'SERIALI
         for my $form ('savepoint', 'catch', 'abandon', 'rethrow')
         {
             my $recover = $form eq 'savepoint' || $form eq 'catch';
-            for my $action ($recover ? ('COMMIT', 'ROLLBACK') : ('PREPARE', 'COMMIT'))
+            for my $action ('PREPARE', 'COMMIT')
             {
                 subtest "$level $state $form $action" => sub {
                     plan tests => 8 + ($form eq 'savepoint' || $form eq 'abandon' ? 1 : 0)

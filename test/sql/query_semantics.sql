@@ -90,6 +90,7 @@ END $numeric_literals$;
 
 -- §§4.7.3 step 4(e) and 21.2 SR 18, 20. An unrepresentable literal
 -- violates a syntax rule even if its value would never be evaluated.
+BEGIN;
 DO $literal_range_status$
 DECLARE
     t record;
@@ -192,6 +193,7 @@ BEGIN
     ASSERT evaluated=20;
     PERFORM gql.request('DROP GRAPH literal_range_probe SESSION CLOSE');
 END $literal_range_status$;
+ROLLBACK;
 
 -- §18.9 SR 32, 39, 44. The full-width preferred name of an inferred
 -- decimal must be usable without constructing the exclusive limit 10^131072.

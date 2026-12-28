@@ -10,6 +10,8 @@ SET search_path = pg_catalog, gql;
 SET pg_gql.legacy_select_grouping = off;
 SET TIME ZONE 'America/Los_Angeles';
 
+-- Discard the fixture after the caught execution failures.
+BEGIN;
 DO $$
 DECLARE
     q text;
@@ -232,5 +234,6 @@ BEGIN
     PERFORM gql.request('DROP GRAPH gr');
 END $$;
 
+ROLLBACK;
 DROP EXTENSION pg_gql;
 SELECT 'scoped typed paths and temporal displacements checked';

@@ -303,7 +303,8 @@ subtest 'Concurrent catalog publication' => sub {
                 }), "$label reader actually waits for the writer's name lock");
                 $writer->query_safe("$finish;");
                 my $status = $reader->query_safe('');
-                $reader->query_safe('COMMIT;');
+                # A stale catalog snapshot requires a transaction retry.
+                $reader->query_safe($status =~ /^40001 / ? 'ROLLBACK;' : 'COMMIT;');
                 my $expected = 'ok';
                 my $owner = $kind eq 'drop' ? 'absent' : 'reader';
                 if ($finish eq 'COMMIT' && $kind eq 'new')

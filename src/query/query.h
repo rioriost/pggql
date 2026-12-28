@@ -2361,6 +2361,7 @@ extern bool gql_is_open_graph_ddl_sequence(const List *statements);
 extern bool gql_request_starts_graph_ddl(const char *source);
 extern GqlCatalogRequest gql_parse_catalog_request(const char *source, const GqlRootInput *root);
 extern bool gql_claim_catalog_request(void);
+extern void gql_begin_catalog_execution(void);
 extern bool gql_record_request_warning(int sqlstate);
 extern int gql_status_count(void);
 extern const char *gql_status_description(int status);

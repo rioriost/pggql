@@ -10,6 +10,15 @@ SET search_path = pg_catalog, gql;
 
 -- §14.12 SR 11–16, 19, 21 and 27b. With no grouping list in the
 -- synthesized RETURN, §14.11 GR 3b evaluates a unit table for each row.
+-- Keep the graph across the two transaction-local setting checks.
+DO $$
+BEGIN
+    PERFORM gql.request('CREATE GRAPH gr ANY');
+    PERFORM gql.request('USE gr INSERT (:S {i:1})-[:R {x:1}]->(:M {i:2})-[:R {x:2}]->(:T {i:3})');
+    PERFORM gql.request('USE gr MATCH (a:S),(b:T) INSERT (a)-[:R {x:9}]->(b)');
+END $$;
+
+BEGIN;
 DO $$
 DECLARE
     q text := ' FROM gr MATCH (n)';
@@ -21,10 +30,6 @@ DECLARE
     implicit_flag text := 'PGGQL_SELECT_IMPLICIT_GROUPING';
     empty_flag text := 'PGGQL_SELECT_EMPTY_GROUPING';
 BEGIN
-    PERFORM gql.request('CREATE GRAPH gr ANY');
-    PERFORM gql.request('USE gr INSERT (:S {i:1})-[:R {x:1}]->(:M {i:2})-[:R {x:2}]->(:T {i:3})');
-    PERFORM gql.request('USE gr MATCH (a:S),(b:T) INSERT (a)-[:R {x:9}]->(b)');
-
     -- A fresh installation or an upgrade from 1.0.0 must preserve totals
     -- without requiring a SET in each client, including the empty result.
     ASSERT current_setting('pg_gql.legacy_select_grouping') = 'on';
@@ -197,6 +202,7 @@ BEGIN
     ASSERT ARRAY(SELECT v FROM gql.request('SELECT COUNT(*) AS v' || q) AS t(v bigint))
         = ARRAY[1,1,1]::bigint[];
 END $$;
+ROLLBACK;
 
 -- Both transaction-local changes and a session RESET restore the default.
 DO $$

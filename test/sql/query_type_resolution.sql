@@ -7764,6 +7764,7 @@ END $bound_casts$;
 
 -- §20.8 GR 4 h) ii). A character value takes the unsigned literal
 -- syntax, including an optional exponent sign and radix prefixes.
+BEGIN;
 DO $unsigned_character_cast$
 DECLARE
     item record;
@@ -7820,9 +7821,11 @@ BEGIN
         END;
     END LOOP;
 END $unsigned_character_cast$;
+ROLLBACK;
 
 -- §20.8 GR 4 g) ii). The NUMERIC carrier still has a signed
 -- binary width. Apply it after reading and rounding the character literal.
+BEGIN;
 DO $wide_signed_text_cast$
 DECLARE
     item record;
@@ -7860,6 +7863,7 @@ BEGIN
         END;
     END LOOP;
 END $wide_signed_text_cast$;
+ROLLBACK;
 
 -- §20.9 GR 3 and 7. Generate expected endpoint strings independently of
 -- numeric division (whose PostgreSQL display scale is much narrower).
@@ -8175,7 +8179,8 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH type_resolution');
     PERFORM gql.drop_graph('fixed_count_publication');
 END $fixed_count_publication$;
-COMMIT;
+-- A caught procedure failure precludes commit of this fixture.
+ROLLBACK;
 
 -- §20.9 minimum RETURN uses one unit table per input row.
 DO $reference_units$
@@ -8259,6 +8264,7 @@ END $property_presence$;
 -- §§19.11–12. Scan all arguments before deciding the result of a pair.
 CREATE FUNCTION pg_temp.element_site(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
+BEGIN;
 DO $element_relations$
 DECLARE
     q text;
@@ -8362,6 +8368,7 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH type_resolution');
     PERFORM gql.request('DROP GRAPH relation_probe');
 END $element_relations$;
+ROLLBACK;
 
 -- Separate optional GQ15, GQ20 and GE01 from the minimum unit case.
 DO $reference_extrema$
@@ -9303,6 +9310,12 @@ BEGIN
 END $wide_exact_division$;
 
 -- A RETURN aggregate is evaluated on one row for each matched binding.
+-- Commit the shared fixture before testing failing requests.
+DO $wide_exact_unit_count_setup$
+BEGIN
+    PERFORM gql.request('INSERT (:WideCountOne),(:WideCountMany),(:WideCountMany)');
+END $wide_exact_unit_count_setup$;
+
 DO $wide_exact_unit_count$
 DECLARE
     p text;
@@ -9312,7 +9325,6 @@ DECLARE
     item record;
     quantifier text;
 BEGIN
-    PERFORM gql.request('INSERT (:WideCountOne),(:WideCountMany),(:WideCountMany)');
     FOR factors IN 16..17 LOOP
         p := '((1/3)'||repeat('*(1/3)',factors-1)||')';
         FOR item IN SELECT * FROM (VALUES

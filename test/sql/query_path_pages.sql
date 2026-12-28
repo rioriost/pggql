@@ -8,6 +8,8 @@ SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
 
+-- Discard the fixture after the caught execution failures.
+BEGIN;
 DO $$
 BEGIN
     PERFORM gql.request('CREATE GRAPH gr ANY');
@@ -402,5 +404,6 @@ BEGIN
     PERFORM gql.request('DROP GRAPH result_paths');
 END $quantified_results$;
 
+ROLLBACK;
 DROP EXTENSION pg_gql;
 SELECT 'correlated paths and intermediate MATCH pages checked';

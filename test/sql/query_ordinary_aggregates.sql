@@ -175,6 +175,7 @@ END $$;
 
 -- A mandatory ungrouped SUM acts on each input row's unit table.
 -- Its exact comparison need not materialize the wide operand as SQL numeric.
+BEGIN;
 DO $wide_unit_sum$
 DECLARE
     product constant text := '((1/3)' || repeat('*(1/3)',16) || ')';
@@ -225,7 +226,9 @@ BEGIN
     END;
     PERFORM gql.request('DROP GRAPH unit_sum');
 END $wide_unit_sum$;
+ROLLBACK;
 
+BEGIN;
 DO $wide_unit_sum_division$
 DECLARE
     product constant text := '((1/3)' || repeat('*(1/3)',16) || ')';
@@ -278,7 +281,9 @@ BEGIN
     END;
     PERFORM gql.request('DROP GRAPH unit_sum_division');
 END $wide_unit_sum_division$;
+ROLLBACK;
 
+BEGIN;
 DO $wide_unit_sum_difference$
 DECLARE
     p constant text := '((1/3)' || repeat('*(1/3)',16) || ')';
@@ -322,8 +327,10 @@ BEGIN
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH unit_sum_difference');
 END $wide_unit_sum_difference$;
+ROLLBACK;
 
 -- Unit SUM keeps the wide input private until the final Boolean comparison.
+BEGIN;
 DO $wide_unit_sum_addition_control$
 DECLARE
     p text;
@@ -400,7 +407,9 @@ BEGIN
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH unit_sum_addition');
 END $wide_unit_sum_addition$;
+ROLLBACK;
 
+BEGIN;
 DO $wide_unit_sum_multiplication$
 DECLARE
     p text;
@@ -489,7 +498,9 @@ BEGIN
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH unit_sum_multiplication');
 END $wide_unit_sum_multiplication$;
+ROLLBACK;
 
+BEGIN;
 DO $wide_unit_sum_choice$
 DECLARE
     p text;
@@ -574,6 +585,7 @@ BEGIN
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH unit_sum_choice');
 END $wide_unit_sum_choice$;
+ROLLBACK;
 
 DROP EXTENSION pg_gql;
 SELECT 'ordinary aggregate scope, horizontal groups and legacy subexpressions checked';

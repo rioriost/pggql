@@ -23,6 +23,7 @@ END $$;
 
 -- GG02 / GD01. Closed JSONB declarations are store destinations. The
 -- native GG01 property domain and SQL CHECK constraints are separate.
+BEGIN;
 DO $closed_numeric_writes$
 DECLARE
     q text;
@@ -125,10 +126,12 @@ BEGIN
     PERFORM gql.request('SESSION CLOSE');
     PERFORM gql.request('DROP GRAPH prices');
 END $closed_numeric_writes$;
+ROLLBACK;
 
 -- Reload the stored declaration for named and copied shapes. Strict
 -- store bounds are checked against the unrounded decimal, not the
 -- nearest finite endpoint. SQL loading retains the existing CHECK API.
+BEGIN;
 DO $closed_store_bounds$
 DECLARE
     min32 numeric := power(5::numeric,149)*1e-149::numeric;
@@ -169,6 +172,7 @@ BEGIN
     END;
     PERFORM gql.request('DROP GRAPH copied_prices DROP GRAPH named_prices DROP GRAPH TYPE price_type');
 END $closed_store_bounds$;
+ROLLBACK;
 
 -- §20.9. Force one group containing both rows. Ordering of the list is
 -- immaterial. Testing LIST<A|B> is different from testing LIST<A>|LIST<B>.
@@ -224,6 +228,7 @@ BEGIN
 END $$;
 
 -- §22.10. Static rejection also applies before matching zero rows.
+BEGIN;
 DO $$
 DECLARE
     q text;
@@ -288,6 +293,7 @@ BEGIN
     PERFORM gql.request('USE flow_old INSERT (:Z {v:COALESCE(1,FALSE,2.00)})');
     ASSERT (SELECT properties->>'v'='1' FROM flow_old.nodes WHERE labels=ARRAY['Z']);
 END $$;
+ROLLBACK;
 
 -- §4.13. Test the actual referent, not just its base type or graph declaration.
 DO $reference_shapes$
@@ -460,6 +466,7 @@ BEGIN
 END $projected_references$;
 
 -- Read an edge through its SQL reference, change direction, and retest.
+BEGIN;
 DO $edge_shapes$
 DECLARE
     args gql.parameter[];
@@ -532,6 +539,7 @@ BEGIN
     ASSERT (SELECT v FROM gql.query('flow_closed','MATCH (n:Person) RETURN
         n IS TYPED NODE LABEL Person {i INT, s STRING} AS v') AS t(v boolean));
 END $edge_shapes$;
+ROLLBACK;
 
 -- Keep the selected temporal family across a NEXT binding table.
 DO $selection$

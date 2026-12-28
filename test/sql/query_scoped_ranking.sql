@@ -406,6 +406,7 @@ BEGIN
 END $$;
 -- §§9.2, 16.3 and 22.4. Qualify a path in the incoming occurrence
 -- before selecting its rank. The long route wins only at cutoff 2.
+BEGIN;
 DO $incoming_path_rank$
 DECLARE
     vertex gql.graphid[] := ARRAY[]::gql.graphid[];
@@ -816,6 +817,7 @@ BEGIN
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH incoming_rank');
 END $incoming_path_diagnostics$;
+ROLLBACK;
 SET client_min_messages = error;
 \set VERBOSITY default
 

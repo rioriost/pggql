@@ -1505,14 +1505,19 @@ END $table_identity$;
 CREATE FUNCTION pg_temp.check_child_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_child_sites' LANGUAGE C;
 
+-- Commit the shared fixture before testing failing requests.
+DO $child_sites_setup$
+BEGIN
+    PERFORM gql.request('CREATE GRAPH ctx25 ANY');
+    PERFORM gql.request('SESSION SET GRAPH ctx25');
+    PERFORM gql.request('INSERT (:N {v:1}),(:N {v:2})');
+END $child_sites_setup$;
+
 DO $child_sites$
 DECLARE
     q text;
     detail text;
 BEGIN
-    PERFORM gql.request('CREATE GRAPH ctx25 ANY');
-    PERFORM gql.request('SESSION SET GRAPH ctx25');
-    PERFORM gql.request('INSERT (:N {v:1}),(:N {v:2})');
     ASSERT pg_temp.check_child_sites();
     FOREACH q IN ARRAY ARRAY[
         'MATCH (n:N) RETURN EXISTS { MATCH (n) RETURN TRUE AS n } AS v',
@@ -13962,6 +13967,7 @@ END $linear_sites$;
 -- §19.4 GR 1. A child with a successful witness must still finish
 -- its predicates. Exercise both possible failing values so the
 -- test does not depend on the physical scan order of the two nodes.
+BEGIN;
 DO $existential_completion$
 DECLARE
     q text;
@@ -14028,6 +14034,7 @@ BEGIN
         ASSERT (SELECT b FROM gql.request(q) t(b boolean)),q;
     END LOOP;
 END $existential_completion$;
+ROLLBACK;
 
 -- §4.7.6. A caught error in an inner execution must leave no current
 -- dispatch in the next request. Exercise inline and outlined children.
@@ -14636,6 +14643,7 @@ ROLLBACK;
 -- §§14.11 GR 3–4 and 19.4 GR 1. Complete the projected rows before
 -- DISTINCT compares their values, even when EXISTS needs only cardinality.
 \echo projections complete before a DISTINCT comparison failure
+BEGIN;
 DO $distinct_projection_completion$
 DECLARE
     q text;
@@ -14671,6 +14679,7 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH ctx25');
     PERFORM gql.request('DROP GRAPH distinct_completion');
 END $distinct_projection_completion$;
+ROLLBACK;
 
 -- §§14.10 GR1 and 14.11 GR3. RETURN completes before a terminal
 -- key is compared. GA04 and computed GQ14 keys are diagnostic controls.

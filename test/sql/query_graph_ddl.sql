@@ -417,6 +417,7 @@ DROP TABLE directory_evidence;
 
 -- §4.3.1, §4.3.5 and §4.4.4. Reservations and endpoints belong to one
 -- graph. Neither graph names nor local element numbers are identities.
+BEGIN;
 DO $open_identity$
 DECLARE
     old_node gql.node_reference;
@@ -530,6 +531,7 @@ BEGIN
     END LOOP;
     PERFORM gql.request('DROP GRAPH open_ids DROP GRAPH open_peer DROP GRAPH open_clone SESSION CLOSE');
 END $open_identity$;
+ROLLBACK;
 
 -- §4.3.3. A mapped open graph has its own descriptor and identity.
 -- Replacing it does not change an independent graph's live references.
@@ -2162,7 +2164,8 @@ BEGIN
         ASSERT detail = 'Status: error: syntax error or access rule violation', detail;
     END;
 END $$;
-COMMIT;
+-- A caught procedure failure precludes commit of this fixture.
+ROLLBACK;
 DO $$ BEGIN PERFORM gql.request('DROP GRAPH ddl_read_only_existing'); END $$;
 SELECT gql.execute_ddl('DROP GRAPH TYPE ddl_read_only_type') \gset
 
@@ -4611,6 +4614,7 @@ END $$;
 ROLLBACK;
 \set VERBOSITY sqlstate
 CREATE ROLE gql_typed_reader;
+BEGIN;
 DO $$
 DECLARE
     g constant text := 'typed_open';
@@ -8777,6 +8781,7 @@ BEGIN
     PERFORM gql.execute_ddl('DROP GRAPH typed_open DROP GRAPH legacy_closed DROP GRAPH legacy_sql');
     REVOKE USAGE ON SCHEMA gql FROM gql_typed_reader;
 END $$;
+ROLLBACK;
 DROP FUNCTION pg_temp.check_child_match_flags(text,integer,integer,text);
 DO $$
 DECLARE

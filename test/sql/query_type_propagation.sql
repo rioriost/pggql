@@ -1195,6 +1195,7 @@ END $$;
 
 -- §13.3. One statement swaps two properties, writes a different type
 -- to an edge and changes labels. RETURN must see the final images.
+BEGIN;
 DO $$
 DECLARE
     image record;
@@ -1263,6 +1264,7 @@ BEGIN
     ASSERT (SELECT count(*)=2 AND bool_and(gql._property_map_cardinality(properties)=0)
         FROM prop_map.nodes WHERE labels && ARRAY['S','M']);
 END $$;
+ROLLBACK;
 
 DO $$
 BEGIN
@@ -1313,6 +1315,7 @@ DROP FUNCTION pg_temp.continued_numeric_descriptor(text,text,boolean);
 
 -- A wide, non-compacted CASE compiles its node-parameter property and
 -- Boolean consumer together. No named MATCH heading is needed.
+BEGIN;
 DO $compiled_boolean_membership$
 DECLARE
     item record;
@@ -1382,6 +1385,7 @@ BEGIN
     PERFORM gql.request('SESSION CLOSE');
     PERFORM gql.request('DROP GRAPH compiled_bool');
 END $compiled_boolean_membership$;
+ROLLBACK;
 
 DROP EXTENSION pg_gql;
 SELECT 'type propagation checked';

@@ -210,16 +210,18 @@ my ($sp_rc, $sp_out, $sp_err) = $node->psql('postgres', $owner . q{
            to_regnamespace('sp_lost') IS NULL, to_regnamespace('sp_keep') IS NOT NULL;
     SELECT gql.request('CREATE GRAPH sp_recovered ANY');
     RELEASE SAVEPOINT enclosing;
+    \set ON_ERROR_STOP off
     COMMIT;
+    \echo :SQLSTATE
+    \set ON_ERROR_STOP on
     SELECT pg_backend_pid() = :pid, v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
 });
-is_deeply([$sp_rc, $sp_out], [0, "t|t\n22012\n25P02\nt|t|t|t\nt|t"],
-    'savepoint recovery cancels released inner changes and preserves the outer XID') or diag $sp_err;
+is_deeply([$sp_rc, $sp_out], [0, "t|t\n22012\n25P02\nt|t|t|t\n40000\nt|t"],
+    'savepoint recovery preserves the outer XID but cannot commit a failed GQL transaction') or diag $sp_err;
 is($node->safe_psql('postgres', $owner . q{
     SELECT to_regnamespace('sp_lost') IS NULL,
-           to_regnamespace('sp_recovered') IS NOT NULL, to_regnamespace('sp_keep') IS NOT NULL;
-    SELECT gql.request('DROP GRAPH sp_keep DROP GRAPH sp_recovered');
-}), 't|t|t', 'a fresh backend sees exactly the surviving effects after commit');
+           to_regnamespace('sp_recovered') IS NULL, to_regnamespace('sp_keep') IS NULL;
+}), 't|t|t', 'a fresh backend sees no effects before or after the recovered error');
 
 # §4.6.4 and §8.4 GR 1(b). The surrounding SQL COMMIT runs after the
 # GQL request has succeeded. Observe the host's own diagnostics here.
@@ -986,6 +988,127 @@ is_deeply([$end_rc, @end_events],
         now|00000|t|t prepare|25000|t|f release|25000|t|f)],
     'explicit transaction termination blocks deferred requests and resets on the next transaction')
     or diag($end_err);
+
+# §4.6.2 D5. Distinguish procedure execution from determination,
+# host-side failure, and successful requests with warnings.
+my ($vote_rc, $vote_out, $vote_err) = $node->psql('postgres', q{
+SET client_min_messages = warning;
+SET plpgsql.check_asserts = on;
+CREATE SCHEMA d5_probe;
+SET search_path = d5_probe, pg_catalog;
+CREATE TABLE rows_seen (id int);
+
+-- Determination, a host error with the same SQLSTATE, warnings, a
+-- mismatched SQL result and an unreachable error cannot veto prepare.
+BEGIN;
+INSERT INTO rows_seen VALUES (1);
+SELECT gql.request('CREATE GRAPH determined ANY');
+DO $control$
+BEGIN
+    BEGIN
+        PERFORM FROM gql.request('RETURN no_such_var AS v') AS t(v numeric);
+        RAISE EXCEPTION 'missing binding accepted';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH determined ANY');
+        RAISE EXCEPTION 'duplicate catalog name accepted';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    BEGIN
+        PERFORM 1/0;
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    BEGIN
+        PERFORM FROM gql.request('RETURN 1/0 AS v') AS t(v boolean);
+        RAISE EXCEPTION 'mismatched SQL result accepted';
+    EXCEPTION WHEN datatype_mismatch THEN NULL;
+    END;
+    ASSERT (SELECT n=0 FROM gql.request('RETURN COUNT(NULL) AS n') t(n bigint));
+    ASSERT (SELECT v=1 FROM gql.request('RETURN CASE WHEN TRUE THEN 1 ELSE 1/0 END AS v') t(v numeric));
+END $control$;
+SELECT pg_current_xact_id() AS original_xid \gset
+PREPARE TRANSACTION 'd5_allowed';
+SELECT v, pg_current_xact_id_if_assigned() IS NULL,
+       EXISTS (SELECT FROM pg_prepared_xacts
+               WHERE gid='d5_allowed' AND transaction::text=:'original_xid')
+FROM gql.request('RETURN TRUE AS v') t(v boolean);
+COMMIT PREPARED 'd5_allowed';
+SELECT to_regnamespace('determined') IS NOT NULL, count(*) FROM rows_seen;
+
+-- The first write survives a subcommit. Recover in a separate handler
+-- and verify that the whole implicit transaction is still cancelled.
+\set ON_ERROR_STOP off
+DO $implicit$
+BEGIN
+    INSERT INTO rows_seen VALUES (2);
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH d5_implicit ANY');
+    EXCEPTION WHEN OTHERS THEN RAISE;
+    END;
+    BEGIN
+        PERFORM FROM gql.request('RETURN 1/0 AS v') t(v numeric);
+        RAISE EXCEPTION 'zero divisor accepted';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+END $implicit$;
+\echo :SQLSTATE
+\set ON_ERROR_STOP on
+SELECT to_regnamespace('d5_implicit') IS NULL, count(*) FROM rows_seen;
+
+-- Protect data changes on either side of the failed request, and
+-- distinguish a named graph type from the open graph case above.
+CREATE FUNCTION caught_failure() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM FROM gql.request('RETURN 1/0 AS v') t(v numeric);
+    RAISE EXCEPTION 'zero divisor accepted';
+EXCEPTION WHEN division_by_zero THEN NULL;
+END $$;
+\set ON_ERROR_STOP off
+DO $$ BEGIN
+    PERFORM gql.request('USE determined INSERT (:Prior)');
+    PERFORM caught_failure();
+END $$;
+\echo :SQLSTATE
+DO $$ BEGIN
+    PERFORM caught_failure();
+    PERFORM gql.request('USE determined INSERT (:Later)');
+END $$;
+\echo :SQLSTATE
+DO $$ BEGIN
+    PERFORM gql.request('CREATE GRAPH TYPE d5_probe.d5_shape { (:Tag) }');
+    PERFORM caught_failure();
+END $$;
+\echo :SQLSTATE
+\set ON_ERROR_STOP on
+SELECT NOT EXISTS (SELECT FROM determined.nodes),
+       NOT EXISTS (SELECT FROM pg_type WHERE typname='d5_shape');
+
+-- No earlier modifying request is needed for an explicit transaction.
+BEGIN;
+INSERT INTO rows_seen VALUES (3);
+SAVEPOINT outer_sp;
+\set ON_ERROR_STOP off
+SELECT v FROM gql.request('RETURN 1/0 AS v') t(v numeric);
+\echo :SQLSTATE
+\set ON_ERROR_STOP on
+ROLLBACK TO outer_sp;
+\set ON_ERROR_STOP off
+COMMIT AND CHAIN;
+\echo :SQLSTATE
+\set ON_ERROR_STOP on
+SELECT count(*) FROM rows_seen;
+BEGIN;
+SELECT gql.request('DROP GRAPH determined');
+INSERT INTO rows_seen VALUES (4);
+COMMIT;
+SELECT to_regnamespace('determined') IS NULL, array_agg(id ORDER BY id) FROM rows_seen;
+});
+my @votes = grep { length } split /\n/, $vote_out;
+is_deeply([$vote_rc, @votes], [0, 't|t|t', 't|1', '40000', 't|1', (40000) x 3,
+     't|t', '22012', '40000', 1, 't|{1,4}'],
+    'failed procedures veto publication while determination and host errors allow prepare')
+    or diag($vote_err);
 
 $node->stop;
 done_testing();

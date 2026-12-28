@@ -711,12 +711,62 @@ gql_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 static ProcessUtility_hook_type previous_utility_hook;
 static bool ending_transaction;
 
+/* §§4.6.2, 4.7.3. Only the outer request owns this execution interval.
+ * Program determination, SESSION commands and SQL result checks do not
+ * execute a procedure. Savepoint recovery must not reset a failed vote. */
+static bool in_procedure;
+static bool failed_procedure;
+static SubTransactionId first_write = InvalidSubTransactionId;
+
+void
+gql_begin_catalog_execution(void)
+{
+	in_procedure = true;
+}
+
+static void
+remember_write(void)
+{
+	if (first_write == InvalidSubTransactionId)
+		first_write = GetCurrentSubTransactionId();
+}
+
+/* The first surviving modifying request is enough. If its savepoint
+ * aborts, all later writes so far have been rolled back with it. */
+static void
+gql_subtransaction_end(SubXactEvent event, SubTransactionId id,
+					   SubTransactionId parent, void *arg)
+{
+	(void) arg;
+	if (id == first_write)
+	{
+		if (event == SUBXACT_EVENT_COMMIT_SUB)
+			first_write = parent;
+		else if (event == SUBXACT_EVENT_ABORT_SUB)
+			first_write = InvalidSubTransactionId;
+	}
+}
+
 static void
 gql_transaction_end(XactEvent event, void *arg)
 {
 	(void) arg;
+	/* At this point the host has unwound its subtransactions. At the
+	 * original error IsTransactionBlock() would include exception blocks.
+	 * Also protect implicit transactions with surviving GQL writes. */
+	if (failed_procedure &&
+		(event == XACT_EVENT_PRE_PREPARE ||
+		 (event == XACT_EVENT_PRE_COMMIT &&
+		  (IsTransactionBlock() || first_write != InvalidSubTransactionId))))
+		ereport(ERROR,
+				(errcode(ERRCODE_TRANSACTION_ROLLBACK),
+				 errmsg("cannot commit after a failed GQL procedure")));
 	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
+	{
 		ending_transaction = false;
+		failed_procedure = false;
+		first_write = InvalidSubTransactionId;
+	}
 }
 
 static void
@@ -810,6 +860,7 @@ gql_init_query(void)
 							   NULL, NULL, NULL);
 
 	RegisterXactCallback(gql_transaction_end, NULL);
+	RegisterSubXactCallback(gql_subtransaction_end, NULL);
 	previous_utility_hook = ProcessUtility_hook;
 	ProcessUtility_hook = gql_process_utility;
 }
@@ -6640,6 +6691,9 @@ execute_catalog_request(FunctionCallInfo fcinfo, const char *source, Datum sourc
 	}
 	PG_CATCH();
 	{
+		/* Snapshot conflicts can precede the first catalog write. */
+		if (geterrcode() == ERRCODE_T_R_SERIALIZATION_FAILURE)
+			failed_procedure = true;
 		/* Restore the caller without copying warnings from a failed
 		 * child. Its storage predates SPI_connect and survives ERROR. */
 		(void) gql_pop_frame(state, child, false);
@@ -6649,6 +6703,8 @@ execute_catalog_request(FunctionCallInfo fcinfo, const char *source, Datum sourc
 	if (!gql_pop_frame(state, child, true))
 		elog(ERROR, "unexpected GQL catalog context");
 	pfree(child);
+	if (in_procedure)
+		remember_write();
 	finish_omitted_request(result, request.session_close != NULL);
 	PG_RETURN_NULL();
 }
@@ -7013,6 +7069,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, GqlRequestCont
 	}
 	if (session_request)
 	{
+		in_procedure = true;
 		if (writable && XactReadOnly)
 			ereport(ERROR,
 					(errcode(GQL_STATUS_READ_ONLY_TRANSACTION),
@@ -7207,6 +7264,8 @@ finish_read:
 		pfree(buffered_projection);
 	}
 finish_request:
+	if (session_request && writable)
+		remember_write();
 	if (omitted_result != NULL)
 	{
 		tuplestore_end(output.page.store);
@@ -7285,11 +7344,17 @@ pg_gql_request(PG_FUNCTION_ARGS)
 		request.state.executing = true;
 		gql_push_frame(&request.state, &request.program);
 		result = execute_query(fcinfo, false, true, &request);
+		in_procedure = false;
 		/* An ERROR, including one during final cleanup, skips publication. */
 		report_request_completion(&request);
 	}
 	PG_FINALLY();
 	{
+		if (in_procedure)
+		{
+			failed_procedure = true;
+			in_procedure = false;
+		}
 		current_request = NULL;
 	}
 	PG_END_TRY();

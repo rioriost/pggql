@@ -470,6 +470,7 @@ BEGIN
 END $for_fixed_record$;
 
 -- §§14.5 and 19.4. An inline CALL can begin an explicit EXISTS query.
+BEGIN;
 DO $call_first_exists$
 DECLARE
     test record;
@@ -581,6 +582,7 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH call_first_probe');
 END $call_first_exists$;
+ROLLBACK;
 
 -- §4.15.4 and §16.3. A projected alias replaces a node value while
 -- two inherited bindings still supply the hidden ordering expressions.
@@ -1798,6 +1800,7 @@ BEGIN
            = ARRAY[strpos(q,'ORDER BY z, ')+length('ORDER BY z, ')],q;
 END $sort_bindings$;
 
+BEGIN;
 DO $order_domains$
 DECLARE
     hi constant numeric := (repeat('9',131072) || '.' || repeat('9',16383))::numeric;
@@ -1861,6 +1864,7 @@ BEGIN
         END;
     END LOOP;
 END $order_domains$;
+ROLLBACK;
 
 CREATE FUNCTION pg_temp.check_request_context() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_request_context' LANGUAGE C;
@@ -2340,6 +2344,7 @@ BEGIN
 END $factor_inputs$;
 
 -- Mandatory profile. No explicit cast, closed schema, group or NEXT.
+BEGIN;
 DO $factor_primary$
 DECLARE
     q text;
@@ -2371,9 +2376,11 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH factor_core');
 END $factor_primary$;
+ROLLBACK;
 
 -- §20.21 SR2 and GR3,5. MIN and MAX keep the primary's domain even
 -- inside an expression. A dyadic operation introduces a separate domain.
+BEGIN;
 DO $factor_extrema$
 DECLARE
     item record;
@@ -2413,9 +2420,11 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH factor_any');
 END $factor_extrema$;
+ROLLBACK;
 
 -- Optional GG02. A closed graph carries its integer widths separately
 -- from JSONB. Long right-hand factors run in the deferred evaluator.
+BEGIN;
 DO $closed_factors$
 DECLARE
     expr text;
@@ -2454,6 +2463,7 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH factor_closed');
 END $closed_factors$;
+ROLLBACK;
 
 -- §20.21. Approximate properties of an open graph retain their numeric
 -- domain through an extremum, a unary sign and conditional evaluation.
@@ -2522,17 +2532,22 @@ END $float_factors$;
 
 -- §14.11 SR4, GR4 and §22.12. The grouping operands of RETURN are
 -- the projected fields. The DISTINCT inside an aggregate is separate.
-DO $distinct_fields$
-DECLARE
-    q text;
-    suffix text;
-    detail text;
+-- Commit the shared fixture before testing failing requests.
+DO $distinct_fields_setup$
 BEGIN
     PERFORM gql.request('CREATE GRAPH distinct_rows ANY');
     PERFORM gql.request('SESSION SET GRAPH distinct_rows');
     PERFORM gql.request('INSERT (:D {k:1,x:1}),(:D {k:2,x:1.00}),(:D {k:3,x:1e0})');
     PERFORM gql.request('INSERT (:D {k:4,x:NULL}),(:D {k:5}),(:D {k:6,x:2})');
     PERFORM gql.request('INSERT (:M {k:1,x:TRUE}),(:M {k:2,x:1}),(:M {k:3,x:''abc''})');
+END $distinct_fields_setup$;
+
+DO $distinct_fields$
+DECLARE
+    q text;
+    suffix text;
+    detail text;
+BEGIN
     FOREACH suffix IN ARRAY ARRAY['n.x AS v','ALL n.x AS v']
     LOOP
         q := 'MATCH (n:D) RETURN '||suffix;
@@ -3187,6 +3202,7 @@ BEGIN
     PERFORM gql.drop_graph('projection_adapter');
 END $json_scalar_projection$;
 
+BEGIN;
 DO $table_joins$
 DECLARE
     prefix text;
@@ -3356,6 +3372,7 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH join_rows');
 END $table_joins$;
+ROLLBACK;
 
 CREATE FUNCTION pg_temp.check_record_width(integer) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_record_width' LANGUAGE C STRICT;
