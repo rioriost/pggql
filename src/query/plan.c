@@ -31213,6 +31213,15 @@ emit_member_reference(StringInfo sql, const GqlExpr *ref, Oid type, bool request
 	}
 }
 
+/* The private carriers both use bytea. Only the number operations
+ * accept a tagged property frame in addition to a wide exact value. */
+typedef enum GqlChoiceStorage
+{
+	GQL_CHOICE_NATIVE,
+	GQL_CHOICE_WIDE_EXACT,
+	GQL_CHOICE_WIDE_NUMBER
+} GqlChoiceStorage;
+
 static void emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 							  const GqlScalarSource *source, bool conditional);
 static void emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
@@ -31223,7 +31232,7 @@ static void emit_scalar_conditional(StringInfo sql, const GqlScalarExpr *expr,
 									const GqlScalarSource *source, bool conditional, Oid type);
 static void emit_scalar_conditional_body(StringInfo sql, const GqlScalarExpr *expr,
 										 const GqlScalarSource *source, bool conditional,
-										 Oid type, bool private_exact);
+										 Oid type, GqlChoiceStorage storage);
 static bool scalar_is_float(const GqlScalarExpr *expr, const GqlScalarSource *source);
 static bool scalar_operand_is_open(const GqlScalarExpr *expr, const GqlScalarSource *source);
 static bool emit_native_predicate_program(StringInfo sql, const GqlScalarExpr *expr,
@@ -32103,7 +32112,7 @@ emit_wide_exact_comparison_operand(StringInfo sql, const GqlScalarExpr *expr,
 	else if (wide_exact_arithmetic(expr, source))
 		emit_wide_exact_arithmetic(sql, expr, source, conditional);
 	else if (wide_exact_choice(expr, source))
-		emit_scalar_conditional_body(sql, expr, source, conditional, BYTEAOID, true);
+		emit_scalar_conditional_body(sql, expr, source, conditional, BYTEAOID, GQL_CHOICE_WIDE_EXACT);
 	else if (scalar_is_float(expr, source))
 	{
 		appendStringInfoString(sql, "gql._wide_exact_from_numeric(gql._float_to_exact_numeric(");
@@ -34346,6 +34355,42 @@ emit_zoned_time_comparison_operand(StringInfo sql, const GqlScalarExpr *expr,
 	pfree(native.data);
 }
 
+static bool wide_dynamic_number(const GqlScalarExpr *expr, const GqlScalarSource *source);
+
+/* §20.7 SR 1-2. Only result arms determine the carrier. The
+ * selector and the second argument of NULLIF are independent. */
+static bool
+wide_dynamic_choice(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	bool		found = false;
+	List	   *arms;
+	ListCell   *cell;
+
+	if (expr->assignment_candidates || expr->reference ||
+		(!scalar_operand_is_open(expr, source) && !scalar_is_float(expr, source)) ||
+		(expr->kind == GQL_SCALAR_SIMPLE_CASE && (!expr->right || expr->right->kind != GQL_SCALAR_CASE)))
+		return false;
+	if (expr->kind == GQL_SCALAR_NULLIF)
+		return wide_dynamic_number(expr->left, source) &&
+			(wide_comparison_peer(expr->right, source) || scalar_operand_is_open(expr->right, source) ||
+			 wide_dynamic_number(expr->right, source));
+	arms = choice_results(expr);
+	foreach(cell, arms)
+	{
+		const GqlScalarExpr *arm = lfirst(cell);
+
+		if (!arm || untyped_null_literal(arm))
+			continue;
+		if (wide_dynamic_number(arm, source))
+			found = true;
+		else if (!wide_comparison_peer(arm, source))
+			break;
+	}
+	found = found && !cell;
+	list_free(arms);
+	return found;
+}
+
 /* §4.14.4.3 L1.6, §20.21 GR 5. An open operand may select an
  * exact decimal at any supported property scale. A later operation
  * may need digits that SQL numeric cannot store, even if its own
@@ -34359,7 +34404,13 @@ wide_dynamic_number(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	bool		right;
 
 	check_stack_depth();
-	if (!ordinary_scalar_arithmetic(expr) || !expr->request_semantics)
+	if (expr && expr->kind == GQL_SCALAR_CASE_OPERAND && source && source->case_operand_type == BYTEAOID)
+		return source->case_operand_number;
+	if (!expr || !expr->request_semantics)
+		return false;
+	if (conditional_operand(expr))
+		return wide_dynamic_choice(expr, source);
+	if (!ordinary_scalar_arithmetic(expr))
 		return false;
 	if (wide_dynamic_number(expr->left, source) || wide_dynamic_number(expr->right, source))
 		return true;
@@ -34446,14 +34497,32 @@ emit_wide_number_body(StringInfo sql, const GqlScalarExpr *expr,
 }
 
 static void
+emit_wide_number_arm(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source,
+					 bool conditional, Oid type)
+{
+	(void) type;
+	if (!expr || untyped_null_literal(expr))
+		appendStringInfoString(sql, "NULL::pg_catalog.bytea");
+	else
+		emit_wide_number(sql, expr, source, conditional);
+}
+
+static void
 emit_wide_number(StringInfo sql, const GqlScalarExpr *expr,
 				 const GqlScalarSource *source, bool conditional)
 {
 	check_stack_depth();
-	if (wide_dynamic_number(expr, source))
+	if (expr->kind == GQL_SCALAR_CASE_OPERAND && source && source->case_operand_type == BYTEAOID)
+		appendStringInfoString(sql, "simple_case.operand");
+	else if (wide_dynamic_number(expr, source))
 	{
 		GqlScalarPrimaries inputs = {0};
 
+		if (conditional_operand(expr))
+		{
+			emit_scalar_conditional_body(sql, expr, source, conditional, BYTEAOID, GQL_CHOICE_WIDE_NUMBER);
+			return;
+		}
 		initStringInfo(&inputs.sql);
 		appendStringInfoString(sql, "(SELECT CASE WHEN numeric_guard.ready");
 		if (source && source->exact_row_guard)
@@ -35390,32 +35459,36 @@ constructor_outputs(const GqlScalarExpr *expr, bool columns)
 /* A wide selector is private to this CASE. Every use must accept
  * its carrier, including later WHENs and comma-separated operands. */
 static bool
-wide_selector_predicate(const GqlScalarExpr *test, const GqlScalarSource *source)
+wide_selector_predicate(const GqlScalarExpr *test, const GqlScalarSource *source, bool dynamic)
 {
 	check_stack_depth();
 	if (test->kind == GQL_SCALAR_OR)
-		return wide_selector_predicate(test->left, source) &&
-			wide_selector_predicate(test->right, source);
+		return wide_selector_predicate(test->left, source, dynamic) &&
+			wide_selector_predicate(test->right, source, dynamic);
 	if (!test->left || test->left->kind != GQL_SCALAR_CASE_OPERAND)
 		return false;
 	if (test->kind == GQL_SCALAR_IS_TEST)
 		return test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL;
-	return test->kind == GQL_SCALAR_COMPARE && wide_comparison_peer(test->right, source);
+	return test->kind == GQL_SCALAR_COMPARE &&
+		(wide_comparison_peer(test->right, source) ||
+		 (dynamic && (scalar_operand_is_open(test->right, source) || wide_dynamic_number(test->right, source))));
 }
 
-static bool
+static GqlChoiceStorage
 wide_case_selector(const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
 	const GqlScalarExpr *arm = expr->right;
+	bool		dynamic = (!source || !source->arithmetic_inputs) && wide_dynamic_number(expr->left, source);
 
-	if (!wide_exact_value(expr->left, source) || !wide_exact_comparison_available())
-		return false;
+	if (dynamic ? !wide_number_available() :
+		(!wide_exact_value(expr->left, source) || !wide_exact_comparison_available()))
+		return GQL_CHOICE_NATIVE;
 	for (;;)
 	{
-		if (!arm || arm->kind != GQL_SCALAR_CASE || !wide_selector_predicate(arm->left, source))
-			return false;
+		if (!arm || arm->kind != GQL_SCALAR_CASE || !wide_selector_predicate(arm->left, source, dynamic))
+			return GQL_CHOICE_NATIVE;
 		if (!arm->continues_conditional)
-			return true;
+			return dynamic ? GQL_CHOICE_WIDE_NUMBER : GQL_CHOICE_WIDE_EXACT;
 		arm = arm->otherwise;
 	}
 }
@@ -35423,9 +35496,10 @@ wide_case_selector(const GqlScalarExpr *expr, const GqlScalarSource *source)
 static __attribute__((unused)) void
 emit_scalar_simple_case(StringInfo sql, const GqlScalarExpr *expr,
 						const GqlScalarSource *source, bool conditional, Oid type,
-						bool private_exact) // lgtm[cpp/unused-static-function]
+						GqlChoiceStorage storage) // lgtm[cpp/unused-static-function]
 {
 	GqlScalarSource selected = source != NULL ? *source : (GqlScalarSource) {0};
+	GqlChoiceStorage selector;
 
 	if (expr->reference != NULL)
 	{
@@ -35458,21 +35532,26 @@ emit_scalar_simple_case(StringInfo sql, const GqlScalarExpr *expr,
 	selected.case_operand_untyped = !OidIsValid(scalar_natural_type(expr->left));
 	selected.case_operand_table = expr->request_semantics &&
 		scalar_operand_is_table(expr->left, source);
-	/* BYTEAOID is reserved here for the private exact representation.
+	/* BYTEAOID is reserved here for private numeric representations.
 	 * A GQL byte string selector uses the ordinary JSONB binding. */
-	selected.case_operand_type = wide_case_selector(expr, source) ?
+	selector = wide_case_selector(expr, source);
+	selected.case_operand_number = selector == GQL_CHOICE_WIDE_NUMBER;
+	selected.case_operand_type = selector != GQL_CHOICE_NATIVE ?
 		BYTEAOID : case_operand_type(expr->left, source);
 	selected.case_operand_family = comparison_operand_family(expr->left, source);
 	selected.case_operand_duration = duration_family(expr->left);
 	appendStringInfoString(sql, "(SELECT ");
-	if (private_exact)
-		emit_scalar_conditional_body(sql, expr->right, &selected, conditional, type, true);
+	if (storage != GQL_CHOICE_NATIVE)
+		emit_scalar_conditional_body(sql, expr->right, &selected, conditional, type, storage);
 	else
 		emit_scalar_cast(sql, expr->right, &selected, conditional, type);
 	if (selected.case_operand_type == BYTEAOID)
 	{
 		appendStringInfoString(sql, " FROM (SELECT ");
-		emit_wide_exact_comparison_operand(sql, expr->left, source, conditional);
+		if (selected.case_operand_number)
+			emit_wide_number(sql, expr->left, source, conditional);
+		else
+			emit_wide_exact_comparison_operand(sql, expr->left, source, conditional);
 		appendStringInfoString(sql, " AS operand OFFSET 0) AS simple_case)");
 	}
 	else if (expr->request_semantics && selected.case_operand_type == JSONBOID)
@@ -35493,7 +35572,7 @@ emit_scalar_simple_case(StringInfo sql, const GqlScalarExpr *expr,
 static __attribute__((unused)) void
 emit_scalar_nullif(StringInfo sql, const GqlScalarExpr *expr,
 				   const GqlScalarSource *source, bool conditional, Oid type,
-				   bool private_exact) // lgtm[cpp/unused-static-function]
+				   GqlChoiceStorage storage) // lgtm[cpp/unused-static-function]
 {
 	GqlScalarSource selected = source != NULL ? *source : (GqlScalarSource) {0};
 	GqlScalarExpr operand = {.kind = GQL_SCALAR_CASE_OPERAND};
@@ -35506,15 +35585,21 @@ emit_scalar_nullif(StringInfo sql, const GqlScalarExpr *expr,
 		expr->request_semantics && type == JSONBOID && !selected.compare_components ?
 		constructor_outputs(expr->left, true) : NIL;
 
-	if (private_exact)
+	if (storage != GQL_CHOICE_NATIVE)
 	{
+		bool		dynamic = storage == GQL_CHOICE_WIDE_NUMBER;
+		void		(*emit_operand)(StringInfo, const GqlScalarExpr *, const GqlScalarSource *, bool) =
+			dynamic ? emit_wide_number : emit_wide_exact_comparison_operand;
+
 		check_expression_comparison_types(expr, comparison_operand_family(expr->left, source),
 										 comparison_operand_family(expr->right, source));
-		appendStringInfoString(sql, "(SELECT CASE WHEN gql._wide_exact_compare(simple_case.operand, ");
-		emit_wide_exact_comparison_operand(sql, expr->right, source, conditional);
+		appendStringInfoString(sql, dynamic ?
+							   "(SELECT CASE WHEN gql._wide_number_compare(simple_case.operand, " :
+							   "(SELECT CASE WHEN gql._wide_exact_compare(simple_case.operand, ");
+		emit_operand(sql, expr->right, source, conditional);
 		appendStringInfoString(sql, ") OPERATOR(pg_catalog.=) 0 THEN NULL::pg_catalog.bytea "
 							   "ELSE simple_case.operand END FROM (SELECT ");
-		emit_wide_exact_comparison_operand(sql, expr->left, source, conditional);
+		emit_operand(sql, expr->left, source, conditional);
 		appendStringInfoString(sql, " AS operand OFFSET 0) AS simple_case)");
 		return;
 	}
@@ -39065,6 +39150,24 @@ emit_union_float_result(StringInfo sql, const GqlScalarExpr *expr,
 		emit_open_conditional_result(sql, expr, source, conditional, type);
 }
 
+/* §20.7 GR 2. Convert only static numeric arms with a FLOAT
+ * target. A dynamic arm keeps its selected component and may
+ * require more fractional digits than a property frame can hold. */
+static void
+emit_wide_float_arm(StringInfo sql, const GqlScalarExpr *expr,
+					const GqlScalarSource *source, bool conditional, Oid type)
+{
+	if (!expr || untyped_null_literal(expr) || scalar_operand_is_open(expr, source) ||
+		!supported_numeric_type(scalar_natural_type(expr)) || wide_dynamic_number(expr, source))
+		emit_wide_number_arm(sql, expr, source, conditional, type);
+	else
+	{
+		appendStringInfoString(sql, "gql.property_scalar_send(");
+		emit_union_float_result(sql, expr, source, conditional, gql_type_oid("property_scalar"));
+		appendStringInfoChar(sql, ')');
+	}
+}
+
 /* INT64 already uses an exact frame. At scale zero INT32 still
  * needs widening, without rounding or changing a dynamic arm. */
 static void
@@ -39217,17 +39320,17 @@ emit_scalar_conditional(StringInfo sql, const GqlScalarExpr *expr,
 		if (type == JSONBOID)
 			appendStringInfoString(sql, "pg_catalog.to_jsonb(");
 		appendStringInfoString(sql, "gql._wide_exact_to_numeric(");
-		emit_scalar_conditional_body(sql, expr, source, conditional, BYTEAOID, true);
+		emit_scalar_conditional_body(sql, expr, source, conditional, BYTEAOID, GQL_CHOICE_WIDE_EXACT);
 		appendStringInfoString(sql, type == JSONBOID ? "))" : ")");
 		return;
 	}
-	emit_scalar_conditional_body(sql, expr, source, conditional, type, false);
+	emit_scalar_conditional_body(sql, expr, source, conditional, type, GQL_CHOICE_NATIVE);
 }
 
 static void
 emit_scalar_conditional_body(StringInfo sql, const GqlScalarExpr *expr,
 							 const GqlScalarSource *source, bool conditional,
-							 Oid type, bool private_exact)
+							 Oid type, GqlChoiceStorage storage)
 {
 	bool		more;
 	bool		jsonb = type == JSONBOID;
@@ -39239,8 +39342,17 @@ emit_scalar_conditional_body(StringInfo sql, const GqlScalarExpr *expr,
 		expr->open_value ? emit_open_conditional_result :
 		scalar_is_framed_string(expr) ? emit_framed_conditional_result : emit_scalar_cast;
 
-	if (private_exact)
+	if (storage == GQL_CHOICE_WIDE_EXACT)
 		emit_result = emit_wide_exact_choice_result;
+	else if (storage == GQL_CHOICE_WIDE_NUMBER)
+	{
+		/* A statically FLOAT choice can also contain a dynamic
+		 * product below the operation that converts it to FLOAT. */
+		bool		approximate = emit_result == emit_union_float_result ||
+			(!scalar_operand_is_open(expr, source) && scalar_is_float(expr, source));
+
+		emit_result = approximate ? emit_wide_float_arm : emit_wide_number_arm;
+	}
 	if (type == get_array_type(gql_type_oid("property_scalar")))
 	{
 		const GqlScalarExpr *layout = frame_layout(expr);
@@ -39380,7 +39492,7 @@ emit_scalar_conditional_body(StringInfo sql, const GqlScalarExpr *expr,
 			appendStringInfoString(sql, " END)");
 			break;
 		case GQL_SCALAR_SIMPLE_CASE:
-			emit_scalar_simple_case(sql, expr, source, conditional, type, private_exact);
+			emit_scalar_simple_case(sql, expr, source, conditional, type, storage);
 			return;
 		case GQL_SCALAR_COALESCE:
 		{
@@ -39396,7 +39508,9 @@ emit_scalar_conditional_body(StringInfo sql, const GqlScalarExpr *expr,
 
 				/* Only the static suffix is converted to its common type.
 				 * Earlier results face a dynamic right operand. */
-				if (prefix && (emit_result == emit_union_float_result || emit_result == emit_union_exact_result))
+				if (prefix && emit_result == emit_wide_float_arm)
+					emit_wide_number_arm(sql, value, source, true, type);
+				else if (prefix && (emit_result == emit_union_float_result || emit_result == emit_union_exact_result))
 				{
 					if (type == JSONBOID)
 						emit_scalar_cast(sql, value, source, true, type);
@@ -39421,7 +39535,7 @@ emit_scalar_conditional_body(StringInfo sql, const GqlScalarExpr *expr,
 			break;
 		}
 		case GQL_SCALAR_NULLIF:
-			emit_scalar_nullif(sql, expr, source, conditional, type, private_exact);
+			emit_scalar_nullif(sql, expr, source, conditional, type, storage);
 			return;
 		default:
 			pg_unreachable();

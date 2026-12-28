@@ -1691,6 +1691,10 @@ class InventoryTests(unittest.TestCase):
                                        "20.21:SR2", "21.2:SR67", "22.13:SR2")),
             ("signed_choice_peers", ("19.3:SR2", "20.7:SR1", "20.7:SR2", "20.21:SR2",
                                     "20.21:SR3", "21.2:SR67", "22.13:SR2")),
+            ("wide_open_choices", ("4.14.4.3:L1.6", "19.3:GR3", "20.7:SR1", "20.7:SR2",
+                                  "20.7:GR2", "20.21:GR5")),
+            ("wide_choice_boundaries", ("4.14.4.3:L1.6", "19.3:GR3", "20.7:SR1", "20.7:SR2",
+                                       "20.7:GR2", "20.21:GR5", "22.19:SR4")),
             ("wide_exists_projection", ("4.16.5.2:D19", "19.4:GR1", "20.9:GR3", "20.21:GR5")),
             ("wide_reference_bound", ("4.16.5.1:D9", "20.21:SR2")),
         ):

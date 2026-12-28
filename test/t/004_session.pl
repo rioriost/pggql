@@ -794,6 +794,58 @@ is($node->safe_psql('postgres', q{
             END LOOP;
         END LOOP;
     END $$;
+
+    -- Count reached dynamic products per binding, including repeated selector tests.
+    CREATE TEMP TABLE number_calls(v integer);
+    CREATE FUNCTION pg_temp.number_op(bytea,bytea,integer,boolean,boolean) RETURNS bytea
+        AS '$libdir/pg_gql','pg_gql_wide_number_step'
+        LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+    CREATE OR REPLACE FUNCTION gql._wide_number_step(bytea,bytea,integer,boolean,boolean) RETURNS bytea
+        LANGUAGE plpgsql VOLATILE STRICT AS $$
+        BEGIN
+            INSERT INTO pg_temp.number_calls VALUES ($3);
+            RETURN pg_temp.number_op($1,$2,$3,$4,$5);
+        END $$;
+    DO $probe$
+    DECLARE
+        args gql.parameter[];
+        prefix text;
+        t record;
+        q text;
+        got boolean[];
+        count_steps int;
+        bindings int;
+    BEGIN
+        PERFORM gql.request('INSERT (:Two {x:1}),(:Two {x:3})');
+        args := ARRAY[ROW('s',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+        FOREACH prefix IN ARRAY ARRAY['MATCH (m:Two) ','MATCH (m:Empty) '] LOOP
+            bindings := CASE prefix WHEN 'MATCH (m:Two) ' THEN 2 ELSE 0 END;
+            FOR t IN SELECT * FROM (VALUES
+                ('CASE COALESCE(@,0) WHEN = 0 THEN FALSE WHEN > 0 THEN TRUE ELSE FALSE END',1),
+                ('CASE NULLIF(@,@) WHEN IS NULL THEN TRUE ELSE FALSE END',2),
+                ('CASE COALESCE(@,0) WHEN > 0 THEN TRUE WHEN = @ THEN FALSE ELSE FALSE END',1),
+                ('@>0',1),('NULLIF(@,0)>0',1),('NULLIF(@,@) IS NULL',2),
+                ('NULLIF(@,m.m)>0',1),
+                ('COALESCE(@,@)>0',1),('COALESCE(@,1e0)>0',1),
+                ('COALESCE(1,@)>0',0),('COALESCE(NULLIF(@,@),@)>0',3),
+                ('COALESCE(NULLIF(@,0),@)>0',1),
+                ('(CASE WHEN TRUE THEN @ ELSE @ END)>0',1),
+                ('(CASE WHEN FALSE THEN @ ELSE 1 END)>0',0),
+                ('(CASE WHEN FALSE THEN @ WHEN TRUE THEN @ ELSE @ END)>0',1),
+                ('(CASE TRUE WHEN FALSE THEN @ ELSE 1 END)>0',0),
+                ('(CASE TRUE WHEN TRUE THEN @ ELSE @ END)>0',1),
+                ('(CASE WHEN TRUE THEN @ ELSE 1/0 END)>0',1),
+                ('COALESCE(@,1/0)>0',1)
+            ) forms(test,calls) LOOP
+                DELETE FROM pg_temp.number_calls;
+                q := prefix||'RETURN '||replace(t.test,'@','($s*(m.x/2))')||' AS v';
+                got := ARRAY(SELECT v FROM gql.request(q,args) t(v boolean));
+                SELECT count(*) INTO count_steps FROM pg_temp.number_calls;
+                ASSERT got=CASE WHEN bindings=0 THEN ARRAY[]::boolean[] ELSE ARRAY[true,true] END
+                    AND count_steps=t.calls*bindings,q;
+            END LOOP;
+        END LOOP;
+    END $probe$;
     ROLLBACK;
     SELECT 'evaluations checked';
 }), 'evaluations checked', 'each unit MIN, MAX and SUM evaluates each selected product once per binding');

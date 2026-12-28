@@ -672,6 +672,21 @@ $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
 $node->safe_psql('postgres', q{
     CREATE EXTENSION pg_gql VERSION '1.0.1';
     SELECT gql.request('CREATE GRAPH flag_upgrade ANY');
+    SET plpgsql.check_asserts = on;
+    SELECT gql.request('SESSION SET GRAPH flag_upgrade');
+    SELECT gql.request('INSERT (:WideLegacy {x:1})');
+    DO $$
+    DECLARE
+        q text;
+    BEGIN
+        ASSERT to_regprocedure('gql._wide_number_compare(bytea,bytea)') IS NULL;
+        FOREACH q IN ARRAY ARRAY[
+            'MATCH (n:WideLegacy) RETURN COALESCE(2.0*(n.x/2),0)=1 AS v',
+            'MATCH (n:WideLegacy) RETURN CASE NULLIF(2.0*(n.x/2),0) WHEN > 0 THEN TRUE ELSE FALSE END AS v'
+        ] LOOP
+            ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END $$;
     CREATE VIEW public.old_flag AS
         SELECT * FROM gql.flag('MATCH (n:Entry) ORDER BY n.word RETURN n');
 });
@@ -681,6 +696,23 @@ is($node->safe_psql('postgres', q{
 }), '1.0.1|t', 'released 1.0.1 catalog has only the original flagger');
 my $old_flag = $node->safe_psql('postgres', q{SELECT 'gql.flag(text)'::regprocedure::oid});
 $node->safe_psql('postgres', 'ALTER EXTENSION pg_gql UPDATE');
+$node->safe_psql('postgres', q{
+    SET plpgsql.check_asserts = on;
+    SELECT gql.request('SESSION SET GRAPH flag_upgrade');
+    DO $$
+    DECLARE
+        args gql.parameter[] := ARRAY[ROW('s',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+        q text;
+    BEGIN
+        ASSERT to_regprocedure('gql._wide_number_compare(bytea,bytea)') IS NOT NULL;
+        FOREACH q IN ARRAY ARRAY[
+            'MATCH (n:WideLegacy) RETURN COALESCE($s*(n.x/2),0)>0 AS v',
+            'MATCH (n:WideLegacy) RETURN CASE NULLIF($s*(n.x/2),0) WHEN > 0 THEN TRUE ELSE FALSE END AS v'
+        ] LOOP
+            ASSERT (SELECT v FROM gql.request(q,args) t(v boolean)),q;
+        END LOOP;
+    END $$;
+});
 is($node->safe_psql('postgres', $versions),
     "$target|$target|Version of the loaded pg_gql shared library",
     '1.0.1 upgrade uses the new library and SQL version');

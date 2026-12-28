@@ -9900,6 +9900,149 @@ BEGIN
     ASSERT total=896;
 END $wide_open_peers$;
 
+-- §20.7 GR 2 and §20.21 GR 5. Keep a selected exact product through
+-- the choice, including a significant digit at fractional place 16384.
+DO $wide_open_choices$
+DECLARE
+    n gql.node_reference;
+    e gql.edge_reference;
+    args gql.parameter[];
+    places int;
+    prefix text;
+    factor text;
+    item record;
+    term text;
+    q text;
+    err text;
+    wanted boolean[];
+    total int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'OpenFactor'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='OpenFactorArc';
+    FOREACH places IN ARRAY ARRAY[16382,16383,-16383] LOOP
+        args := ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter,
+                      ROW('s',CASE WHEN places<0 THEN gql.pack_null_parameter('numeric',-places)
+                                   ELSE gql.pack_exact_scalar(('1e-'||places)::numeric) END)::gql.parameter];
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoOpenFactor) '] LOOP
+            FOREACH factor IN ARRAY ARRAY['$n.x','$e.x','$n.f','$n.b','$e.b','$n.m'] LOOP
+                term := '($s*('||factor||'/2))';
+                FOR item IN SELECT * FROM (VALUES
+                    ('COALESCE(@,0)>0',true,false,false),
+                    ('COALESCE(@,@)>0',true,NULL,false),
+                    ('COALESCE(@,1e0)>0',true,true,false),
+                    ('COALESCE(1,@)>0',true,true,true),
+                    ('COALESCE(NULLIF(@,@),1)>0',true,true,false),
+                    ('NULLIF(@,0)>0',true,NULL,false),
+                    ('NULLIF(@,@) IS NULL',true,true,false),
+                    ('NULLIF(@,$n.m)>0',true,NULL,false),
+                    ('(CASE WHEN TRUE THEN @ ELSE 0 END)>0',true,NULL,false),
+                    ('(CASE WHEN FALSE THEN @ ELSE 0 END)>0',false,false,true),
+                    ('(CASE TRUE WHEN TRUE THEN @ ELSE 1 END)>0',true,NULL,false),
+                    ('(CASE WHEN TRUE THEN @ ELSE 1e0 END)>0',true,NULL,false),
+                    ('(CASE WHEN TRUE THEN @ END) IS NULL',false,true,false),
+                    ('(CASE WHEN TRUE THEN @ ELSE 1/0 END)>0',true,NULL,false),
+                    ('(COALESCE(@,0)*2)=$s',true,false,false),
+                    ('(COALESCE(@,0)+1)>1',true,false,false),
+                    ('-COALESCE(@,0)<0',true,false,false)
+                ) t(probe,nonnull,missing,skip_term) LOOP
+                    q := prefix||'RETURN '||replace(item.probe,'@',term)||' AS v';
+                    err := NULL;
+                    wanted := ARRAY[item.nonnull];
+                    IF prefix<>'' THEN
+                        wanted := ARRAY[]::boolean[];
+                    ELSIF NOT item.skip_term THEN
+                        IF factor LIKE '%.b' THEN
+                            err := '22G03';
+                        ELSIF places<0 OR factor='$n.m' THEN
+                            wanted := ARRAY[CASE WHEN places<0 AND item.probe='(COALESCE(@,0)*2)=$s'
+                                                 THEN NULL ELSE item.missing END];
+                        ELSIF factor='$n.f' THEN
+                            err := '22003';
+                        END IF;
+                    END IF;
+                    ASSERT pg_temp.check_wide_open(q,args,wanted,err),q;
+                    total := total+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT total=612,total;
+END $wide_open_choices$;
+
+-- Check nested results, evaluation of NULLIF's comparison operand,
+-- and the static numeric suffix in the expansion of COALESCE.
+DO $wide_choice_boundaries$
+DECLARE
+    n gql.node_reference;
+    args gql.parameter[];
+    prefix text;
+    term constant text := '($s*($n.x/2))';
+    probe text;
+    q text;
+    wanted boolean[];
+    item record;
+    detail text;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'OpenFactor'=ANY(labels);
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoOpenFactor) '] LOOP
+        args := ARRAY[ROW('n',n)::gql.parameter,ROW('s',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+        wanted := CASE WHEN prefix='' THEN ARRAY[true] ELSE ARRAY[]::boolean[] END;
+        FOREACH probe IN ARRAY ARRAY[
+            'COALESCE((CASE WHEN TRUE THEN @ END),0)>0',
+            '(CASE WHEN TRUE THEN COALESCE(@,1) ELSE 1 END)>0',
+            'NULLIF(@,COALESCE(@,0)) IS NULL',
+            'COALESCE(@,0)=NULLIF(@,0)',
+            'CASE COALESCE(@,0) WHEN > 0 THEN TRUE ELSE FALSE END',
+            'CASE NULLIF(@,0) WHEN IS NULL THEN FALSE WHEN = COALESCE(@,1), = 0 THEN TRUE ELSE FALSE END',
+            'CASE NULLIF(@,@) WHEN IS NULL THEN TRUE ELSE FALSE END',
+            '(CASE COALESCE(@,0) WHEN > 0 THEN @ ELSE 0 END)>0',
+            'CASE COALESCE(@,0) WHEN > 0 THEN TRUE WHEN = 1/0 THEN FALSE ELSE FALSE END',
+            'COALESCE(@,1/0)>0'
+        ] LOOP
+            q := prefix||'RETURN '||replace(probe,'@',term)||' AS v';
+            ASSERT pg_temp.check_wide_open(q,args,wanted,NULL),q;
+        END LOOP;
+        FOR item IN SELECT * FROM (VALUES
+            ('CASE COALESCE(@,0) WHEN = $n.b THEN TRUE ELSE FALSE END','22G04','values not comparable'),
+            ('NULLIF(@,$n.b)>0','22G04','values not comparable'),
+            ('NULLIF(@,1/0) IS NULL','22012','division by zero')
+        ) t(expr,status,message) LOOP
+            q := prefix||'RETURN '||replace(item.expr,'@',term)||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                PERFORM FROM gql.request(q,args) t(v boolean);
+                ASSERT prefix<>'' AND NOT FOUND,q;
+            EXCEPTION WHEN SQLSTATE '22G04' OR division_by_zero THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT prefix='' AND SQLSTATE=item.status AND detail='Status: error: data exception - '||item.message,q;
+            END;
+        END LOOP;
+        q := prefix||'RETURN COALESCE('||term||'+0e0,1)>0 AS v';
+        ASSERT pg_temp.check_wide_open(q,args,wanted,CASE WHEN prefix='' THEN '22003' END),q;
+        args[2] := ROW('s',gql.pack_exact_scalar(2.0::numeric))::gql.parameter;
+        q := prefix||'RETURN CASE COALESCE(($s*($n.f/2)),0) WHEN = 1 THEN TRUE ELSE FALSE END AS v';
+        ASSERT pg_temp.check_wide_open(q,args,wanted,NULL),q;
+        -- The exact product equals 2^53+1. A FLOAT in a static suffix
+        -- rounds that suffix, without converting a preceding exact value.
+        args[2] := ROW('s',gql.pack_exact_scalar(round(18014398509481986.0::numeric,16383)))::gql.parameter;
+        FOREACH probe IN ARRAY ARRAY[
+            '(CASE WHEN FALSE THEN (@+0e0) ELSE 9007199254740993 END)=9007199254740992',
+            'COALESCE(($s*($n.m/2))+0e0,9007199254740993)=9007199254740992',
+            'CASE COALESCE(@,0) WHEN = 9007199254740993 THEN TRUE ELSE FALSE END',
+            'COALESCE(@,1e0)=9007199254740993',
+            'COALESCE(@,1e0)+0e0=9007199254740992',
+            '(CASE WHEN TRUE THEN @ ELSE 1e0 END)=9007199254740993',
+            'NULLIF(@,9007199254740992e0)=9007199254740993',
+            'NULLIF(@,9007199254740993) IS NULL',
+            'COALESCE(NULLIF(@,@),9007199254740993,1e0)=9007199254740992',
+            'COALESCE(9007199254740993,NULLIF(@,@),1e0)=9007199254740993'
+        ] LOOP
+            q := prefix||'RETURN '||replace(probe,'@',term)||' AS v';
+            ASSERT pg_temp.check_wide_open(q,args,wanted,NULL),q;
+        END LOOP;
+    END LOOP;
+END $wide_choice_boundaries$;
+
 -- Keep the exact branch through repeated operators and signs. Only
 -- arithmetic involving FLOAT rounds to binary64. A comparison does not.
 DO $wide_open_depth$

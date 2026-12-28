@@ -45,6 +45,7 @@ typedef struct GqlScalarSource
 	List	   *typed_outputs;
 	bool		case_operand_open;
 	bool		case_operand_untyped;
+	bool		case_operand_number;	/* Private exact or tagged numeric selector. */
 	bool		case_operand_table;
 	Oid			case_operand_type;
 	Oid			case_operand_family;
