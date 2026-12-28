@@ -1,3 +1,98 @@
+<a id="p1-null452"></a>
+## P1　固定長の読取りで RETURN が扱う列数（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `830da86` から継続した。ローカル main は `470e17a`。
+検証候補 `34bb9810995b773b75a36dfcef17e899fe92542f`（tree `4fd8c0453ff1bc84b6ca42104af2d86452db2b54`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-null452/34bb981/open.csv)を参照。
+[整数 CAST](HANDOFF.md#p1-int78)と[数値リテラルの診断](HANDOFF.md#p1-order335)も再検査した。
+
+[整数の対照](.local-work/p0/p1-null452/34bb981/integer-casts.log)は各版で値 256 件、
+範囲外の診断 136 件、直接式と NEXT の比較 120 組が一致した。§4.16.5.1 D8 は合格を維持した。
+`7514c59` で修正した MATCH の INT（INT32）・INT64 の尺度 0 を符号・ABS・MIN・MAX と NEXT で再確認した。
+§4.16.5.1 D9 と §20.21 SR2 は部分のままである。
+
+### §14.11 の項目と §4.15.4 のレコード型
+
+[規格](.local-work/p0/p1-null448/review.md)、[実行器](.local-work/p0/p1-null449/review.md)、
+[構文解析とプラン](.local-work/p0/p1-null450/review.md)、[15 ファイルの差分](.local-work/p0/p1-null453/evidence.sha256)。
+IL015 は 524,288 フィールド。65 列目を一律に 42000 とする処理を直した。
+固定長・非選択の読取り要求で、明示した項目と星印展開は PostgreSQL の物理投影の範囲で扱う。
+フラガーの明示リストも拡張。SQL の列定義リストは 1,600 列、内部の投影は非公開列を含め 1,664 列。
+直接 SQL の照会は 64 列のまま。変更、パスのストリーム処理、CALL などには別の上限がある。
+
+- [実行器](src/query/execute.c)で結果の型変換用の行を受取幅に応じて確保し、行ごとに再利用する。
+  パスと書込みの固定バッファの前提も検査した。NEXT の見出しを扱う ACSL の上限とモデルを合わせた。
+- [試作](.local-work/p0/p1-null451/README.md)で、入力ページがないのに広い結果で
+  page_ordinal を参照する 42703 を確認。入力ページのある場合に限定した。
+  未投影の GROUP BY のキーをパス用の 256 列に制限せず、NEXT で渡す非公開の参照も
+  物理幅の検査に含めた。832 組は通過し 833 組は 54000 と状態説明を返した。
+- [束縛表](test/sql/query_binding_tables.sql)と[要求](test/sql/query_graph_ddl.sql)の回帰を更新。
+  [配布物](.local-work/p0/p1-null454/check.log)で各版 130 件のうち従来 42000 の 65 件と
+  フラガーで 54000 の 22 件が成功。別に各版 136 件と 36 組、257 列目だけを変換する 2 経路を照合した。
+  一部重複あり。[台帳の変更](.local-work/p0/p1-null452/34bb981/bookworm/delta.json)は
+  §4.15.4 P1 と §14.11 SR6 の根拠、同 SR11 の根拠と試験。SR11 は引き続き部分。
+- [任意機能の診断](.local-work/p0/p1-null455/README.md)は各版 24 件。親の入力がない CALL と
+  OPTIONAL CALL の 4 件では 54000 の説明と要求の印が欠ける。GP01・GP03 の対照で未修正。
+  FOR と YIELD の制限の確認も残る。§4.9.2 D5 は部分。
+
+### 次の候補
+
+[共有する EXISTS の検査](.local-work/p0/p1-null456/README.md)で、明示した RETURN FALSE の
+32 件が各版とも宣言の検査に失敗し、うち 4 件はフラグなし。180 枝と独立した 2 枝の値は一致した。
+[未統合の差分](.local-work/p0/p1-null457/plan.patch)では明示した BOOL リテラルを両方許し、
+省略形は TRUE に限定した。[試作](.local-work/p0/p1-null457/check.log)では両版 64 件が一致。
+§19.4 SR2～3・GR1 と §14.11 SR11 を照合し、明示と省略、匿名と名前付き、空入力で回帰を加える。
+試作の結果は合格に算入しない。
+
+[Lean の SQL 対照](.local-work/p0/p1-null452/34bb981/lean-range329.log)は各版 5,142 ブロック、
+5,157 比較と CAST の診断 18 組、要求の診断 19 組が一致した。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-null452/34bb981/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 704 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-null452/34bb981/icu329.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-null452/34bb981/verify-aux.log)各版 246 本、
+[クラスターごとの入力照合](.local-work/p0/p1-null452/34bb981/groups329.log)、[追加の数値試験](.local-work/p0/p1-null452/34bb981/scales.log)と[丸めの対照](.local-work/p0/p1-null452/34bb981/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-null452/34bb981/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 8 ファイル 397 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,209 / 1,326 | 117 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,205 / 1,326 | 117 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-null452/34bb981/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,208、部分 117、未検証 0。追加対照は合格 1,204、部分 117、未検証 4。
+追加の 1 件は §23.1 D9。今回の判定変更はない。
+
+[部分 117 件](.local-work/p0/p1-null452/34bb981/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,199・部分 115。[807 方向](.local-work/p0/p1-null452/34bb981/routes.log)は
+標本 150、明示指定 27、要審査 630。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-null452/34bb981/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 75 件](.local-work/p0/p1-null452/34bb981/audits.log)、
+[抽出した C コード](.local-work/p0/p1-null452/34bb981/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-null452/34bb981/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-null452/34bb981/type329.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-null452/finish.sh)で照合後に展開コピー 704 ファイルと
+アーカイブ・パッケージ 9 点の計 408.0 MiB を削除した。
+[削除記録](.local-work/p0/p1-null452/34bb981/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+追加 SQL は [コンテナを共用](.local-work/p0/p1-null452/batches214.py)した。SQL ごとにクラスターを初期化し、配布モジュールと入力を照合した。
+事前検査と試作の中間生成物 71.5 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。libpq の出力先は候補ディレクトリ内の `wire127.log`。
+各版 7,148 件を照合した。終了処理の前に
+[内部キー](.local-work/p0/p1-null452/storage71.sh)、[配布物](.local-work/p0/p1-null452/supplement69.sh)、
+[型比較](.local-work/p0/p1-null452/type119.sh)、[libpq](.local-work/p0/p1-null452/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-null452/client133.sh)、[単位 AVG](.local-work/p0/p1-null452/client135.sh)、[広い尺度](.local-work/p0/p1-null452/client139.sh)、[集約の中間値](.local-work/p0/p1-null452/client140.sh)、[極値と BOOL](.local-work/p0/p1-null452/client144.sh)、[論理式と診断](.local-work/p0/p1-null452/client147.sh)、[積と比較位置](.local-work/p0/p1-null452/client151.sh)、[単位極値](.local-work/p0/p1-null452/client154.sh)、[投影と変換](.local-work/p0/p1-null452/client157.sh)、[グループ集約](.local-work/p0/p1-null452/client159.sh)、[極値と比較相手](.local-work/p0/p1-null452/client164.sh)、[長さと単位極値](.local-work/p0/p1-null452/client169.sh)、[独立した算術式](.local-work/p0/p1-null452/client174.sh)、[極値を含む比較](.local-work/p0/p1-null452/client181.sh)、[積と集約](.local-work/p0/p1-null452/client186.sh)、[固定の加減算](.local-work/p0/p1-null452/client192.sh)、[格納尺度の上限](.local-work/p0/p1-null452/client197.sh)、[参照プロパティ](.local-work/p0/p1-null452/client201.sh)、[行数の検査](.local-work/p0/p1-null452/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-null452/count206.sh)、[参照の診断](.local-work/p0/p1-null452/client214.sh)、[分離水準](.local-work/p0/p1-null452/client218.sh)、[取引回復](.local-work/p0/p1-null452/client222.sh)、[接続の分離](.local-work/p0/p1-null452/client228.sh)、[参照と重複排除](.local-work/p0/p1-null452/client233.sh)、[要求引数の型族](.local-work/p0/p1-null452/client238.sh)、[要求引数の宣言](.local-work/p0/p1-null452/client245.sh)、[数値の極値と要求引数](.local-work/p0/p1-null452/client250.sh)、[閉じた部分式と尺度](.local-work/p0/p1-null452/client256.sh)、[加減算の積と計画共有](.local-work/p0/p1-null452/client262.sh)、[符号と選択式](.local-work/p0/p1-null452/client270.sh)、[NULLIF の暗黙比較](.local-work/p0/p1-null452/client275.sh)、[集約引数の宣言](.local-work/p0/p1-null452/client289.sh)、[極値の外側の算術](.local-work/p0/p1-null452/client297.sh)、[別名の数値引数](.local-work/p0/p1-null452/client304.sh)、[プロパティ指定の引数](.local-work/p0/p1-null452/client311.sh)、[異名引数の比較](.local-work/p0/p1-null452/client316.sh)、[暗黙比較](.local-work/p0/p1-null452/client325.sh)、[数値リテラル](.local-work/p0/p1-null452/client329.sh)、[文字列引数と長さ](.local-work/p0/p1-null452/client345.sh)、[単位集約](.local-work/p0/p1-null452/client354.sh)、[算術の長さ](.local-work/p0/p1-null452/client365.sh)、[符号付きの単位極値](.local-work/p0/p1-null452/client374.sh)、[整数変換と比較](.local-work/p0/p1-null452/client381.sh)、[暗黙比較と集約引数](.local-work/p0/p1-null452/client391.sh)、[単純 CASE の単位極値](.local-work/p0/p1-null452/client400.sh)、[整数と広い正確数](.local-work/p0/p1-null452/client408.sh)、[参照型と集約](.local-work/p0/p1-null452/client416.sh)、[検索 CASE と値の継承](.local-work/p0/p1-null452/client424.sh)、[補助監査](.local-work/p0/p1-null452/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `452764678d188ea4f8e23d3f7df0ffd795c6dee47b6953d1dbfdf2ec3efb487a`
+- ソースアーカイブ `7715fb0d8a7e388d2f6fb0f98eb474f78024b58c71cca1825de8716a33666aa6`
+- 実行入力 `c3e0c7730172be4518ebe88fcf40d328d2512071510ba5af1e8c12cf3aeb12a6`
+- 台帳入力 `4c41e327da03b3b992361cb6866954b7cb6b867f94f4807b7218c8a297283272`
+- [証拠一覧](.local-work/p0/p1-null452/evidence.sha256) `d266b4e10845c3434c97aa0e7af9390e659b00db910a0d1cfc7522ff6b5c4081`
+
 <a id="p1-null436"></a>
 ## P1　直接 SQL の例外と GQL 要求の主状態（2026-12-28 JST）
 
