@@ -8981,18 +8981,21 @@ parameter_uses(GqlParser *parser, const GqlScalarExpr *expr)
 	return uses;
 }
 
-/* §§20.9 SR 8, 20.21 SR 2 and 20.22 SR 4. Follow only operators
- * preserving a numeric literal's type, not a column or a conversion. */
+/* §§20.9 SR 8, 20.21 SR 2 and 20.22 SR 4. A sign, ABS or an
+ * extremum preserves the numeric type of its operand. Stop at
+ * conversions, bindings and functions with their own result type. */
 static const GqlScalarExpr *
-parameter_numeric_literal(const GqlScalarExpr *expr)
+parameter_numeric_primary(const GqlScalarExpr *expr, bool through_functions)
 {
 	while (direct_parameter_operand(expr))
 	{
 		if (expr->kind == GQL_SCALAR_LITERAL)
-			return gql_is_numeric_family(case_literal_family(expr)) ? expr : NULL;
+			return expr;
 		if ((expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT) &&
 			expr->left && !expr->right && !expr->arithmetic_steps)
 			expr = expr->left;
+		else if (!through_functions)
+			return NULL;
 		else if (expr->kind == GQL_SCALAR_NUMERIC_FUNC && expr->numeric_func == GQL_NUM_FUNC_ABS)
 			expr = expr->left;
 		else if (expr->kind == GQL_SCALAR_REFERENCE)
@@ -9015,34 +9018,28 @@ static void
 parameter_literal_peer(GqlParser *parser, const GqlScalarExpr *operand,
 					   const GqlScalarExpr *peer, bool arithmetic)
 {
-	GqlParameterUses *uses;
+	/* Arithmetic requires a numeric argument even through MIN/MAX.
+	 * A comparison alone does not impose that requirement. */
+	const GqlScalarExpr *primary = parameter_numeric_primary(operand, arithmetic);
+	GqlParameterUses *uses = parameter_uses(parser, primary);
 	const GqlScalarExpr *literal;
 	uint32		family;
-	bool		signed_operand = false;
 
-	while (direct_parameter_operand(operand) && operand->left && !operand->right &&
-		   !operand->arithmetic_steps &&
-		   (operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT))
-	{
-		operand = operand->left;
-		signed_operand = true;
-	}
-	uses = parameter_uses(parser, operand);
-	if (!uses || !direct_parameter_operand(peer))
+	if (!uses)
 		return;
-	literal = parameter_numeric_literal(peer);
-	if (literal)
-		peer = literal;
-	else if (signed_operand || peer->kind != GQL_SCALAR_LITERAL)
+	literal = parameter_numeric_primary(peer, true);
+	if (!literal)
 		return;
-	family = case_literal_family(peer);
+	family = case_literal_family(literal);
+	if (!gql_is_numeric_family(family) && (primary != operand || literal != peer))
+		return;
 	if (family == GQL_TYPED_DEC)
 	{
 		JsonbValue	number;
 		int			scale;
 
-		if (!direct_parameter_operand(peer) || !peer->value.literal ||
-			!JsonbExtractScalar(&peer->value.literal->root, &number) || number.type != jbvNumeric)
+		if (!literal->value.literal ||
+			!JsonbExtractScalar(&literal->value.literal->root, &number) || number.type != jbvNumeric)
 			return;
 		scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(number.val.numeric)));
 		uses->scale = Max(uses->scale, scale);
@@ -9052,6 +9049,34 @@ parameter_literal_peer(GqlParser *parser, const GqlScalarExpr *operand,
 		return;
 	uses->families |= family;
 	uses->arithmetic_peer |= arithmetic;
+}
+
+/* IW006 applies to the source operations, before compaction joins
+ * distinct terms into a roster or folds a suffix into a single number. */
+static void
+parameter_arithmetic_pair(GqlParser *parser, const GqlScalarExpr *left, const GqlScalarExpr *right)
+{
+	if (parser->null_parameters)
+	{
+		parameter_literal_peer(parser, left, right, true);
+		parameter_literal_peer(parser, right, left, true);
+	}
+}
+
+/* A signed integer absorbed by the scanner has scale zero. */
+static void
+parameter_integer_peer(GqlParser *parser, const GqlScalarExpr *operand)
+{
+	if (parser->null_parameters)
+	{
+		GqlParameterUses *uses = parameter_uses(parser, operand);
+
+		if (uses)
+		{
+			uses->families |= GQL_TYPED_DEC;
+			uses->arithmetic_peer = true;
+		}
+	}
 }
 
 static void
@@ -9109,14 +9134,13 @@ collect_parameter_uses(GqlParser *parser, GqlScalarExpr *expr, bool projected)
 		}
 		/* Captured arithmetic uses synthetic addition nodes to store
 		 * distinct operands. They are not source operators. */
-		if (expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_NULLIF ||
-			(expr->arithmetic_start && !expr->arithmetic_steps && expr->right))
+		if (expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_NULLIF)
 		{
-			bool		arithmetic = expr->arithmetic_start != NULL;
-
-			parameter_literal_peer(parser, expr->left, expr->right, arithmetic);
-			parameter_literal_peer(parser, expr->right, expr->left, arithmetic);
+			parameter_literal_peer(parser, expr->left, expr->right, false);
+			parameter_literal_peer(parser, expr->right, expr->left, false);
 		}
+		else if (expr->arithmetic_start && !expr->arithmetic_steps && expr->right)
+			parameter_arithmetic_pair(parser, expr->left, expr->right);
 		else if (expr->kind == GQL_SCALAR_CHAR_LENGTH || expr->kind == GQL_SCALAR_NORMALIZED ||
 				 expr->kind == GQL_SCALAR_NORMALIZE || expr->kind == GQL_SCALAR_UPPER ||
 				 expr->kind == GQL_SCALAR_LOWER)
@@ -11730,6 +11754,8 @@ compact_leading_integer_term(GqlParser *parser, GqlScalarExpr *left, GqlScalarCo
 			return captured;
 	}
 	*parser = end;
+	if (unit_only)
+		parameter_integer_peer(parser, left);
 	/* Keep one division for its scale and for the enclosing product's NULL guard. */
 	expr = make_scalar_expr(parser, divide ? GQL_SCALAR_DIVIDE : GQL_SCALAR_MULTIPLY, context);
 	expr->left = left;
@@ -11754,6 +11780,7 @@ compact_literal_additions(GqlParser *parser, GqlScalarExpr *left, GqlScalarConte
 		GQL_QUERY_MAX_RESULT_TERMS - parser->nresult_terms :
 		GQL_QUERY_MAX_WRITE_TERMS - parser->nwrite_terms;
 	bool		has_quotient = false;
+	bool		first_integer = false;
 	GqlScalarExpr *sum;
 	Numeric		total;
 	StringInfoData steps;
@@ -11831,6 +11858,8 @@ compact_literal_additions(GqlParser *parser, GqlScalarExpr *left, GqlScalarConte
 		else
 			wide_delta = add_folded_term(wide_delta, &delta, term, wide_term, subtract != negative);
 		pfree(digits);
+		if (terms == 0)
+			first_integer = term_count == (has_sign ? 3 : 2);
 		has_quotient |= quotient;
 		terms += term_count;
 		end = next;
@@ -11866,6 +11895,8 @@ compact_literal_additions(GqlParser *parser, GqlScalarExpr *left, GqlScalarConte
 	{
 		if (scalar_predicate_context(context))
 			parser->nscalar_terms += terms - 2;
+		if (first_integer)
+			parameter_integer_peer(parser, left);
 		sum->arithmetic_steps = pq_endtypsend(&steps);
 	}
 	else
@@ -11915,6 +11946,7 @@ typedef struct GqlCapturedTerm
 	GqlParser	first;
 	GqlCapturedPrimaryKey *primaries;
 	int			count;
+	bool		unit_product;
 } GqlCapturedTerm;
 
 static void
@@ -12419,6 +12451,7 @@ compact_captured_arithmetic(GqlParser *parser, GqlScalarExpr *left, int depth,
 	int			seed_terms = GQL_QUERY_MAX_RESULT_TERMS;
 	bool		computed = product || capturable_additive_seed(left, &seed_terms);
 	bool		lazy_rhs = false;
+	bool		first_unit_product = false;
 	bool		fits;
 
 	pq_begintypsend(&steps);
@@ -12454,6 +12487,7 @@ compact_captured_arithmetic(GqlParser *parser, GqlScalarExpr *left, int depth,
 				next = units;
 				width += unit_terms;
 				negative_product = sign;
+				key.unit_product = true;
 			}
 		}
 		while (complete && !product && (next.token == '*' || next.token == '/'))
@@ -12490,6 +12524,9 @@ compact_captured_arithmetic(GqlParser *parser, GqlScalarExpr *left, int depth,
 			}
 			entry = &captured[count++];
 			entry->first = end;
+			entry->unit_product = key.unit_product;
+			if (index == 0)
+				first_unit_product = key.unit_product;
 			entry->count = key.count;
 			entry->primaries = palloc_array(GqlCapturedPrimaryKey, key.count);
 			memcpy(entry->primaries, key.primaries, key.count * sizeof(key.primaries[0]));
@@ -12503,7 +12540,10 @@ compact_captured_arithmetic(GqlParser *parser, GqlScalarExpr *left, int depth,
 			}
 		}
 		else
+		{
+			captured[index].unit_product |= key.unit_product;
 			append_capture_flags(&repeated_flags, term_flags);
+		}
 		/* Apply a negative unit product through the additive operator. */
 		pq_sendbyte(&steps, product ? (end.token == '*' ? GQL_SCALAR_MULTIPLY : GQL_SCALAR_DIVIDE) :
 					 ((end.token == '-') != negative_product ? GQL_SCALAR_SUBTRACT : GQL_SCALAR_ADD));
@@ -12548,6 +12588,13 @@ compact_captured_arithmetic(GqlParser *parser, GqlScalarExpr *left, int depth,
 		first->numeric_scratch = parser->numeric_scratch;
 		next_token(first);
 		operand = parse_scalar_atom(first, depth, context, false);
+		/* Only the first right operand is paired with the seed.
+		 * Later operations see the running result. A removed *1
+		 * still supplies an integer peer even on a repeated term. */
+		if (entry->unit_product)
+			parameter_integer_peer(parser, operand);
+		if (i == 0 && entry->count == 1 && !first_unit_product)
+			parameter_arithmetic_pair(parser, left, operand);
 		for (int j = 1; j < entry->count; j++)
 		{
 			GqlScalarExpr *term = make_scalar_expr(first,
@@ -12557,6 +12604,8 @@ compact_captured_arithmetic(GqlParser *parser, GqlScalarExpr *left, int depth,
 			term->left = operand;
 			next_token(first);
 			term->right = parse_scalar_atom(first, depth, context, false);
+			if (j == 1)
+				parameter_arithmetic_pair(parser, operand, term->right);
 			operand = term;
 		}
 		pfree(entry->primaries);

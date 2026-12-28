@@ -2725,6 +2725,70 @@ BEGIN
     END;
 END $parameter_aggregate_arguments$;
 DROP FUNCTION pg_temp.check_parameter_aggregate(text,gql.parameter[],boolean,boolean,boolean);
+
+-- §§20.4, 20.9 and 20.21. The peer belongs to the arithmetic
+-- operation outside the aggregate. Its input has a separate site.
+CREATE FUNCTION pg_temp.check_extremum_parameter(text,gql.parameter[],integer,boolean,boolean)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_extremum_parameter' LANGUAGE C STRICT;
+DO $extremum_parameter_peers$
+DECLARE
+    t record;
+    q text;
+    args gql.parameter[];
+    s integer;
+    approx boolean;
+    ok boolean;
+    n int := 0;
+BEGIN
+    FOR t IN SELECT * FROM
+        (VALUES ('',1),('MATCH (:N) ',2),('MATCH (:Missing) ',0)) inputs(prefix,rows_expected)
+        CROSS JOIN (VALUES ('MIN($p)+1e0'),('MAX($p)+1e0'),('1e0+MIN($p)'),('MIN($p)+1'),
+                           ('MIN(-$p)+1e0'),('MAX($"p")+1.230'),('MIN(ABS($p))+1e0'),
+                           ('1e0-MAX(DISTINCT $p)')) forms(expr)
+        CROSS JOIN (VALUES ('ORDER BY # RETURN $p AS v'),('RETURN $p AS v,# AS m'),
+                           ('RETURN $p AS v,# AS m ORDER BY m')) routes(fmt)
+        CROSS JOIN (VALUES (NULL::gql.property_scalar,NULL::integer),
+                           (gql.pack_null_parameter('float8'),-1),
+                           (gql.pack_null_parameter('numeric',3),3)) frames(arg,scale)
+    LOOP
+        q:=t.prefix||replace(t.fmt,'#',t.expr);
+        args:=ARRAY[ROW('p',t.arg)::gql.parameter];
+        s:=coalesce(t.scale,CASE WHEN t.expr LIKE '%1e0%' THEN -1 WHEN t.expr LIKE '%1.230' THEN 3 ELSE 0 END);
+        approx:=s=-1 OR t.expr LIKE '%1e0%';
+        ASSERT pg_temp.check_shared_headings(q,'',pg_temp.arm_features(q,q,1,'GF01','ABS')
+               ||pg_temp.arm_features(q,q,1,'GL04','1[.]230')),q;
+        ASSERT pg_temp.check_extremum_parameter(q,args,s,approx,t.expr NOT LIKE '1e0%'),q;
+        EXECUTE format('SELECT count(*)=$3 AND count(v)=0 %s FROM gql.request($1,$2) r(v %s%s)',
+            CASE WHEN t.fmt LIKE 'RETURN%' THEN 'AND count(m)=0' ELSE '' END,
+            CASE WHEN s=-1 THEN 'float8' ELSE 'numeric' END,
+            CASE WHEN t.fmt LIKE 'ORDER%' THEN '' WHEN approx THEN ',m float8' ELSE ',m numeric' END)
+            INTO STRICT ok USING q,args,t.rows_expected;
+        ASSERT ok,q;
+        n:=n+1;
+    END LOOP;
+    ASSERT n=216;
+    args:=ARRAY[ROW('p',NULL)::gql.parameter,ROW('P',NULL)::gql.parameter];
+    FOR t IN SELECT * FROM (VALUES
+        ('COUNT($p)+1e0','BOOL'),('MIN($P)+1e0','BOOL'),('MIN(CAST($p AS INT))+1e0','BOOL'),
+        ('MIN(CAST($p+1e0 AS INT))+1','FLOAT64'),('COUNT($p+1e0)+1','FLOAT64'),
+        ('MIN($p)+MAX(1e0)','FLOAT64'),('MIN($p)+1e0','FLOAT64'),('MAX(-$p)+1','DECIMAL'),
+        ('1e0+$p*1','DECIMAL'),('1e0+$p+$p*1','FLOAT64'),('1e0+1+$p+$p*1','DECIMAL'),
+        ('1e0+1+$p','BOOL'),('$p+1*1','BOOL'),('$p+1/1','BOOL'),('$p+1','DECIMAL'),
+        ('1e0+1+1e0*$p','FLOAT64'),('$p*1','DECIMAL')
+    ) forms(expr,kind) CROSS JOIN (VALUES (0),(520)) lengths(k) LOOP
+        q:='RETURN $p AS v,'||t.expr||repeat('+1',t.k)||' AS m';
+        ASSERT pg_temp.check_shared_headings(q,'',pg_temp.arm_features(q,q,1,'GA05','CAST[(]')),q;
+        ASSERT pg_temp.check_parameter_projection(q,args,t.kind,CASE WHEN t.kind='FLOAT64' THEN 10 ELSE 0 END),q;
+    END LOOP;
+    ASSERT pg_temp.check_parameter_projection('RETURN $p AS v,MIN($p)=1e0 AS m',args,'BOOL',0);
+    BEGIN
+        PERFORM FROM gql.request('RETURN $p AS v,MIN($p)+1e0 AS m',
+            ARRAY[ROW('p',gql.pack_null_parameter('bool'))::gql.parameter]) r(v boolean,m float8);
+        RAISE EXCEPTION 'arithmetic accepted a Boolean extremum';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+END $extremum_parameter_peers$;
+DROP FUNCTION pg_temp.check_extremum_parameter(text,gql.parameter[],integer,boolean,boolean);
 DROP FUNCTION pg_temp.check_parameter_projection(text,gql.parameter[],text,integer);
 
 -- §21.2 SR 67. The wire type applies to a comparison with a NULL

@@ -16081,3 +16081,76 @@ pg_gql_test_parameter_aggregate(PG_FUNCTION_ARGS)
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §§20.4 SR 3, 20.9 SR 6 and 8, 20.21 SR 2–3. Inspect the operand
+ * in its own evaluation row. An approximate sum does not imply that
+ * the extremum or its primary has an approximate declaration. */
+PG_FUNCTION_INFO_V1(pg_gql_test_extremum_parameter);
+
+Datum
+pg_gql_test_extremum_parameter(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	int			scale = PG_GETARG_INT32(2);
+	bool		approximate = PG_GETARG_BOOL(3);
+	bool		first = PG_GETARG_BOOL(4);
+	const char *name = scale < 0 ? "FLOAT64" : "DECIMAL";
+	const GqlQuery *query;
+	const GqlExpr *item;
+	const GqlExpr *aggregate;
+	const GqlScalarExpr *term;
+	const GqlValueType *row;
+	const GqlValueType *input;
+	const GqlValueType *heading;
+	const GqlValueType *result;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(1));
+	heading = query->sites->composite.result->element;
+	check_numeric_site(gql_closed_field_type(heading, "v"), name, true, scale < 0 ? 10 : scale);
+	if (list_length(query->projections) == 1)
+	{
+		List	   *keys = query->initial_page.order_by ? query->initial_page.order_by : query->input_page.order_by;
+		const GqlOrderKey *key;
+
+		VERIFY(list_length(keys) == 1);
+		key = linitial(keys);
+		VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+		item = key->expr;
+		row = input = key->sites->key.record;
+	}
+	else
+	{
+		GqlReturnItemSites sites;
+
+		VERIFY(list_length(query->projections) == 2);
+		item = llast(query->projections);
+		sites = gql_ungrouped_item(query->sites, item);
+		VERIFY(sites.row && sites.operand == &query->sites->aggregate_row);
+		row = sites.row->record;
+		input = sites.operand->record;
+	}
+	VERIFY(item && item->kind == GQL_EXPR_COMPOUND && item->compound && item->compound->right);
+	result = gql_projection_site_type(item, row, true);
+	check_numeric_site(result, approximate ? "FLOAT64" : "DECIMAL", true, approximate ? 10 : scale);
+	if (list_length(query->projections) == 2)
+		VERIFY(!gql_type_precedence(result, gql_closed_field_type(heading, "m")));
+	term = first ? item->compound->left : item->compound->right;
+	VERIFY(term && term->kind == GQL_SCALAR_REFERENCE);
+	aggregate = term->reference;
+	VERIFY(aggregate && gql_is_vertical_aggregate(aggregate) && aggregate->operand);
+	VERIFY(aggregate->aggregate == GQL_AGG_MIN || aggregate->aggregate == GQL_AGG_MAX);
+	VERIFY(aggregate->operand->kind == GQL_EXPR_COMPOUND);
+	check_numeric_site(gql_projection_site_type(aggregate, row, true), name, true, scale < 0 ? 10 : scale);
+	check_numeric_site(gql_projection_site_type(aggregate->operand, input, false), name, true, scale < 0 ? 10 : scale);
+	term = aggregate->operand->compound;
+	while (term && term->left && !term->right &&
+		   (term->kind == GQL_SCALAR_ADD || term->kind == GQL_SCALAR_SUBTRACT ||
+			(term->kind == GQL_SCALAR_NUMERIC_FUNC && term->numeric_func == GQL_NUM_FUNC_ABS)))
+		term = term->left;
+	VERIFY(term && term->kind == GQL_SCALAR_LITERAL && term->value.bound_parameter);
+	VERIFY(term->value.bound_isnull && term->value.bound_type == (scale < 0 ? FLOAT8OID : NUMERICOID));
+	VERIFY(term->value.bound_exact_scale == (scale < 0 ? 0 : scale));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
