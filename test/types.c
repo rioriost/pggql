@@ -15851,3 +15851,53 @@ pg_gql_test_extremum_comparison(PG_FUNCTION_ARGS)
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* Look at the original WHERE operand. Planning can replace an
+ * arithmetic subtree with a program selected by occurrence. */
+static bool
+has_exists_arithmetic_program(const GqlScalarExpr *expr)
+{
+	check_stack_depth();
+	for (; expr; expr = gql_scalar_tail(expr))
+	{
+		if (expr->arithmetic_program_sql)
+			return true;
+		if (expr->left && has_exists_arithmetic_program(expr->left))
+			return true;
+	}
+	return false;
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_exists_term_program);
+
+Datum
+pg_gql_test_exists_term_program(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		varying = PG_GETARG_BOOL(1);
+	GqlGraphRef working;
+	GqlQuery   *query;
+	List	   *occurrences;
+	const GqlExpr *first;
+	const GqlQuery *child;
+	const GqlPredicate *where;
+	const GqlScalarExpr *operand;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+	query = parse_test_request(source);
+	occurrences = case_exists_occurrences(linitial(query->projections));
+	VERIFY(list_length(occurrences) == 180);
+	first = linitial(occurrences);
+	child = first->exists_match;
+	where = child->nmatch_clauses ? child->match_clauses[0].where : child->where;
+	VERIFY(where && where->kind == GQL_PREDICATE_TEST);
+	VERIFY(where->data.test.left && where->data.test.left->kind == GQL_EXPR_COMPOUND);
+	operand = where->data.test.left->compound;
+	VERIFY(operand && !has_exists_arithmetic_program(operand));
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	VERIFY(first->exists_run && ((const GqlExpr *) lsecond(occurrences))->exists_run_member);
+	VERIFY(has_exists_arithmetic_program(operand) == varying);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}

@@ -7503,6 +7503,85 @@ BEGIN
     ASSERT n=88 AND ordinary=36;
 END $closed_operand_scales$;
 
+-- §20.21 SR 1–2. The terms captured in an additive run can be
+-- products. Rebuilding a term must preserve its own NULL context.
+DO $captured_term_scales$
+DECLARE
+    args gql.parameter[] := ARRAY[ROW('p',gql.pack_null_parameter('numeric',1001))::gql.parameter];
+    item record;
+    label text;
+    q text;
+    v gql.property_scalar;
+    nrows int;
+    n int := 0;
+BEGIN
+    FOR item IN
+        SELECT term||repeat('+1',width) AS suffix, declared
+        FROM (VALUES ('+1*NULL',1000),('-NULL*1',1000),('+-1*NULL',1000),('+-NULL*1',1000),('+(1*NULL)',1000),
+                     ('+1*NULL*1',1000),('+NULL*NULL',NULL),('+1*NULL+NULL',NULL)) terms(term,declared)
+        CROSS JOIN (VALUES (250),(251),(252),(256)) widths(width)
+        UNION ALL
+        SELECT repeat(term,width), declared
+        FROM (VALUES ('+1*NULL',1000),('-NULL*1',1000),('+-1*NULL',1000),('+-NULL*1',1000),('+1/NULL',1000),
+                     ('+1*$p',1001),('+1/2*$p',2001),('+1*$p/2',1000)) terms(term,declared)
+        CROSS JOIN generate_series(126,128) widths(width)
+        UNION ALL
+        SELECT repeat(term,width), declared
+        FROM (VALUES ('+1/2*$p',2001),('+1*$p/2',1000)) terms(term,declared)
+        CROSS JOIN (VALUES (84),(85)) widths(width)
+    LOOP
+        FOREACH label IN ARRAY ARRAY['SumExact','SumEmpty'] LOOP
+            q := 'MATCH (n:'||label||') OPTIONAL MATCH (n)-[e:SumArc]->(leaf) RETURN (n.x/2)'||
+                item.suffix||' AS v';
+            ASSERT pg_temp.check_shared_headings(q,''),q;
+            SELECT count(*),(array_agg(t.v))[1] INTO nrows,v
+                FROM gql.request(q,args) t(v gql.property_scalar);
+            ASSERT nrows=CASE WHEN label='SumEmpty' THEN 0 ELSE 1 END AND v IS NULL,q;
+            ASSERT pg_temp.extremum_domain(q,coalesce(item.declared,16383),v,args,item.declared IS NULL),q;
+            n := n+1;
+        END LOOP;
+    END LOOP;
+    ASSERT n=120;
+END $captured_term_scales$;
+
+-- The two conditions have different answers even when the planner
+-- shares an arithmetic program across adjacent EXISTS occurrences.
+CREATE FUNCTION pg_temp.check_exists_term_program(text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_exists_term_program' LANGUAGE C STRICT;
+DO $captured_term_peers$
+DECLARE
+    item record;
+    width int;
+    flip boolean;
+    prefix text := 'EXISTS { MATCH (n:SumExact) WHERE ((n.x/2)';
+    suffix text;
+    arms text;
+    q text;
+    answer numeric;
+    n int := 0;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('+1*1','+1*NULL'),('+2/2','+2*2'),('+1*1','-1*1'),('+1*1','+1*2')
+    ) t(hit,miss) LOOP
+        FOREACH width IN ARRAY ARRAY[124,125,256] LOOP
+            suffix := repeat('+1',width)||') = '||(width+2)||
+                ' OPTIONAL MATCH (n)-[e:SumArc]->(leaf) RETURN TRUE AS ok }';
+            FOREACH flip IN ARRAY ARRAY[false,true] LOOP
+                arms := 'WHEN '||prefix||CASE WHEN flip THEN item.miss ELSE item.hit END||suffix||
+                        ' THEN 1 WHEN '||prefix||CASE WHEN flip THEN item.hit ELSE item.miss END||suffix||
+                        ' THEN 2 ';
+                q := 'RETURN CASE '||repeat(arms,90)||'ELSE 3 END AS v';
+                ASSERT pg_temp.check_shared_headings(q,''),item.hit;
+                ASSERT pg_temp.check_exists_term_program(q,width=124 AND item.miss<>'+1*NULL'),item.miss;
+                SELECT t.v INTO STRICT answer FROM gql.request(q) t(v numeric);
+                ASSERT answer=CASE WHEN flip THEN 2 ELSE 1 END,item.miss;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=24;
+END $captured_term_peers$;
+
 -- IV011 and §20.21 SR 1 b). Compare the declared exact component
 -- with the independently selected scale of a material property.
 DO $open_scale_limits$

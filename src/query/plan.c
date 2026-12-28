@@ -51924,10 +51924,12 @@ projection_operand_scales(const GqlScalarExpr *expr)
 		return single_scale(GQL_UNKNOWN_EXACT_SCALE);
 	/* §§20.21 SR 1–2 and 21.2 SR 67. Use a closed subexpression's
 	 * own declaration even under an open parent. A synthetic sum
-	 * recording distinct operands is not a source of NULL context. */
+	 * recording distinct operands is not a source of NULL context.
+	 * Its individual terms still contain the original products,
+	 * even when the parser did not retain operator positions. */
 	if (expr->request_semantics && scalar_is_arithmetic(expr) && expr->right &&
-		(expr->arithmetic_start || expr->arithmetic_steps) && !scalar_is_open_value(expr) &&
-		fixed_scale_inputs(expr) &&
+		(expr->arithmetic_start || expr->arithmetic_steps || boolean_product_link(expr)) &&
+		!scalar_is_open_value(expr) && fixed_scale_inputs(expr) &&
 		comparison_declared_scalar(expr, NUMERIC_COMPARISON) &&
 		scalar_natural_type(expr) == NUMERICOID)
 	{

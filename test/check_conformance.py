@@ -1710,8 +1710,10 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/product_factor_scales", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "pass" if key in ("20.9:SR7", "20.22:SR1") else "partial", key)
         for key in ("4.16.5.1:D9", "20.21:SR1", "20.21:SR2", "21.2:SR67"):
+            self.assertIn("query_minimum/captured_term_scales", rules[key].tests.split(), key)
             self.assertIn("query_minimum/closed_operand_scales", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
+        self.assertIn("query_minimum/captured_term_peers", rules["20.21:SR1"].tests.split())
         for key in ("4.16.5.1:D9", "20.4:SR3", "20.21:SR1"):
             self.assertIn("query_minimum/parameter_sum_scales", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
