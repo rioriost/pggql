@@ -31808,12 +31808,16 @@ wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	foreach(cell, arms)
 	{
 		const GqlScalarExpr *arm = lfirst(cell);
+		const GqlValueType *declared;
 		GqlNumericDescriptor input;
 
 		if (!arm || untyped_null_literal(arm))
 			continue;
-		if (!gql_numeric_descriptor(expression_descriptor(arm), &input) ||
-			input.radix != 10 || input.scale < 0 || input.scale > result.scale ||
+		/* Binary integers are exact. Only approximate inputs require
+		 * floating-point conversion instead of wide exact evaluation. */
+		declared = expression_descriptor(arm);
+		if (!gql_numeric_descriptor(declared, &input) || declared->family == GQL_TYPED_FLOAT ||
+			input.scale < 0 || input.scale > result.scale ||
 			(input.scale > GQL_MAX_EXACT_SCALE ? !wide_exact_value(arm, source) :
 			 !closed_exact_comparison_operand(arm, source)))
 		{

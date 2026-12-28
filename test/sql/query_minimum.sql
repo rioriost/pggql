@@ -6731,6 +6731,184 @@ BEGIN
     END LOOP;
 END $wide_choice_conversion$;
 
+-- §§20.7 SR 5 and GR 2, 20.21 GR 5, 22.19 SR 4 d). A binary
+-- integer is an exact alternative. A scale of 17383 is legitimate
+-- inside the comparison even when the selected number cannot be
+-- returned through an SQL numeric column.
+CREATE FUNCTION pg_temp.choice_factor(text,gql.parameter[],boolean,text,text,text,text,integer)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_choice_factor' LANGUAGE C STRICT;
+DO $wide_integer_choices$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter,
+        ROW('i',gql.pack_property_scalar(1::int4))::gql.parameter,
+        ROW('j',gql.pack_property_scalar(1::int8))::gql.parameter,
+        ROW('z',gql.pack_null_parameter('int4'))::gql.parameter];
+    input record;
+    product text;
+    peer record;
+    arm record;
+    term text;
+    q text;
+    declared text;
+    selected boolean;
+    underflow boolean;
+    expected boolean;
+    detail text;
+    n int := 0;
+    exact_hits int := 0;
+    range_errors int := 0;
+BEGIN
+    FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+            ('MATCH (:SliceEmpty) ',0)) AS t(prefix,rows) LOOP
+        FOREACH product IN ARRAY ARRAY['$x*(1/2)','($x*(1/2))','((1/2)*$x)','(1/2)'] LOOP
+            FOR peer IN SELECT * FROM (VALUES
+                ('1',false,ARRAY[]::text[]),
+                ('CHAR_LENGTH(''a'')',true,ARRAY[]::text[]),
+                ('CHAR_LENGTH(''a'')+0',false,ARRAY[]::text[]),
+                ('$i',true,ARRAY[]::text[]),('$j',true,ARRAY[]::text[]),('$z',true,ARRAY[]::text[]),
+                ('CAST(1 AS INT)',true,ARRAY['GA05']),
+                ('CAST(1 AS INT64)',true,ARRAY['GA05','GV12']),
+                ('0e0',false,ARRAY[]::text[])
+            ) AS t(expr,binary_integer,flags) LOOP
+                declared := CASE WHEN peer.expr='0e0' THEN 'FLOAT64'
+                                 WHEN product='(1/2)' THEN 'DECIMAL(132072,1000)'
+                                 ELSE 'DECIMAL(148455,17383)' END;
+                FOR arm IN SELECT * FROM (VALUES
+                    ('CASE WHEN TRUE THEN @ ELSE # END',true),
+                    ('CASE 1 WHEN 2 THEN # ELSE @ END',true),
+                    ('COALESCE(@,#)',true),
+                    ('CASE WHEN TRUE THEN # ELSE @ END',false),
+                    ('CASE 1 WHEN 2 THEN @ ELSE # END',false),
+                    ('COALESCE(#,@)',peer.expr='$z')
+                ) AS t(body,take_product) LOOP
+                    term := replace(replace(arm.body,'@',product),'#',peer.expr);
+                    q := input.prefix||'RETURN '||term||' AS v';
+                    ASSERT pg_temp.bound_choice(q,args,declared,true),q;
+                    -- Inspect the actual choice under addition at both
+                    -- evaluation sites independently of any output row.
+                    IF input.rows=0 THEN
+                        q := input.prefix||'ORDER BY ('||term||')+0 RETURN ('||term||')+0 AS v';
+                        ASSERT pg_temp.choice_factor(q,args,true,'',declared,declared,'',2),q;
+                    END IF;
+                    q := input.prefix||'RETURN ('||term||')>0 AS v';
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=peer.flags
+                       AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=peer.flags,q;
+                    selected := arm.take_product AND product<>'(1/2)' AND input.rows>0;
+                    underflow := selected AND peer.expr='0e0';
+                    expected := CASE WHEN arm.take_product THEN true WHEN peer.expr='$z' THEN NULL
+                                     ELSE peer.expr<>'0e0' END;
+                    BEGIN
+                        ASSERT (SELECT count(*)=input.rows AND count(*) FILTER
+                                (WHERE v IS NOT DISTINCT FROM expected)=input.rows
+                                FROM gql.request(q,args) t(v boolean)),q;
+                        ASSERT NOT underflow,q;
+                        IF selected AND peer.binary_integer THEN exact_hits := exact_hits+1; END IF;
+                    EXCEPTION WHEN numeric_value_out_of_range THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                        ASSERT underflow AND SQLERRM='double precision out of range'
+                           AND detail='Status: error: data exception - numeric value out of range',q;
+                        range_errors := range_errors+1;
+                    END;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=648 AND exact_hits=114 AND range_errors=18,(n,exact_hits,range_errors);
+END $wide_integer_choices$;
+
+-- §§4.16.5.2 D15 and D19, 20.7 GR 2. The scale needed to
+-- represent x/2 is s+1, but the declared scale of x*(1/2) is
+-- s+1000. For x*(1/3) the last of the 1000 digits matters.
+DO $wide_integer_boundaries$
+DECLARE
+    args gql.parameter[];
+    places int;
+    input record;
+    product text;
+    item record;
+    term text;
+    suffix text;
+    q text;
+    detail text;
+    expected text;
+    overflow boolean;
+    n int := 0;
+    errors int := 0;
+BEGIN
+    FOREACH places IN ARRAY ARRAY[15383,15384,16383] LOOP
+        args := ARRAY[ROW('x',gql.pack_exact_scalar(('1e-'||places)::numeric))::gql.parameter,
+                      ROW('j',gql.pack_property_scalar(9007199254740993::int8))::gql.parameter];
+        FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+                ('MATCH (:SliceEmpty) ',0)) AS t(prefix,rows) LOOP
+            FOREACH product IN ARRAY ARRAY['($x*(1/2))','($x*(1/3))'] LOOP
+                FOR item IN SELECT * FROM (VALUES
+                    ('CASE WHEN TRUE THEN @ ELSE $j END',true),
+                    ('CASE WHEN FALSE THEN @ ELSE $j END',false),
+                    ('COALESCE(@,$j)',true),('COALESCE($j,@)',false)
+                ) AS t(body,take_product) LOOP
+                    term := replace(item.body,'@',product);
+                    q := input.prefix||'RETURN '||term||' AS v';
+                    ASSERT pg_temp.bound_choice(q,args,format('DECIMAL(%s,%s)',132072+places,1000+places),true),q;
+                    expected := CASE WHEN NOT item.take_product THEN '9007199254740993.'||repeat('0',16383)
+                                     WHEN product='($x*(1/2))' THEN '0.'||repeat('0',places)||'5'
+                                     ELSE '0.'||repeat('0',places)||repeat('3',1000) END;
+                    overflow := input.rows>0 AND length(split_part(expected,'.',2))>16383;
+                    IF item.take_product AND NOT overflow THEN
+                        expected := rpad(expected,16385,'0');
+                    END IF;
+                    FOREACH suffix IN ARRAY ARRAY['',' NEXT RETURN v'] LOOP
+                        BEGIN
+                            ASSERT (SELECT count(*)=input.rows AND count(*) FILTER
+                                    (WHERE scale(v)=16383 AND v::text=expected)=input.rows
+                                    FROM gql.request(q||suffix,args) t(v numeric)),q||suffix;
+                            ASSERT NOT overflow,q||suffix;
+                        EXCEPTION WHEN numeric_value_out_of_range THEN
+                            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                            ASSERT overflow AND SQLERRM='GQL exact arithmetic exceeds the supported result precision'
+                               AND detail='Status: error: data exception - numeric value out of range',q||suffix;
+                            errors := errors+1;
+                        END;
+                        n := n+1;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=144 AND errors=24,(n,errors);
+END $wide_integer_boundaries$;
+
+-- Optional integer widths include values carried as SQL numeric.
+-- Check both endpoints after conversion and the reverse choice.
+DO $wide_integer_widths$
+DECLARE
+    args constant gql.parameter[] := ARRAY[ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    bits int;
+    unsigned_type boolean;
+    spelling text;
+    limit_value numeric;
+    endpoint numeric;
+    q text;
+    n int := 0;
+BEGIN
+    FOREACH bits IN ARRAY ARRAY[8,16,32,63,64,128,256] LOOP
+        FOREACH unsigned_type IN ARRAY ARRAY[false,true] LOOP
+            CONTINUE WHEN bits=63 AND NOT unsigned_type;
+            spelling := CASE WHEN bits=63 THEN 'UINT(18)' WHEN unsigned_type THEN 'UINT'||bits ELSE 'INT'||bits END;
+            limit_value := trunc(power(2::numeric,bits-(NOT unsigned_type)::int));
+            FOREACH endpoint IN ARRAY ARRAY[CASE WHEN unsigned_type THEN 0 ELSE -limit_value END,limit_value-1] LOOP
+                q := format('RETURN (CASE WHEN TRUE THEN CAST(%1$s AS %2$s) ELSE $x*(1/2) END)=%1$s AS a,
+                             (CASE WHEN FALSE THEN CAST(%1$s AS %2$s) ELSE $x*(1/2) END)>0 AS b',endpoint,spelling);
+                ASSERT (SELECT count(*)=1 AND bool_and(a IS TRUE AND b IS TRUE)
+                        FROM gql.request(q,args) t(a boolean,b boolean)),q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=26;
+END $wide_integer_widths$;
+
 -- §§20.7, 20.9 and 19.3. NULLIF and its searched CASE expansion
 -- must preserve a wide exact argument through SUM and its comparison.
 DO $nullif_sum$
@@ -9285,8 +9463,6 @@ RELEASE numeric_extrema;
 -- §§20.7 SR 1, 5, 20.21 SR 2–3 and 21.2 SR 67. Check every
 -- intervening sign and ABS, not just the endpoints. The comparison
 -- inside NULLIF and the result arm can have different declarations.
-CREATE FUNCTION pg_temp.choice_factor(text,gql.parameter[],boolean,text,text,text,text,integer)
-RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_choice_factor' LANGUAGE C STRICT;
 DO $choice_factor_sites$
 DECLARE
     args gql.parameter[] := ARRAY[ROW('i',gql.pack_null_parameter('int4'))::gql.parameter,

@@ -1854,6 +1854,14 @@ class InventoryTests(unittest.TestCase):
                     "22.18:SR2", "22.19:SR4"):
             self.assertIn("query_iso_flags/operator_choice_flags", rules[key].tests.split(), key)
         self.assertIn("query_minimum/wide_choice_conversion", rules["20.21:GR5"].tests.split())
+        for key in ("20.7:SR1", "20.7:SR5", "20.7:GR2", "20.21:SR1", "20.21:GR5",
+                    "22.18:SR2", "22.19:SR4", "23.1:22003", "4.16.5.1:D9",
+                    "4.16.5.2:D15", "4.16.5.2:D19"):
+            self.assertIn("query_minimum/wide_integer_choices", rules[key].tests.split(), key)
+            if key != "20.7:SR1":
+                self.assertIn("query_minimum/wide_integer_boundaries", rules[key].tests.split(), key)
+        for key in ("20.7:GR2", "22.19:SR4", "4.16.5.2:D15", "4.16.5.2:D19"):
+            self.assertIn("query_minimum/wide_integer_widths", rules[key].tests.split(), key)
         for key in ("20.21:GR1", "20.21:GR4", "20.21:GR5", "20.21:GR6"):
             self.assertIn("query_minimum/mixed_replay", rules[key].tests.split(), key)
         for key in ("20.21:SR1", "20.21:SR2", "20.21:SR3", "21.2:SR67"):
