@@ -21,7 +21,8 @@ from check_sites import (alias_branch, alias_guard, case_guard, case_sources, ce
                          source_guard, source_probe, terminal_guard,
                          substitution_guard, syntax_parts, temporal_guard, temporal_probe, written_part)
 from check_sql import (average_expectations, clock_expectations, exact_expectations,
-                       expected_result, mantissa_expectations)
+                       expected_result, mantissa_expectations, octet_expectations,
+                       operation_expectations)
 
 
 class AuditTests(unittest.TestCase):
@@ -1056,6 +1057,26 @@ class AuditTests(unittest.TestCase):
                 self.assertEqual(cases[f"mantissa raw {i} {minus}"][1], "42000")
             self.assertEqual(cases[f"mantissa divide 1 {minus}"][1], "22012")
             self.assertEqual(cases[f"mantissa divide 2 {minus}"][1], "22003")
+
+    def test_exact_product_publication(self):
+        cases = operation_expectations()
+        for sign in ("false", "true"):
+            self.assertEqual(cases[f"operation 8 * {sign}"][1], "22003")
+        for i, nested, chain in ((1, "22012", "22012"), (8, "true", "22012"), (11, "22003", "22003")):
+            self.assertEqual(cases[f"operation {i} nested"][1], nested)
+            self.assertEqual(cases[f"operation {i} chain"][1], chain)
+            self.assertEqual(cases[f"operation {i} guarded"][1], "true")
+            self.assertIn("(v IS NULL)::text", cases[f"operation {i} guarded"][0])
+        self.assertIn("(v IS NULL)::text", cases["operation 8 nested"][0])
+
+    def test_octet_null_length(self):
+        cases = octet_expectations()
+        for i in range(6):
+            for op in ("LEFT", "RIGHT"):
+                for length, expected in (("NULL", "42000"), ("CAST(NULL AS INT)", "null")):
+                    query, answer = cases[f"octet slice {i} {op} {length}"]
+                    self.assertIn(f",{length}) AS v", query)
+                    self.assertEqual(answer, expected)
 
     def test_direct_binary32_rounding(self):
         # These decimals collapse to one binary64 value but round to

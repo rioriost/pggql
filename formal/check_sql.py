@@ -823,9 +823,13 @@ def octet_expectations():
     for i, xs in enumerate(CAST_INPUTS):
         x = "CAST(NULL AS BYTES(3))" if xs is None else literal(xs)
         for op in ("LEFT", "RIGHT"):
-            for n in (None, -1, 0, 1, 2, 2**64):
-                size = "NULL" if n is None else str(n)
-                if xs is None or n is None:
+            # The length grammar requires a number. Bare NULL defaults to
+            # BOOL under ID085 before either operand can propagate NULL.
+            for size, result in (("NULL", "42000"), ("CAST(NULL AS INT)", "null")):
+                add(f"slice {i} {op} {size}", f"RETURN {op}({x},{size}) AS v", result)
+            for n in (-1, 0, 1, 2, 2**64):
+                size = str(n)
+                if xs is None:
                     result = "null"
                 elif n < 0:
                     result = "22011"
@@ -1148,26 +1152,55 @@ def operation_expectations():
              ((1, 131071), (10, 0)), ((1, 131071), (1, -1))]
     expected = {}
 
-    def evaluate(a, b, op):
-        x, y = (n * Fraction(10)**e for n, e in (a, b))
-        s, t = max(0, -a[1]), max(0, -b[1])
+    integer_limit = 10**131072
+
+    def operand(atom):
+        n, e = atom
+        return n * Fraction(10)**e, max(0, -e)
+
+    def evaluate(left, right, op):
+        # Parenthesized primaries can already have failed. A NULL only
+        # suppresses the local operation, not a failure in a primary.
+        for value in (left, right):
+            if isinstance(value, str):
+                return value
+        if left is None or right is None:
+            return None
+        x, s = left
+        y, t = right
         if op == "/" and not y:
             return "22012"
         r = {"+": lambda: x+y, "-": lambda: x-y, "*": lambda: x*y, "/": lambda: x/y}[op]()
         scale = {"*": s+t, "/": 1000}.get(op, max(s, t))
-        if scale > 16383:
+        if op == "/":
+            q, rem = divmod(abs(r.numerator) * 10**scale, r.denominator)
+            q += int(rem * 2 >= r.denominator)
+            if r and not q:
+                return "22003"
+            r = Fraction(-q if r < 0 else q, 10**scale)
+        # ID065/ID066 give every intermediate 131072 integral digits.
+        # The declared scale can exceed the PostgreSQL numeric limit.
+        if abs(r) >= integer_limit:
             return "22003"
-        q, rem = divmod(abs(r.numerator) * 10**scale, r.denominator)
-        assert not rem or op == "/"
-        q += int(rem * 2 >= r.denominator)
-        if (r and not q) or q >= 10**(131072 + scale):
+        return r, scale
+
+    def publish(result):
+        if result is None or isinstance(result, str):
+            return result
+        r, declared = result
+        scale = min(declared, 16383)
+        coefficient = r * 10**scale
+        if coefficient.denominator != 1:
+            # Only trailing zeros may be discarded at the SQL boundary.
             return "22003"
+        q = abs(coefficient.numerator)
         shift = 0 if q < 10**2048 else 131070
         q, tail = divmod(q, 10**shift)
         assert tail == 0
         return (q if r >= 0 else -q, shift-scale, scale)
 
     def add(name, expr, a, b, result, integer=False):
+        result = publish(result)
         first = (f"gql.pack_property_scalar(({a[0]})::integer)" if integer else
                  f"gql.pack_exact_scalar({a[0]}e{a[1]})")
         args = (f"ARRAY[('a',{first})::gql.parameter,"
@@ -1188,21 +1221,21 @@ def operation_expectations():
                 x = (-a[0] if negative else a[0], a[1])
                 y = (b[0] if i % 2 else -b[0], b[1])
                 expr = ("-" if negative else "+") + f"$a {op} " + ("$b" if i % 2 else "-$b")
-                add(f"{i} {op} {str(negative).lower()}", expr, a, b, evaluate(x, y, op))
+                add(f"{i} {op} {str(negative).lower()}", expr, a, b, evaluate(operand(x), operand(y), op))
     for i in (1, 8, 11):
         a, b = pairs[i]
         op = "/" if i == 1 else "*"
-        error = evaluate(a, b, op)
-        assert error in ("22003", "22012")
+        inner = evaluate(operand(a), operand(b), op)
         expr = f"$a {op} $b"
-        add(f"{i} nested", f"({expr}) * NULL", a, b, error)
+        add(f"{i} nested", f"({expr}) * NULL", a, b, evaluate(inner, None, "*"))
+        # Without parentheses the NULL is in the same product region.
         add(f"{i} guarded", f"{expr} * NULL", a, b, None)
-        add(f"{i} chain", f"{expr} / 0", a, b, error)
+        add(f"{i} chain", f"{expr} / 0", a, b, evaluate(inner, operand((0, 0)), "/"))
     for n in (-2147483648, 2147483647):
         for b in ((1, -3), (3, -1000)):
             for op in "+-*/":
                 add(f"int {n} {op} {b[1]}", f"$a {op} $b", (n, 0), b,
-                    evaluate((n, 0), b, op), True)
+                    evaluate(operand((n, 0)), operand(b), op), True)
     return expected
 
 
@@ -1547,7 +1580,7 @@ def clock_expectations():
 
 
 def check(sql):
-    if len(re.findall(r"^DO \$", sql, re.M)) != 5130 or sql.count("Lean/SQL mismatch for") != 5145:
+    if len(re.findall(r"^DO \$", sql, re.M)) != 5142 or sql.count("Lean/SQL mismatch for") != 5157:
         raise SystemExit("Review the generated SQL inventory")
     if re.findall(r"^\\warn LEAN-SCOPE (\w+) (\w{5})$", sql, re.M) != STATUSES:
         raise SystemExit("Review the generated request diagnostic markers")
@@ -1661,7 +1694,7 @@ def check(sql):
         raise SystemExit(f"Missing {len(averages)} exact AVG fixtures")
     if arithmetic:
         raise SystemExit(f"Missing arithmetic fixtures {sorted(arithmetic)}")
-    print("Checked 5130 SQL blocks, 5145 comparisons, 24 execution, 29 syntax, 150 lexical, 219 quoted, 15 table, 226 sorting, 120 frame, 121 exact operations, 183 identity, 110 working, 80 linear, 74 joins, 57 model, 138 union, 222 octet, 76 mantissa, 110 choice, 165 terminal, 178 site, 59 agent, 56 private, 66 bag, 58 transfer, 84 closed, 76 inline, 86 correlated, 242 candidate, 26 integer payload, 142 exact assignments, 72 clock conversions, 1323 exact AVG, 24 arithmetic and 104 floating-point expectations.")
+    print("Checked 5142 SQL blocks, 5157 comparisons, 24 execution, 29 syntax, 150 lexical, 219 quoted, 15 table, 226 sorting, 120 frame, 121 exact operations, 183 identity, 110 working, 80 linear, 74 joins, 57 model, 138 union, 234 octet, 76 mantissa, 110 choice, 165 terminal, 178 site, 59 agent, 56 private, 66 bag, 58 transfer, 84 closed, 76 inline, 86 correlated, 242 candidate, 26 integer payload, 142 exact assignments, 72 clock conversions, 1323 exact AVG, 24 arithmetic and 104 floating-point expectations.")
 
 
 if __name__ == "__main__":

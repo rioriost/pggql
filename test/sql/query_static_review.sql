@@ -163,7 +163,7 @@ BEGIN
     BEGIN
         PERFORM FROM gql.request('RETURN 1.0e131072M AS v') AS t(v numeric);
         RAISE EXCEPTION 'accepted out-of-range exact numeric literal';
-    EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
     END;
     PERFORM gql.request('DROP GRAPH review_q');
 

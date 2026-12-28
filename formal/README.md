@@ -749,12 +749,12 @@ the result type of each operation is supplied and the signs of zero are
 identified. The C conversion routines and hardware FMA are outside the proof.
 The 24 arithmetic cases compare binary64 bytes or SQLSTATE through
 `gql.request`. Together with the 29 syntax checks they are part of the
-5,130 SQL blocks and 5,145 comparisons checked by `check_sql.py`.
+5,142 SQL blocks and 5,157 comparisons checked by `check_sql.py`.
 The corpus includes 219 quoted literal checks, 15 binding table checks,
 226 sort and page checks, 120 execution context checks, 121 exact
 arithmetic checks, 183 checks of comparison and distinctness, 110 working
 table checks, 80 program and predicate checks, 74 join and projection
-checks, 57 data model checks, 138 union checks, 222 octet string checks,
+checks, 57 data model checks, 138 union checks, 234 octet string checks,
 76 numeric literal and arithmetic checks, 110 parameter, binding,
 property and conditional checks, 165 checks of graph references, DROP,
 ordering, joins and collation, 178 checks of normalization, references
@@ -774,7 +774,10 @@ A divisor rounded to zero produces `22012`. The exact mantissa model
 computes the coefficient and scale. It does not enforce the engine's
 exact literal limits (§21.2 SR18).
 The octet checks cover slicing and explicit casts, including 18 diagnostic
-sequences for casts. General descriptor propagation remains unverified. The dynamic
+sequences for casts. For both LEFT and RIGHT, the bare NULL length has a
+nonnumeric default type under ID085 and triggers `42000`. A length of
+`CAST(NULL AS INT)` reaches the slice operation and returns NULL.
+General descriptor propagation remains unverified. The dynamic
 dispatch proofs assume a complete static type table and a checked order
 on candidates. They do not verify the C construction of these inputs.
 The catalog model assumes fresh graph
@@ -787,11 +790,18 @@ given a graph pattern result and supplied expression values. The
 identity model separates equality with unknown components from total
 distinctness. The SQL checks include static rejection and nested nulls.
 They do not observe every carrier distinction in the identity model.
-The exact arithmetic model uses signed coefficients and
-decimal scales. It covers the scale limit on products, quotient rounding,
-integer promotion and the first error within a chosen evaluation scope.
-The model assumes the scope and the input descriptors. It does not verify
-the parser or PostgreSQL's numeric implementation.
+The exact arithmetic model checks the 131,072 integral digit budget at
+each operation and preserves the full product scale (§20.21 SR1 and GR5).
+Only the final SQL numeric output caps the scale at 16,383.
+`decimal_publication_loss` proves that an in-range result fails this
+conversion exactly when it would lose a nonzero digit. For example,
+the product of two `1e-8192` exact parameters can be multiplied by NULL
+or divided by zero before output, yielding NULL or `22012` respectively.
+Returning that product directly as numeric raises `22003`.
+The model also covers quotient rounding, integer promotion and the first
+error within a chosen evaluation scope. It assumes the scope, input
+descriptors and sufficient intermediate storage and descriptor capacity.
+The parser and PostgreSQL's numeric implementation remain unverified.
 The context model distinguishes missing declarations from an explicit
 empty type, follows chains of unary productions, and reuses the result
 of an occurrence within one context. Its inputs include the classification

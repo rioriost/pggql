@@ -11045,8 +11045,8 @@ theorem numeric_execution {source : NumericName} {k : NumericKind} {b : ExactBou
 
 /-! ## General exact arithmetic results (§4.16.5.2, §22.19)
 
-A known scale is distinct from a deferred one. These are the limits
-for numeric results, not the narrower DECIMAL(p,s) annotations. -/
+A known scale is distinct from a deferred one. These limits apply to
+materialized numeric results. Arithmetic intermediates can have larger scales. -/
 def generalExact (s : Nat) : Option NumericSpec :=
   if s ≤ 16383 then some ⟨true,131072+s,s⟩ else none
 
@@ -13580,11 +13580,27 @@ theorem exact_product_units (x y : FixedValue) :
       (x.coefficient*y.coefficient) * (10 : Int)^result.scale := by
   simp [DecimalOp.raw,DecimalOp.resultScale,Int.pow_add]
 
+/-- SR1(b) and GR5. A declared arithmetic result has 131072 integral
+digits in this profile. Its scale can exceed the SQL numeric scale.
+The descriptor and intermediate storage must fit the host resources. -/
+def FixedValue.fitsArithmetic (x : FixedValue) : Prop :=
+  x.coefficient.natAbs < 10^(131072+x.scale)
+
+theorem arithmetic_equivalent (x y : FixedValue) (same : x.equivalent y) :
+    x.fitsArithmetic ↔ y.fitsArithmetic := by
+  have eq := congrArg Int.natAbs same
+  simp only [Int.natAbs_mul,Int.natAbs_pow] at eq
+  change x.coefficient.natAbs * 10^y.scale = y.coefficient.natAbs * 10^x.scale at eq
+  unfold FixedValue.fitsArithmetic
+  rw [← Nat.mul_lt_mul_right (show 0 < 10^y.scale from Nat.pow_pos (by decide)),
+    eq, ← Nat.pow_add, Nat.add_right_comm 131072 x.scale y.scale,
+    Nat.pow_add _ (131072+y.scale), Nat.mul_lt_mul_right (Nat.pow_pos (by decide))]
+
 def DecimalOp.calculate (op : DecimalOp) (x y : FixedValue) : Except String FixedValue :=
   if op = .div ∧ y.coefficient = 0 then .error "22012"
   else
     let z := op.raw x y
-    if z.scale > 16383 ∨ z.coefficient.natAbs ≥ 10^(131072+z.scale) then .error "22003"
+    if z.coefficient.natAbs ≥ 10^(131072+z.scale) then .error "22003"
     else if op = .div ∧ x.coefficient ≠ 0 ∧ z.coefficient = 0 then .error "22003"
     else .ok z
 
@@ -13599,20 +13615,15 @@ theorem zero_divisor (op : DecimalOp) (x y : FixedValue) :
 
 theorem nondivision_exact (op : DecimalOp) (x y : FixedValue) (other : op ≠ .div) :
     let z := op.raw x y
-    (op.calculate x y = .ok z ↔ z.fitsGeneral) ∧
-    (op.calculate x y = .error "22003" ↔ ¬z.fitsGeneral) := by
-  simp only [DecimalOp.calculate,other,false_and,↓reduceIte,FixedValue.fitsGeneral]
+    (op.calculate x y = .ok z ↔ z.fitsArithmetic) ∧
+    (op.calculate x y = .error "22003" ↔ ¬z.fitsArithmetic) := by
+  simp only [DecimalOp.calculate,other,false_and,↓reduceIte,FixedValue.fitsArithmetic]
   split <;> simp <;> omega
-
-theorem product_scale_limit (x y : FixedValue) (excess : 16383 < x.scale + y.scale) :
-    DecimalOp.mul.calculate x y = .error "22003" := by
-  apply (nondivision_exact .mul x y (by decide)).2.mpr
-  exact fun fit => Nat.not_le_of_gt excess fit.1
 
 theorem successful_precision (op : DecimalOp) (x y z : FixedValue)
     (ok : op.calculate x y = .ok z) :
     let s := op.resultScale x.scale y.scale
-    generalExact s = some ⟨true,131072+s,s⟩ ∧ z.scale = s ∧ z.fitsGeneral ∧
+    z.coefficient.natAbs < 10^(131072+s) ∧ z.scale = s ∧ z.fitsArithmetic ∧
       z = op.raw x y := by
   simp only [DecimalOp.calculate] at ok
   split at ok
@@ -13623,10 +13634,64 @@ theorem successful_precision (op : DecimalOp) (x y z : FixedValue)
   split at ok
   · contradiction
   cases ok
-  have bounded : (op.raw x y).fitsGeneral :=
-    ⟨Nat.le_of_not_gt (fun hi => h (.inl hi)),Nat.lt_of_not_ge (fun hi => h (.inr hi))⟩
-  have scale : op.resultScale x.scale y.scale ≤ 16383 := bounded.1
-  exact ⟨by simp [generalExact,scale],rfl,bounded,rfl⟩
+  exact ⟨Nat.lt_of_not_ge h,rfl,Nat.lt_of_not_ge h,rfl⟩
+
+/-- Only the completed result crosses the SQL numeric boundary.
+Preserve every fractional digit up to the carrier limit. -/
+def FixedValue.sqlBound (x : FixedValue) : ExactBound :=
+  let s := min x.scale 16383
+  .decimal true (131072+s) s
+
+def FixedValue.publishDecimal (x : FixedValue) : Except String FixedValue :=
+  exactAssignment x x.sqlBound
+
+theorem sql_bound_valid (x : FixedValue) : x.sqlBound.valid := by
+  simp only [FixedValue.sqlBound,ExactBound.valid,decimal_dimensions]
+  omega
+
+theorem decimal_publication (x y : FixedValue) :
+    x.publishDecimal = .ok y ↔
+      y.scale = min x.scale 16383 ∧ y.fitsGeneral ∧ x.equivalent y := by
+  rw [FixedValue.publishDecimal,exact_iff,and_iff_right (sql_bound_valid x)]
+  have valid : y.scale = min x.scale 16383 → (x.sqlBound.admits y.coefficient ↔ y.fitsGeneral) := by
+    intro scale
+    rw [← general_assignment,exact_iff,scale]
+    change _ ↔ x.sqlBound.valid ∧ min x.scale 16383 = min x.scale 16383 ∧
+      x.sqlBound.admits y.coefficient ∧ y.equivalent y
+    simp only [sql_bound_valid,true_and,FixedValue.equivalent,eq_self,and_true]
+  change (y.scale = min x.scale 16383 ∧ _ ∧ _) ↔ _
+  exact and_congr_right fun scale => and_congr_left' (valid scale)
+
+/-- For an arithmetic result already within its integral range, the only
+publication failure is dropping a nonzero digit. Zero and every coefficient
+with enough trailing zeroes survive at the capped scale. -/
+theorem decimal_publication_loss (x : FixedValue) (fit : x.fitsArithmetic) :
+    x.publishDecimal = .error "22003" ↔ ¬ (10 : Int)^(x.scale - 16383) ∣ x.coefficient := by
+  have diff : x.scale - x.sqlBound.scale = x.scale - 16383 := by
+    simp only [FixedValue.sqlBound,ExactBound.scale]
+    omega
+  rw [FixedValue.publishDecimal,exact_failure (sql_bound_valid x),← diff,← exact_digits,← nearest_exact]
+  apply not_congr
+  constructor
+  · rintro ⟨y,scale,admits,same⟩
+    rw [nearest_exact]
+    exact ⟨y.coefficient,by
+      unfold FixedValue.equivalent at same
+      rw [scale] at same
+      exact same.trans (Int.mul_comm ..)⟩
+  · intro same
+    have fits := (arithmetic_equivalent _ _ same).mp fit
+    have bounded : (x.nearest x.sqlBound).fitsGeneral :=
+      ⟨Nat.min_le_right _ _,fits⟩
+    have ok := (decimal_publication _ _).mpr ⟨rfl,bounded,same⟩
+    exact ⟨_,(exact_iff _ _ _).mp ok |>.2⟩
+
+theorem product_scale_limit (x y z : FixedValue)
+    (ok : DecimalOp.mul.calculate x y = .ok z) :
+    z.publishDecimal = .error "22003" ↔
+      ¬ (10 : Int)^(x.scale + y.scale - 16383) ∣ x.coefficient * y.coefficient := by
+  obtain ⟨_,_,fit,rfl⟩ := successful_precision _ _ _ _ ok
+  exact decimal_publication_loss _ fit
 
 theorem quotient_rounding (x y : FixedValue) (nz : y.coefficient ≠ 0) (k : Int) :
     let n := (quotientUnits x y 1000).1
@@ -13649,10 +13714,10 @@ theorem division_range (x y : FixedValue) (nz : y.coefficient ≠ 0) :
     let d := (quotientUnits x y 1000).2
     let z := DecimalOp.div.raw x y
     DecimalOp.div.calculate x y = .error "22003" ↔
-      ¬z.fitsGeneral ∨ (n ≠ 0 ∧ -d < 2*n ∧ 2*n < d) := by
+      ¬z.fitsArithmetic ∨ (n ≠ 0 ∧ -d < 2*n ∧ 2*n < d) := by
   have numerator := (quotient_units x y 1000 nz).2.2
   simp only [DecimalOp.calculate,nz,and_false,↓reduceIte,true_and,
-    ← quotient_underflow x y nz,Ne,numerator,FixedValue.fitsGeneral]
+    ← quotient_underflow x y nz,Ne,numerator,FixedValue.fitsArithmetic]
   split <;> (try split) <;> simp <;> omega
 
 /-! ## Arithmetic guard (§20.21 GR1–5)
@@ -13697,8 +13762,8 @@ theorem first_numeric_error (x : FixedValue) (before after : List (DecimalOp × 
     exact ih _ ok
 
 theorem decimal_intermediate_scale (x : FixedValue) (steps : List (DecimalOp × FixedValue))
-    (z : FixedValue) (ok : decimalChain x steps = .ok z) (valid : x.fitsGeneral) :
-    z.fitsGeneral ∧ z.scale = steps.foldl (fun s item => item.1.resultScale s item.2.scale) x.scale := by
+    (z : FixedValue) (ok : decimalChain x steps = .ok z) (valid : x.fitsArithmetic) :
+    z.fitsArithmetic ∧ z.scale = steps.foldl (fun s item => item.1.resultScale s item.2.scale) x.scale := by
   induction steps generalizing x with
   | nil => cases ok; exact ⟨valid,rfl⟩
   | cons head rest ih =>
@@ -21541,8 +21606,8 @@ def openChain (start : FixedValue) (steps : List (DecimalOp × Bool × FixedValu
 
 theorem dynamic_scale_chain (start : FixedValue) (steps : List (DecimalOp × Bool × FixedValue))
     (z : FixedValue) (ok : openChain start steps = .ok z)
-    (valid : (selectFixed true start).fitsGeneral) :
-    z.fitsGeneral ∧ z.scale = steps.foldl
+    (valid : (selectFixed true start).fitsArithmetic) :
+    z.fitsArithmetic ∧ z.scale = steps.foldl
       (fun n s => s.1.resultScale n (selectFixed s.2.1 s.2.2).scale) (selectFixed true start).scale := by
   obtain ⟨fits,scale⟩ := decimal_intermediate_scale _ _ _ ok valid
   exact ⟨fits,by simpa only [List.foldl_map] using scale⟩

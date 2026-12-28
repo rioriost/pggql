@@ -3016,6 +3016,13 @@ private def decimalOpText : DecimalOp → String
   | .mul => "*"
   | .div => "/"
 
+/-- Handle the numeric output descriptor only after evaluating the expression.
+A nested primary and a chain prefix remain arithmetic values. -/
+private def numericOutput (value : DecimalInput) : DecimalInput :=
+  match value with
+  | .ok (some z) => z.publishDecimal.map some
+  | other => other
+
 /-- Compare numeric equality and scale separately. Compress runs of zeroes
 in extreme expected results by an exact power-of-ten factor. -/
 private def decimalCheck (name expr : String) (a b : DecimalAtom)
@@ -3024,7 +3031,7 @@ private def decimalCheck (name expr : String) (a b : DecimalAtom)
     else s!"gql.pack_exact_scalar({a.spelling})"
   let args := s!"ARRAY[('a',{input})::gql.parameter,('b',gql.pack_exact_scalar({b.spelling}))::gql.parameter]"
   let fromExpr := s!"gql.request('RETURN {expr} AS v',{args}) AS q(v numeric)"
-  let (projection,expected) ← match result with
+  let (projection,expected) ← match numericOutput result with
     | .error e => pure ("v::text",e)
     | .ok none => pure ("(v IS NULL)::text","true")
     | .ok (some z) => do
@@ -3072,8 +3079,46 @@ example : DecimalOp.mul.raw ⟨-1,8191⟩ ⟨-1,8192⟩ = ⟨1,16383⟩ := by de
 example : quotientUnits ⟨-7,2⟩ ⟨-3,1⟩ 2 = (7000,300) := by decide
 example : DecimalOp.div.calculate ⟨0,16383⟩ ⟨0,1⟩ = .error "22012" :=
   (zero_divisor ..).mpr ⟨rfl,rfl⟩
-example : DecimalOp.mul.calculate ⟨0,16383⟩ ⟨0,1⟩ = .error "22003" :=
-  product_scale_limit _ _ (by decide)
+example : DecimalOp.mul.calculate ⟨0,16383⟩ ⟨0,1⟩ = .ok ⟨0,16384⟩ ∧
+    (FixedValue.mk 0 16384).publishDecimal = .ok ⟨0,16383⟩ := by
+  constructor
+  · exact (nondivision_exact .mul ⟨0,16383⟩ ⟨0,1⟩ (by decide)).1.mpr
+      (Nat.pow_pos (by decide))
+  · exact (decimal_publication _ _).mpr ⟨rfl,⟨Nat.le_refl _,Nat.pow_pos (by decide)⟩,
+      by simp only [FixedValue.equivalent,Int.zero_mul]⟩
+
+example : (FixedValue.mk (-10) 16384).publishDecimal = .ok ⟨-1,16383⟩ := by
+  apply (decimal_publication _ _).mpr
+  refine ⟨rfl,⟨Nat.le_refl _,?_⟩,?_⟩
+  · exact Nat.lt_of_lt_of_le (show 1 < 10^1 by decide)
+      (Nat.pow_le_pow_right (by decide) (by decide))
+  · have eq (n : Nat) : -10 * (10:Int)^n = -1 * (10:Int)^(n+1) := by
+      rw [Int.pow_succ,Int.neg_mul,Int.neg_mul,Int.one_mul,Int.mul_comm]
+    exact eq 16383
+
+example : let x : FixedValue := ⟨1,8192⟩
+    let product := DecimalOp.mul.guard (.ok (some x)) (.ok (some x))
+    product = .ok (some ⟨1,16384⟩) ∧ numericOutput product = .error "22003" ∧
+    DecimalOp.mul.guard product (.ok none) = .ok none ∧
+    decimalChain x [(.mul,x),(.div,⟨0,0⟩)] = .error "22012" := by
+  let x : FixedValue := ⟨1,8192⟩
+  have ok : DecimalOp.mul.calculate x x = .ok ⟨1,16384⟩ :=
+    (nondivision_exact .mul x x (by decide)).1.mpr
+      (Nat.lt_of_lt_of_le (show 1 < 10^1 by decide) (Nat.pow_le_pow_right (by decide) (by decide)))
+  have fail := (product_scale_limit _ _ _ ok).mpr (by decide)
+  have nested : DecimalOp.mul.guard (.ok (some x)) (.ok (some x)) = .ok (some ⟨1,16384⟩) := by
+    simp [DecimalOp.guard,Bind.bind,Except.bind,ok]
+    rfl
+  change _ ∧ _ ∧ _ ∧ decimalChain x [(.mul,x),(.div,⟨0,0⟩)] = _
+  refine ⟨nested,?_,?_,?_⟩
+  · change numericOutput (DecimalOp.mul.guard (.ok (some x)) (.ok (some x))) = _
+    rw [nested,numericOutput,fail]
+    rfl
+  · rw [show DecimalOp.mul.guard (.ok (some (FixedValue.mk 1 8192)))
+      (.ok (some ⟨1,8192⟩)) = _ from nested]
+    rfl
+  · have div := (zero_divisor .div ⟨1,16384⟩ ⟨0,0⟩).mpr ⟨rfl,rfl⟩
+    simp [decimalChain,Except.bind,ok,div]
 
 private def identityInt (n : Int) := Observed.number false ⟨n,0⟩
 
@@ -3822,8 +3867,11 @@ private def emitOctetConversionChecks : IO Unit := do
   for (value,i) in source.zipIdx do
     let x := (value.map octetLiteral).getD "CAST(NULL AS BYTES(3))"
     for (op,right) in [("LEFT",false),("RIGHT",true)] do
+      -- ID085 gives the bare NULL a nonnumeric type. A typed NULL
+      -- reaches the numeric length semantics of octetSlice.
+      octetCheck s!"slice {i} {op} NULL" s!"RETURN {op}({x},NULL) AS v" "42000"
       for size in ([none,some (-1),some 0,some 1,some 2,some 18446744073709551616] : List (Option Int)) do
-        let n := (size.map toString).getD "NULL"
+        let n := (size.map toString).getD "CAST(NULL AS INT)"
         octetCheck s!"slice {i} {op} {n}" s!"RETURN {op}({x},{n}) AS v"
           (octetAnswer (octetSlice right value size))
 

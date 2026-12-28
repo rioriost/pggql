@@ -199,7 +199,7 @@ GROUPS = {
     "numeric_comparison": ("22.20", "Descriptor precision comparison before structural tie-breaks"),
     "float_descriptor_grid": ("4.16.5.5", "Connection to binary32 and binary64 arithmetic grids only"),
     "NumericKind.bound": ("4.16.5.2 22.10", "Coefficient ranges and execution of bounded exact one-leaf conversions"),
-    "generalExact": ("4.16.5.2", "Known scale and integral digit bounds of general exact numeric results"),
+    "generalExact": ("4.16.5.2", "Known scale and integral digit bounds of materialized general exact numeric results"),
     "general_join": ("4.16.5.2 22.19", "Scale join for two general exact results, without runtime inference or NULL"),
     "decimal_dimensions": ("4.16.5.4 18.9", "Independent integral and fractional budgets, full-width name for known general scale"),
     "integralDigits": ("4.16.5.2 22.10", "Wide decimal digit count on canonical numeric output and full-width store assignment"),
@@ -261,7 +261,9 @@ GROUPS = {
     "DecimalOp": ("4.16.5.2 20.21", "Request exact arithmetic scales and signs over finite general decimals"),
     "quotientUnits": ("20.21", "Normalize negative denominators and scale both operands into target units"),
     "DecimalOp.raw": ("4.16.5.2 20.21", "Exact sum, difference and product before range checks"),
-    "DecimalOp.calculate": ("20.21", "Full precision and scale, no GA01, division by zero and product scale failure"),
+    "FixedValue.fitsArithmetic": ("4.16.5.2 20.21", "Integral digit budget at the declared scale. Assumes sufficient descriptor and intermediate storage"),
+    "DecimalOp.calculate": ("20.21", "Arithmetic before numeric output. Full product scale, integer overflow and division by zero without GA01"),
+    "FixedValue.sqlBound": ("4.16.5.2 20.21", "SQL numeric result after arithmetic. Discard only trailing zeroes beyond the display scale"),
     "quotient_rounding": ("20.21", "One rounding at scale 1000, ties away from zero and nonzero underflow"),
     "DecimalInput": ("20.21", "Null guard for one supplied region and first failure of a left-to-right chain"),
     "productGuard": ("20.21", "Three primary operands or an independent nested primary. Parse boundaries supplied"),
@@ -826,7 +828,7 @@ def declarations(out):
         for clause in clauses.split():
             links.setdefault(clause, []).append(name)
     examples = len(re.findall(r"^example\b", tests, re.M))
-    if set(GROUPS) != seen or (len(rows), len(theorems), examples) != (4410, 2509, 1576):
+    if set(GROUPS) != seen or (len(rows), len(theorems), examples) != (4417, 2513, 1578):
         raise ValueError("Lean inventory changed, review the declaration boundaries")
     write_table(out / "declarations.csv", ["line", "kind", "name", "clauses", "scope"], rows)
     commands = "\n".join("#print axioms " + name for name in theorems)
