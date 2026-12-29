@@ -1,3 +1,85 @@
+<a id="p1-null940"></a>
+## P1　実行失敗を含む回帰の取引を分離（2026-12-29 JST）
+
+`codex/p1-plan-470e17a` で `b2073d1` から継続。ローカル main は `470e17a`。
+検証候補 `13a24a9dfbb1bc4d456dbe2ff2586bd3cc4060de`（tree `bab711b83d34f934df0d6f9fd0bd65883de8c514`）。
+**P1 は未達**。[計画](docs/p1_plan_ja.md)と[部分 118 件](.local-work/p0/p1-null940/13a24a9/open.csv)。
+[整数 CAST](HANDOFF.md#p1-null870)の宣言尺度 0 の回帰を含む。§4.16.5.1 D8 は合格、
+D9 と §20.21 SR2 全体は部分。今回の候補は試験の変更で、製品の失敗後の挙動は従来どおり。
+
+### §4.6.2 D5 の準備
+
+- SQL 22 本、[型検査](test/types.c)、[クライアント](test/client.c)、
+  [アップグレード](test/t/003_upgrade.pl)と[セッション](test/t/004_session.pl)を変更。
+  実行エラーを捕捉して診断を検査し、副取引を抜けてからホスト取引を取り消す。
+  共有するデータは事前に確定するか各回で作成する。削除後に同じ ID を再挿入する場合は
+  予約した取引を維持し、古い参照を保存する。EXISTS のゼロ除算と未到達の対照 15 件は
+  C が問い合わせと到達可否を一時表に入れ、SQL 側で 8 件のゼロ除算と診断を個別に照合する。期待出力の変更なし。
+- 中間候補 `8f3dd7e` で C 検査の戻り値を配列に変えたため、[静的検査 3 件と台帳生成](.local-work/p0/p1-null930/8f3dd7e/static.log)が失敗した。前候補の結果を除外し、`13a24a9` で真偽値の検査を復元。
+  [該当 3 件](.local-work/p0/p1-null933/site-check.log)から 4 構成まで再実行した。
+- [分割前後](.local-work/p0/p1-null924/compare.log)と
+  [候補に観測を加えた別ビルド](.local-work/p0/p1-null941/check.log)で両版を照合。
+  SQL 22 本の実行失敗 6,143 件はファイル別・SQLSTATE 別に一致。全 SQL では 6,144 件。
+  最初の失敗後に同じ取引で始まる手続きは 139 取引 63,074 回から 3 取引 38 回へ減った。
+  残りは request_stack 2、host_recovery 34、read_effects 2。
+  TAP 003・004・005・007 はそれぞれ 3,097 → 0、1,201 → 2、17 → 2、24 → 24 回。
+  実行開始前の `40001` 11 件と `40P01` 4 件は別集計。これらの計測を合格には加えない。
+
+### 次の製品修正に向けた試作
+
+**再開には [13a24a9 用の最新差分](.local-work/p0/p1-null942/trial.patch)を使う。**
+`git apply --check .local-work/p0/p1-null942/trial.patch` で確認可能。条件付き DDL、
+診断順序、セッションの保持、競合後の読み取りを検査にした。候補の 9 ファイルを
+差し替えた [Bookworm での試行](.local-work/p0/p1-null942/check.log)では PG18.7・19.0 とも
+SQL 2 本と TAP 004・005・007・008 の 264 件を通過。未適用で台帳の根拠と
+取引の説明は未更新。4 構成の判定には算入しない。
+
+- §4.6.2 D5～6、§4.6.4、§4.7.3 L1.7(b)、§8.3 GR2～3。実行失敗は取消しの試行を
+  要する。保存点を戻しても失敗した手続きの後に同じ取引で新たな手続きを実行させない。
+  ホストの確定・二相準備を拒否する既存の条件には実行前の競合も含む。
+  ホストの診断 `25P02` と、実行開始前の競合後に読み取りを許す範囲は検討中。
+- [先行試作](.local-work/p0/p1-null932/18/trial1/trial.diff)は通常の開始に加え、
+  条件付きグラフ・グラフ型の作成と削除で変更を省略する 4 経路も、通知の直前に検査する。
+  [両版で同じ差分を照合](.local-work/p0/p1-null932/check.log)。
+  対象 SQL 2 本、TAP 004・005・007 の 162 件のほか、実行中のゼロ除算・競合による
+  18 件の拒否と 30 件の対照を確認した。既存の名前解決と EXECUTE 権限の診断、
+  SESSION CLOSE を伴う要求と直接の SQL 呼び出しも[別途検査](.local-work/p0/p1-null932/extra.sql)した。
+- [008 の追加観測](.local-work/p0/p1-null932/18/agents2/agents.diff)では両版とも、
+  古いスナップショットで読み取り開始前に失敗した 8 件、デッドロック 8 件（ホスト 4 件含む）で
+  後続の読み取りが成功。同じ `40001` でも DROP と置換の実行中に失敗した 16 件では拒否。
+  [条件付き DDL 等](.local-work/p0/p1-null932/test.sql)の診断優先順位も確認した。
+  外側の取引に残る変更の可視性、実際の取消しと終了までの整合性は未解決。D5 は部分。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-null940/13a24a9/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 704 ファイル、規格索引、Unicode と PG19 の入力、静的検査 48 件を確認。
+各構成で対象 SQL 23、単独クライアント TAP 10、[追加の TAP 003・004](.local-work/p0/p1-null940/extras.log)
+138 件と、全 SQL 48、分離 23、全 TAP 8 ファイル 427 件、構成別 Unicode 試験が通過。
+skip・TODO なし。[配布モジュールと追加検査](.local-work/p0/p1-null940/13a24a9/verify-aux.log)も照合。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU 76・78）と Unicode 同期（Trixie） | 1,208 / 1,326 | 118 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,204 / 1,326 | 118 | 4 | 6 / 12 |
+
+[従来の 1,325 件](.local-work/p0/p1-null940/13a24a9/compare.log)では 4 構成とも合格 1,207。
+追加は §23.1 D9。共有 ICU 72 の未検証は Unicode 版、UTS #10、UAX #15、UAX #31。
+台帳 3,651 行は検証済みの `f8b8abc` と一致。[807 方向](.local-work/p0/p1-null940/13a24a9/routes.log)の要審査は 630 件。
+amd64、Dockerfile、Lean と Frama-C の全工程は今回未検証。タグ・公開・リモート更新なし。
+
+- 入力アーカイブ SHA-256　`0cf50a6f1cea76b82c1b5bd94d9a03197ed08d946acc979fb3c106bfa6666826`
+- 実行指紋　`dd92eda70995f6f63a9e057bd7d5200b7c668a281d8eaac4ddd82c5f8c070ccf`
+- 審査指紋　`b85f3077edcdd0365804cefd9c204615d85e40e82e0655336ce28f52fab48253`
+- 対象 4 構成の台帳 SHA-256　`3c22d41dfcd230af36cc574c47b443489b8673e240377e9f4683865800f339a2`
+- [保管一覧](.local-work/p0/p1-null940/evidence.sha256) 289 件の SHA-256　`0a7444379148738d00d3f74f88e9c1a980daacbcf97e463e4e83e734fc74d42e`
+
+[展開した 704 ファイルと生成物 9 点](.local-work/p0/p1-null940/13a24a9/cleanup.json) 431,002,682 バイトと
+[試作用アーカイブ 15 点](.local-work/p0/p1-null924/removed.json) 101,986,816 バイトを削除。大きな失敗ログは圧縮した。
+不合格候補の[複製・生成物](.local-work/p0/p1-null930/8f3dd7e/cleanup.json) 431,005,837 バイト、
+[再試験](.local-work/p0/p1-null933/removed.txt)と[試作](.local-work/p0/p1-null942/removed.txt)の一時アーカイブも削除した。
+リポジトリ直下で `bash .local-work/p0/p1-null940/finish.sh` を再実行すると保管分と Git 入力を照合できる。
+
 <a id="p1-null920"></a>
 ## P1　取引終了中の最初の要求とカーソルの保存（2026-12-29 JST）
 
