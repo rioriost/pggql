@@ -48581,7 +48581,7 @@ bind_exists_unit_scalar(const GqlScalarExpr *expr, const GqlValueType *record,
 					!expr->left->value.bound_reference)
 					return false;
 				expr = expr->left;
-				/* FALLTHROUGH */
+				pg_fallthrough;
 			case GQL_SCALAR_LITERAL:
 				if (!expr->value.bound_reference)
 					return exists_heading_projection(expr);
@@ -52811,12 +52811,37 @@ stored_scalar_property(const GqlScalarExpr *expr)
  * the same exact member and a much larger declared scale. Follow a
  * direct column through NEXT only while its producer is unambiguous. */
 static bool
-stored_numeric_operand(const GqlScalarExpr *expr)
+stored_numeric_input(const GqlScalarExpr *expr, HTAB **seen)
 {
 	const GqlExpr *origin;
 
-	if (!expr->request_semantics)
+	check_stack_depth();
+	if (!expr || !expr->request_semantics)
 		return false;
+	/* §20.7 SR 1 and 5. Neither a selector nor a comparison
+	 * value can supply a stored result. A bare NULL adds no
+	 * numeric alternative. Require at least one stored arm. */
+	if (expr->kind == GQL_SCALAR_NULLIF)
+		return stored_numeric_input(expr->left, seen);
+	if (is_choice(expr))
+	{
+		List	   *results = choice_results(expr);
+		ListCell   *cell;
+		bool		stored = false;
+
+		foreach(cell, results)
+		{
+			const GqlScalarExpr *arm = lfirst(cell);
+
+			if (!arm || untyped_null_literal(arm))
+				continue;
+			stored = stored_numeric_input(arm, seen);
+			if (!stored)
+				break;
+		}
+		list_free(results);
+		return stored;
+	}
 	if (expr->kind == GQL_SCALAR_PROPERTY)
 		return stored_scalar_property(expr);
 	if (expr->kind != GQL_SCALAR_REFERENCE || !expr->reference->map_property)
@@ -52827,11 +52852,41 @@ stored_numeric_operand(const GqlScalarExpr *expr)
 	while (origin->unit_extremum && origin->map_property && origin->operand)
 		origin = projection_origin(origin->operand);
 	if (origin->kind == GQL_EXPR_COMPOUND)
-		return stored_scalar_property(origin->compound);
+	{
+		const GqlScalarExpr *compound = origin->compound;
+
+		if (!conditional_operand(compound))
+			return stored_scalar_property(compound);
+		/* NEXT columns may form a DAG. Only revisit a producer
+		 * after its result arms have been checked successfully. */
+		if (!*seen)
+		{
+			HASHCTL		ctl = {.keysize = sizeof(origin), .entrysize = sizeof(origin)};
+
+			*seen = hash_create("GQL stored numeric choices", 8, &ctl, HASH_ELEM | HASH_BLOBS);
+		}
+		if (hash_search(*seen, &origin, HASH_FIND, NULL))
+			return true;
+		if (!stored_numeric_input(compound, seen))
+			return false;
+		hash_search(*seen, &origin, HASH_ENTER, NULL);
+		return true;
+	}
 	return origin->kind == GQL_EXPR_PROPERTY && origin->map_property &&
 		!origin->cast_map_property && !integer_property_cast(origin) &&
 		!origin->property_exists && !origin->pattern_property && !origin->elementwise &&
 		!origin->source_column && !origin->select_input_owner && !origin->operand;
+}
+
+static bool
+stored_numeric_operand(const GqlScalarExpr *expr)
+{
+	HTAB	   *seen = NULL;
+	bool		stored = stored_numeric_input(expr, &seen);
+
+	if (seen)
+		hash_destroy(seen);
+	return stored;
 }
 
 /* A shared program can substitute an operator or an operand below

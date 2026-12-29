@@ -16261,7 +16261,7 @@ pg_gql_test_union_component(PG_FUNCTION_ARGS)
 	bool		missing;
 	Datum		value;
 
-	VERIFY((PG_NARGS() >= 3 && PG_NARGS() <= 5) || PG_NARGS() == 7 || PG_NARGS() == 8);
+	VERIFY(PG_NARGS() >= 3 && PG_NARGS() <= 8);
 	VERIFY(!PG_ARGISNULL(0) && !PG_ARGISNULL(1));
 	VERIFY(PG_NARGS() < 4 || !PG_ARGISNULL(3));
 	missing = PG_ARGISNULL(2);
@@ -16290,6 +16290,12 @@ pg_gql_test_union_component(PG_FUNCTION_ARGS)
 	{
 		VERIFY(!property && !PG_ARGISNULL(4));
 		VERIFY(field->deferred_exact_scale == PG_GETARG_BOOL(4));
+	}
+	if (PG_NARGS() == 6)
+	{
+		VERIFY(!PG_ARGISNULL(5));
+		VERIFY(field->deferred_scale_limit == PG_GETARG_INT32(5));
+		VERIFY(projected->deferred_scale_limit == field->deferred_scale_limit);
 	}
 	if (PG_NARGS() >= 7)
 	{

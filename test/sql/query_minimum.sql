@@ -11183,6 +11183,65 @@ END $bound_slice_extrema$;
 ROLLBACK;
 DROP FUNCTION pg_temp.slice_extrema(text,text,gql.parameter[],integer,boolean);
 
+-- §§20.7 SR 1 and 5, 20.21 SR 1–2. Distinguish an unknown scale with
+-- a finite upper bound from a final scale equal to that same bound.
+CREATE FUNCTION pg_temp.stored_choice(text,integer,gql.property_scalar,gql.parameter[],boolean,integer)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_union_component' LANGUAGE C;
+BEGIN;
+DO $stored_choice_bounds$
+DECLARE
+    params gql.parameter[];
+    owner gql.property_scalar;
+    h int;
+    term text;
+    base text;
+    mode text;
+    q text;
+    v gql.property_scalar;
+    checks int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:BoundA {v:1})-[:BoundArc {v:1}]->(:BoundB)');
+    FOR owner IN
+        SELECT gql.pack_node_reference('ctx25',id)::gql.property_scalar FROM ctx25.nodes WHERE 'BoundA'=ANY(labels)
+        UNION ALL SELECT gql.pack_edge_reference('ctx25',id)::gql.property_scalar FROM ctx25.edges WHERE label='BoundArc'
+    LOOP
+        FOREACH h IN ARRAY ARRAY[16382,16383] LOOP
+            params := ARRAY[ROW('r',owner)::gql.parameter,
+                            ROW('p',gql.pack_exact_scalar(2.0000))::gql.parameter,
+                            ROW('h',gql.pack_exact_scalar(round(1::numeric,h)))::gql.parameter];
+            FOREACH base IN ARRAY ARRAY['$r.v','COALESCE(NULL,$r.v,$r.v)',
+                'CASE WHEN TRUE THEN $r.v ELSE (NULL) END','CASE 1 WHEN 1 THEN $r.v END',
+                'NULLIF($r.v,$p*$h)','COALESCE(NULLIF($r.v,NULL),$r.v)'] LOOP
+                FOREACH mode IN ARRAY ARRAY['plain','min','max','next','repeat'] LOOP
+                    term := CASE mode WHEN 'min' THEN 'MIN('||base||')'
+                              WHEN 'max' THEN 'MAX('||base||')'
+                              WHEN 'next' THEN 'x' WHEN 'repeat' THEN 'y' ELSE base END;
+                    q := CASE WHEN mode IN ('next','repeat') THEN 'RETURN '||base||' AS x NEXT ' ELSE '' END||
+                         CASE WHEN mode='repeat' THEN 'RETURN COALESCE(x,x) AS y NEXT ' ELSE '' END||
+                         'RETURN +'||term||'+$h AS v';
+                    SELECT t.v INTO STRICT v FROM gql.request(q,params) t(v gql.property_scalar);
+                    ASSERT (gql.unpack_numeric_scalar(v)).exact=2,q;
+                    ASSERT pg_temp.stored_choice(q,16383,v,params,h=16382,CASE h WHEN 16382 THEN 16383 ELSE 0 END),q;
+                    checks := checks+1;
+                END LOOP;
+                q := 'RETURN -('||base||')*$p AS v';
+                SELECT t.v INTO STRICT v FROM gql.request(q,params) t(v gql.property_scalar);
+                ASSERT (gql.unpack_numeric_scalar(v)).exact=-2,q;
+                ASSERT pg_temp.stored_choice(q,16383,v,params,true,16387),q;
+                checks := checks+1;
+            END LOOP;
+            -- A wider computed alternative matters even when never evaluated.
+            q := 'RETURN (+CASE WHEN TRUE THEN $r.v ELSE $r.v*$p END)+$h AS v';
+            SELECT t.v INTO STRICT v FROM gql.request(q,params) t(v gql.property_scalar);
+            ASSERT (gql.unpack_numeric_scalar(v)).exact=2,q;
+            ASSERT pg_temp.extremum_domain(q,16383,v,params,true),q;
+        END LOOP;
+    END LOOP;
+    ASSERT checks=144,checks;
+END $stored_choice_bounds$;
+ROLLBACK;
+DROP FUNCTION pg_temp.stored_choice(text,integer,gql.property_scalar,gql.parameter[],boolean,integer);
+
 DROP FUNCTION pg_temp.extremum_domain(text,integer,gql.property_scalar,gql.parameter[],boolean);
 
 -- §§20.7 SR 1, 5, 20.21 SR 2–3 and 21.2 SR 67. Check every
