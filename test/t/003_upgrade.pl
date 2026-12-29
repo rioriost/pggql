@@ -138,12 +138,21 @@ my $wide_requests = q{
 is($node->safe_psql('postgres', $wide_requests), 'wide exact requests checked',
     'fresh catalog executes wide exact arithmetic, division, choices, guards and numeric output');
 
-is($node->safe_psql('postgres', q{
-    BEGIN;
+# §4.6.2 D5. Keep each deliberately incomplete catalog across rollbacks
+# without changing the installation used by the actual upgrade tests.
+my $legacy_helpers = sub {
+    my ($sql) = @_;
+    $node->safe_psql('postgres', 'CREATE DATABASE legacy_helpers TEMPLATE postgres');
+    my $output = $node->safe_psql('legacy_helpers', 'SET plpgsql.check_asserts = on;' . $sql);
+    $node->safe_psql('postgres', 'DROP DATABASE legacy_helpers');
+    return $output;
+};
+
+is($legacy_helpers->(q{
     SELECT gql.request('CREATE GRAPH upgrade_extrema ANY');
     SELECT gql.request('SESSION SET GRAPH upgrade_extrema');
     SELECT gql.request('INSERT (:One)');
-    CREATE FUNCTION pg_temp.old_extrema_status() RETURNS text LANGUAGE plpgsql AS $$
+    CREATE PROCEDURE pg_temp.old_extrema_status(OUT state text) LANGUAGE plpgsql AS $$
     DECLARE
         product text := '((1/3)'||repeat('*(1/3)',16)||')';
         fn text;
@@ -152,7 +161,6 @@ is($node->safe_psql('postgres', q{
         actual integer;
         nonnull integer;
         all_true boolean;
-        state text;
         previous_state text;
     BEGIN
         FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
@@ -168,12 +176,12 @@ is($node->safe_psql('postgres', q{
                 END;
                 ASSERT previous_state IS NULL OR previous_state=state,q;
                 previous_state := state;
+                IF state='22003' THEN ROLLBACK; END IF;
             END LOOP;
         END LOOP;
-        RETURN state;
     END $$;
-    CREATE FUNCTION pg_temp.check_extrema_choices(states text[], add_states text[] DEFAULT NULL)
-        RETURNS void LANGUAGE plpgsql AS $$
+    CREATE PROCEDURE pg_temp.check_extrema_choices(states text[], add_states text[] DEFAULT NULL)
+        LANGUAGE plpgsql AS $$
     DECLARE
         p text := '((1/3)'||repeat('*(1/3)',16)||')';
         divided text := '(('||p||'/'||p||')*'||p||')';
@@ -230,15 +238,14 @@ is($node->safe_psql('postgres', q{
                             ASSERT details='Status: error: data exception - numeric value out of range',q;
                         END;
                         ASSERT state=wanted,q||': '||state||' expected '||wanted;
+                        IF state='22003' THEN ROLLBACK; END IF;
                     END LOOP;
                 END LOOP;
             END LOOP;
         END LOOP;
     END $$;
-    DO $$ BEGIN
-        PERFORM pg_temp.check_extrema_choices(ARRAY['00000','00000','00000','00000']);
-    END $$;
-    SELECT pg_temp.old_extrema_status();
+    CALL pg_temp.check_extrema_choices(ARRAY['00000','00000','00000','00000']);
+    CALL pg_temp.old_extrema_status(NULL);
     DO $$
     DECLARE
         signature constant text := 'gql._wide_exact_to_float8(bytea)';
@@ -253,12 +260,14 @@ is($node->safe_psql('postgres', q{
             IF i=2 THEN
                 EXECUTE 'CREATE FUNCTION '||signature||' RETURNS float8 LANGUAGE sql AS ''SELECT 1::float8''';
             END IF;
+            COMMIT;
             BEGIN
                 PERFORM FROM gql.request(q) t(v float8);
                 RAISE EXCEPTION 'used an unavailable wide result conversion';
             EXCEPTION WHEN numeric_value_out_of_range THEN
                 ASSERT SQLERRM='GQL exact arithmetic exceeds the supported result precision';
             END;
+            ROLLBACK;
             ASSERT (SELECT v FROM gql.request('RETURN (CASE 1 WHEN 1 THEN '||p||
                     ' ELSE 0 END)>0 AS v') t(v boolean));
         END LOOP;
@@ -281,12 +290,14 @@ is($node->safe_psql('postgres', q{
             IF i=2 THEN
                 EXECUTE 'CREATE FUNCTION '||signature||' RETURNS float8 LANGUAGE sql AS ''SELECT 1::float8''';
             END IF;
+            COMMIT;
             BEGIN
                 PERFORM FROM gql.request(q) t(v float8);
                 RAISE EXCEPTION 'used an unavailable mixed arithmetic helper';
             EXCEPTION WHEN numeric_value_out_of_range THEN
                 ASSERT SQLERRM='GQL exact arithmetic exceeds the supported result precision';
             END;
+            ROLLBACK;
         END LOOP;
         EXECUTE 'DROP FUNCTION '||signature;
         EXECUTE definition;
@@ -315,12 +326,14 @@ is($node->safe_psql('postgres', q{
                         ' LANGUAGE sql AS '||quote_literal('SELECT NULL::'||
                             CASE helper WHEN 'exact' THEN 'bytea' ELSE 'float8' END);
                 END IF;
+                COMMIT;
                 BEGIN
                     PERFORM FROM gql.request(q) t(v float8);
                     RAISE EXCEPTION 'used an unavailable replay helper %',signature;
                 EXCEPTION WHEN numeric_value_out_of_range THEN
                     ASSERT SQLERRM='GQL exact arithmetic exceeds the supported result precision';
                 END;
+                ROLLBACK;
             END LOOP;
             EXECUTE 'DROP FUNCTION '||signature;
             EXECUTE definition;
@@ -350,12 +363,14 @@ is($node->safe_psql('postgres', q{
                     -- Restore the same signature without extension membership.
                     EXECUTE definition;
                 END IF;
+                COMMIT;
                 BEGIN
                     PERFORM FROM gql.request(q) t(v float8);
                     RAISE EXCEPTION 'used an unavailable deferred helper %',signature;
                 EXCEPTION WHEN numeric_value_out_of_range THEN
                     ASSERT SQLERRM='GQL exact multiplication exceeds the supported result scale';
                 END;
+                ROLLBACK;
             END LOOP;
             EXECUTE 'DROP FUNCTION '||signature;
             EXECUTE definition;
@@ -366,16 +381,12 @@ is($node->safe_psql('postgres', q{
 
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
-    DO $$ BEGIN
-        PERFORM pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
-    END $$;
-    SELECT pg_temp.old_extrema_status();
+    CALL pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
+    CALL pg_temp.old_extrema_status(NULL);
     CREATE FUNCTION gql._wide_exact_compare(bytea,bytea) RETURNS integer
         LANGUAGE sql AS 'SELECT 0';
-    DO $$ BEGIN
-        PERFORM pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
-    END $$;
-    SELECT pg_temp.old_extrema_status();
+    CALL pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
+    CALL pg_temp.old_extrema_status(NULL);
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     CREATE FUNCTION gql._wide_exact_compare(bytea,bytea) RETURNS integer
         AS '$libdir/pg_gql','pg_gql_wide_exact_compare'
@@ -383,16 +394,12 @@ is($node->safe_psql('postgres', q{
     ALTER EXTENSION pg_gql ADD FUNCTION gql._wide_exact_compare(bytea,bytea);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
-    DO $$ BEGIN
-        PERFORM pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
-    END $$;
-    SELECT pg_temp.old_extrema_status();
+    CALL pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
+    CALL pg_temp.old_extrema_status(NULL);
     CREATE FUNCTION gql._wide_exact_multiply(bytea,bytea) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
-    DO $$ BEGIN
-        PERFORM pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
-    END $$;
-    SELECT pg_temp.old_extrema_status();
+    CALL pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
+    CALL pg_temp.old_extrema_status(NULL);
     DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     CREATE FUNCTION gql._wide_exact_multiply(bytea,bytea) RETURNS bytea
         AS '$libdir/pg_gql','pg_gql_wide_exact_multiply'
@@ -421,21 +428,21 @@ is($node->safe_psql('postgres', q{
             add_states := CASE WHEN signature LIKE '%_add(%' THEN ARRAY['22003','22003','22003'] END;
             EXECUTE 'ALTER EXTENSION pg_gql DROP FUNCTION '||signature;
             EXECUTE 'DROP FUNCTION '||signature;
-            PERFORM pg_temp.check_extrema_choices(states,add_states);
+            COMMIT;
+            CALL pg_temp.check_extrema_choices(states,add_states);
             EXECUTE header;
-            PERFORM pg_temp.check_extrema_choices(states,add_states);
+            COMMIT;
+            CALL pg_temp.check_extrema_choices(states,add_states);
             EXECUTE 'DROP FUNCTION '||signature;
             EXECUTE definition;
             EXECUTE 'ALTER EXTENSION pg_gql ADD FUNCTION '||signature;
-            PERFORM pg_temp.check_extrema_choices(ARRAY['00000','00000','00000','00000']);
+            CALL pg_temp.check_extrema_choices(ARRAY['00000','00000','00000','00000']);
         END LOOP;
     END $$;
-    ROLLBACK;
 }), "00000\n22003\n22003\n22003\n22003",
     'unit extrema retain the old path without owned exact helpers');
 
-is($node->safe_psql('postgres', q{
-    BEGIN;
+is($legacy_helpers->(q{
     SELECT gql.request('CREATE GRAPH upgrade_divide ANY');
     SELECT gql.request('SESSION SET GRAPH upgrade_divide');
     CREATE FUNCTION pg_temp.old_divide_status(nested boolean DEFAULT false,
@@ -501,24 +508,27 @@ is($node->safe_psql('postgres', q{
         END;
         RETURN 'narrow guards checked';
     END $$;
-    SELECT pg_temp.narrow_divide_guards();
+    BEGIN; SELECT pg_temp.narrow_divide_guards(); ROLLBACK;
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_divide(bytea,bytea);
     DROP FUNCTION gql._wide_exact_divide(bytea,bytea);
-    SELECT pg_temp.old_divide_status(),pg_temp.old_divide_status(true),pg_temp.old_divide_status(false,true),
-        pg_temp.narrow_divide_guards(),
-        (SELECT v=2 AND scale(v)=1000 FROM gql.request('RETURN 6/3 AS v') AS t(v numeric));
+    BEGIN; SELECT pg_temp.old_divide_status(); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_divide_status(true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_divide_status(false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.narrow_divide_guards(); ROLLBACK;
+    BEGIN; SELECT (SELECT v=2 AND scale(v)=1000 FROM gql.request('RETURN 6/3 AS v') AS t(v numeric)); ROLLBACK;
     CREATE FUNCTION gql._wide_exact_divide(bytea,bytea) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
-    SELECT pg_temp.old_divide_status(),pg_temp.old_divide_status(true),pg_temp.old_divide_status(false,true),
-        pg_temp.narrow_divide_guards();
-    ROLLBACK;
+    BEGIN; SELECT pg_temp.old_divide_status(); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_divide_status(true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_divide_status(false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.narrow_divide_guards(); ROLLBACK;
     SELECT gql.request('SESSION CLOSE');
-}), "narrow guards checked\n22003|22003|22003|narrow guards checked|t\n22003|22003|22003|narrow guards checked",
+}), "narrow guards checked\n22003\n22003\n22003\nnarrow guards checked\nt\n22003\n22003\n22003\nnarrow guards checked",
     'development catalog without owned division helper retains the prior paths');
 
 # An already-created catalog of this development version may predate the
 # private exact helpers. Its ordinary requests must retain the old behavior.
-is($node->safe_psql('postgres', q{
+is($legacy_helpers->(q{
     SELECT gql.request('CREATE GRAPH upgrade_exact ANY');
     SELECT gql.request('SESSION SET GRAPH upgrade_exact');
     SELECT gql.request('INSERT (:CountRow)');
@@ -566,75 +576,90 @@ is($node->safe_psql('postgres', q{
     EXCEPTION WHEN numeric_value_out_of_range THEN
         RETURN SQLSTATE;
     END $$;
-    CREATE FUNCTION pg_temp.check_choice_counts(expected text[]) RETURNS void LANGUAGE plpgsql AS $$
+    CREATE PROCEDURE pg_temp.check_choice_counts(expected text[]) LANGUAGE plpgsql AS $$
+    DECLARE
+        kind text;
+        got text;
+        counts text[] := '{}';
     BEGIN
-        ASSERT ARRAY[pg_temp.old_count_status('coalesce'),pg_temp.old_count_status('case'),
-            pg_temp.old_count_status('nullif'),pg_temp.old_count_status('nullif_keep')]=expected;
+        FOREACH kind IN ARRAY ARRAY['coalesce','case','nullif','nullif_keep'] LOOP
+            got := pg_temp.old_count_status(kind);
+            counts := array_append(counts,got);
+            IF got='22003' THEN ROLLBACK; END IF;
+        END LOOP;
+        ASSERT counts=expected,counts::text;
     END $$;
     BEGIN;
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_divide(bytea,bytea);
     DROP FUNCTION gql._wide_exact_divide(bytea,bytea);
-    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','0','1']); END $$;
+    CALL pg_temp.check_choice_counts(ARRAY['1','1','0','1']);
     CREATE FUNCTION gql._wide_exact_divide(bytea,bytea) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
-    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','0','1']); END $$;
+    CALL pg_temp.check_choice_counts(ARRAY['1','1','0','1']);
     ROLLBACK;
-    BEGIN;
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
-    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','0','22003']); END $$;
-    SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(true),
-           pg_temp.old_wide_status(true,true),pg_temp.old_wide_status(true,false,true),
-           pg_temp.old_wide_status(false,false,false,true),pg_temp.old_wide_status(false,false,false,false,true),
-           pg_temp.old_wide_status(false,false,false,false,false,true);
+    CALL pg_temp.check_choice_counts(ARRAY['1','1','0','22003']);
+    BEGIN; SELECT pg_temp.old_wide_status(); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(true,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(true,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,false,false,true); ROLLBACK;
     CREATE FUNCTION gql._wide_exact_add(bytea,bytea,boolean) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
-    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','0','22003']); END $$;
-    SELECT pg_temp.old_wide_status(true,true),pg_temp.old_wide_status(false,false,false,true),
-           pg_temp.old_wide_status(false,false,false,false,true),pg_temp.old_wide_status(false,false,false,false,false,true);
+    CALL pg_temp.check_choice_counts(ARRAY['1','1','0','22003']);
+    BEGIN; SELECT pg_temp.old_wide_status(true,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,false,false,true); ROLLBACK;
     DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
-    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','22003','22003']); END $$;
+    CALL pg_temp.check_choice_counts(ARRAY['1','1','22003','22003']);
     CREATE FUNCTION gql._wide_exact_compare(bytea,bytea) RETURNS integer
         LANGUAGE sql AS 'SELECT 0';
-    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','22003','22003']); END $$;
+    CALL pg_temp.check_choice_counts(ARRAY['1','1','22003','22003']);
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
-    SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(true),
-           pg_temp.old_wide_status(false,false,true),pg_temp.old_wide_status(false,false,false,true),
-           pg_temp.old_wide_status(false,false,false,false,true),pg_temp.old_wide_status(false,false,false,false,false,true);
+    BEGIN; SELECT pg_temp.old_wide_status(); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,false,false,true); ROLLBACK;
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_from_numeric(numeric);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_to_numeric(bytea);
     DROP FUNCTION gql._wide_exact_from_numeric(numeric);
     DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     DROP FUNCTION gql._wide_exact_to_numeric(bytea);
-    DO $$ BEGIN
-        PERFORM pg_temp.check_choice_counts(ARRAY['22003','22003','22003','22003']);
-    END $$;
-    SELECT pg_temp.old_wide_status(),
-           (SELECT v FROM gql.request('RETURN 6*7 AS v') AS t(v numeric)),
-           pg_temp.old_wide_status(false,false,true),pg_temp.old_wide_status(false,false,false,true),
-           pg_temp.old_wide_status(false,false,false,false,true),pg_temp.old_wide_status(false,false,false,false,false,true),
-           pg_temp.old_count_status();
+    CALL pg_temp.check_choice_counts(ARRAY['22003','22003','22003','22003']);
+    BEGIN; SELECT pg_temp.old_wide_status(); ROLLBACK;
+    BEGIN; SELECT (SELECT v FROM gql.request('RETURN 6*7 AS v') AS t(v numeric)); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_count_status(); ROLLBACK;
     CREATE FUNCTION gql._wide_exact_from_numeric(numeric) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
     CREATE FUNCTION gql._wide_exact_multiply(bytea,bytea) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
     CREATE FUNCTION gql._wide_exact_to_numeric(bytea) RETURNS numeric
         LANGUAGE sql AS 'SELECT 0::numeric';
-    DO $$ BEGIN
-        PERFORM pg_temp.check_choice_counts(ARRAY['22003','22003','22003','22003']);
-    END $$;
-    SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(false,false,true),
-           pg_temp.old_wide_status(false,false,false,true),pg_temp.old_wide_status(false,false,false,false,true),
-           pg_temp.old_wide_status(false,false,false,false,false,true),pg_temp.old_count_status();
+    CALL pg_temp.check_choice_counts(ARRAY['22003','22003','22003','22003']);
+    BEGIN; SELECT pg_temp.old_wide_status(); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_wide_status(false,false,false,false,false,true); ROLLBACK;
+    BEGIN; SELECT pg_temp.old_count_status(); ROLLBACK;
     DROP FUNCTION gql._wide_exact_from_numeric(numeric);
     DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     DROP FUNCTION gql._wide_exact_to_numeric(bytea);
-    ROLLBACK;
     SELECT gql.request('DROP GRAPH upgrade_exact');
-}), "00000|00000|22003|00000|00000|22003|00000\n22003|00000|22003|00000\n00000|22003|00000|22003|22003|00000\n22003|42|22003|22003|22003|22003|22003\n22003|22003|22003|22003|22003|22003",
+}), "00000\n00000\n22003\n00000\n00000\n22003\n00000\n22003\n00000\n22003\n00000\n00000\n22003\n00000\n22003\n22003\n00000\n22003\n42\n22003\n22003\n22003\n22003\n22003\n22003\n22003\n22003\n22003\n22003\n22003",
     'development catalog without owned exact helpers keeps the original execution path');
 $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
 

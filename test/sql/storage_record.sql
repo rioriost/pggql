@@ -289,7 +289,6 @@ $$;
 SET plpgsql.check_asserts = on;
 SELECT gql.request('CREATE GRAPH record_bounds ANY');
 SELECT gql.request('SESSION SET GRAPH record_bounds');
-BEGIN;
 DO $bounds$
 DECLARE
     names text[] := ARRAY['empty_s','chars_s','bool_f','int_max','tiny_f','large_f',
@@ -324,6 +323,8 @@ BEGIN
     INSERT INTO record_bounds.nodes(id, labels, properties) VALUES (a, ARRAY['L'], props);
     INSERT INTO record_bounds._ids(kind) VALUES ('e') RETURNING id INTO e;
     INSERT INTO record_bounds.edges(id, source, target, label, properties) VALUES (e,a,a,'E',props);
+    -- Every failing request below needs the same stored node and edge.
+    COMMIT;
     FOR i IN 1..cardinality(names) LOOP
         q := format('MATCH (p:L)-[e:E]->() RETURN p.%1$s AS x, e.%1$s AS y', names[i]);
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q))
@@ -372,6 +373,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail LIKE 'Status: error: %', detail;
     END;
+    ROLLBACK;
 
     -- §20.24 GR2–3. NFD and case mapping both expand these inputs
     -- to exactly 131072 characters. Only a fold may trim a trailing space.
@@ -395,6 +397,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - string data, right truncation', q || detail;
         END;
+        ROLLBACK;
     END LOOP;
 
     -- §20.21 GR6. The exact result lies outside the supported finite
@@ -413,6 +416,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail LIKE 'Status: error: %', q || detail;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT ok FROM gql.request($q$
         MATCH (p:L) RETURN p.large_f + 0 = p.large_f AND p.large_f - 1 = p.large_f
@@ -421,8 +425,9 @@ BEGIN
           AND p.tiny_f * p.factor_up = p.tiny_f AND p.large_f * 1e0 = p.large_f
           AND p.minus_f / 1e0 = p.minus_f AND p.large_f + p.minus_f = 0 AS ok
     $q$) AS t(ok boolean));
+    DELETE FROM record_bounds.edges WHERE id OPERATOR(gql.=) e;
+    DELETE FROM record_bounds.nodes WHERE id OPERATOR(gql.=) a;
 END $bounds$;
-ROLLBACK;
 -- §24.2(3), §4.16.5.1–2. Exact properties have decimal digits and scale.
 -- The SQL carrier does not imply support for GV17 declarations. GD01
 -- writes here exercise the same storage as the minimum-profile reads.

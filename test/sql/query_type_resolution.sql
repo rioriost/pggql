@@ -476,7 +476,9 @@ END $common_record_query$;
 -- the SQL carrier erases the distinction between fixed and varying types.
 CREATE FUNCTION pg_temp.check_simple_types() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_simple_types' LANGUAGE C STRICT;
-BEGIN;
+-- §4.6.2 D5. Catch each expected diagnostic before ending the host
+-- transaction. PL/pgSQL variables and counters survive ROLLBACK.
+-- A subsequent request must run in a fresh transaction.
 DO $simple_descriptors$
 DECLARE
     q text;
@@ -545,14 +547,13 @@ BEGIN
             RAISE EXCEPTION 'accepted significant truncation of %', q;
         EXCEPTION WHEN SQLSTATE '22001' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $simple_descriptors$;
-ROLLBACK;
 DROP FUNCTION pg_temp.check_simple_types();
 
 -- §4.16.3.1 and §22.10. An assigned value can be padded or have
 -- trailing U+0020 removed. A stored value must already be in range.
-BEGIN;
 DO $string_sites$
 DECLARE
     args gql.parameter[];
@@ -582,6 +583,7 @@ BEGIN
                 EXCEPTION WHEN SQLSTATE '22001' THEN
                     ASSERT length(rtrim(val,' ')) > m, q || ' rejected ' || val;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -650,6 +652,7 @@ BEGIN
                         ASSERT detail = expected,left(stmt,70);
                         caught := caught + 1;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
         END LOOP;
@@ -683,12 +686,12 @@ BEGIN
                 ASSERT detail = expected,stmt;
                 caught := caught + 1;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     ASSERT caught=52;
     ASSERT (SELECT ok FROM gql.request('RETURN TRUE AS ok') AS t(ok boolean));
 END $truncation_status$;
-ROLLBACK;
 
 
 -- §4.16.3.1 IA003. U+0301 precedes U+0323 out of canonical order.
@@ -721,7 +724,6 @@ END $unnormalized_strings$;
 
 -- §4.16.3.1. Test the assigned field before a SQL JSONB projection.
 -- A NUL belongs to the string, participates in length, and blocks composition.
-BEGIN;
 DO $framed_fields$
 DECLARE
     args gql.parameter[] := ARRAY[
@@ -755,6 +757,7 @@ BEGIN
             RAISE EXCEPTION 'accepted truncated field in %',q;
         EXCEPTION WHEN SQLSTATE '22001' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     -- Membership precedes assignment. In particular U+0020 still counts
     -- against a length bound, and a union does not fill in gaps.
@@ -779,7 +782,6 @@ BEGIN
         END;
     END LOOP;
 END $framed_fields$;
-ROLLBACK;
 
 -- §4.16.3.2. The order below must survive both materializers, even in
 -- a database with a locale that puts lowercase a before uppercase Z.
@@ -839,7 +841,6 @@ END $string_collation$;
 -- §4.16.2 and §4.16.3.1–2. Strict order by Unicode scalar sequence.
 -- Include a proper prefix, embedded U+0000, non-NFC input and adjacent
 -- UTF-8 width transitions. Do not let the database collation order it.
-BEGIN;
 DO $simple_comparison$
 DECLARE
     samples constant bytea[] := ARRAY[
@@ -874,6 +875,7 @@ BEGIN
             RAISE EXCEPTION 'unexpected null assignment';
         EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $simple_comparison$;
 
@@ -984,9 +986,9 @@ BEGIN
             RAISE EXCEPTION 'selected item was discarded in %', expr;
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $$;
-ROLLBACK;
 
 -- §20.7 and Cor.1. COALESCE combines the selected suffix first.
 -- Test the physical value as well as the type before numeric JSON conversion.
@@ -1367,7 +1369,6 @@ END $aggregate_fields$;
 
 -- §4.14.4.2–3. Alias the operand in another statement before the
 -- generated test. The failing operator must be reached to raise 22G03.
-BEGIN;
 DO $choice_operands$
 DECLARE
     prefix constant text := 'MATCH (n:X) RETURN n.i AS a,n.s AS b,n.m AS m NEXT RETURN ';
@@ -1397,6 +1398,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type',expr;
         END;
+        ROLLBACK;
     END LOOP;
 END $choice_operands$;
 
@@ -1447,6 +1449,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type',q;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT v FROM gql.request('MATCH (a)-[e:L]->(b)
         RETURN CASE e WHEN IS NULL, e THEN TRUE ELSE FALSE END AS v') AS t(v boolean));
@@ -1493,6 +1496,7 @@ BEGIN
         RAISE EXCEPTION 'expected division by zero in the selected CASE arm';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 
     q := $gql$RETURN CASE WHEN FALSE THEN 1+1 ELSE UPPER('last') END AS v$gql$;
     ASSERT (SELECT v='"LAST"'::jsonb FROM gql.request(q) t(v jsonb));
@@ -1502,6 +1506,7 @@ BEGIN
         RAISE EXCEPTION 'a CASE with a framed string must declare its binary result carrier';
     EXCEPTION WHEN datatype_mismatch THEN NULL;
     END;
+    ROLLBACK;
     q := $gql$MATCH (n:X) RETURN CASE WHEN n.b THEN n.i ELSE UPPER('a\u0000b') END AS v$gql$;
     ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact=7 FROM gql.request(q) t(v gql.property_scalar));
     ASSERT (SELECT gql.property_scalar_send(v)=upper_nul
@@ -1540,6 +1545,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                 ASSERT detail = 'Status: error: data exception - invalid value type',operand;
             END;
+            ROLLBACK;
         END LOOP;
         q := prefix||'CASE WHEN n.b THEN TRUE ELSE ('||operand||') IS NULL END AS v';
         ASSERT (SELECT v FROM gql.request(q) t(v boolean)),operand;
@@ -1553,6 +1559,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type',operand;
         END;
+        ROLLBACK;
     END LOOP;
     FOREACH operand IN ARRAY ARRAY['n.s+n.m','1/0+n.m','1/n.i*n.m','n.m/0',
         'n.m+n.s','n.s*n.m','n.m/n.b','{x:n.s}.x*n.m','n.m+{x:n.s}.x','{y:{x:n.b}}.y.x/n.m',
@@ -1575,6 +1582,7 @@ BEGIN
         RAISE EXCEPTION 'missing type test on NEXT columns';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    ROLLBACK;
     FOREACH operand IN ARRAY ARRAY['{x:n.f}.x','{a:n.i,b:{x:n.f}}.b.x',
         '{x:CASE WHEN n.b THEN n.f ELSE n.i END}.x','{x:COALESCE(n.m,n.f)}.x'] LOOP
         q := format('MATCH (n:X) RETURN +%1$s IS TYPED FLOAT AS a,
@@ -1597,9 +1605,9 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type',operand;
         END;
+        ROLLBACK;
     END LOOP;
 END $strict_candidates$;
-ROLLBACK;
 
 -- §§4.14.4.2–3. A selected scalar keeps its tag and is evaluated
 -- once in each operand position, including in a wide condition.
@@ -1652,7 +1660,6 @@ SET client_min_messages = error;
 
 -- Compare the selected type without using the optional value type
 -- predicate. A FLOAT crosses 2^53+1 differently from an exact number.
-BEGIN;
 DO $strict_contexts$
 DECLARE
     choice record;
@@ -1694,6 +1701,7 @@ BEGIN
             RAISE EXCEPTION 'accepted a dynamic string as a Boolean operand in %',q;
         EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $strict_contexts$;
 
@@ -1747,6 +1755,7 @@ BEGIN
         RAISE EXCEPTION 'accepted a nonnumeric field';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    ROLLBACK;
 
     SELECT * INTO STRICT r FROM gql.request(
         'MATCH (n:X) RETURN [9007199254740993,2e0,n.s] AS x,[1,2.00,n.s] AS y
@@ -1754,10 +1763,10 @@ BEGIN
         t(a bool,b jsonb,c jsonb);
     ASSERT r.a AND r.b='[9007199254740992,2,"ab"]' AND scale((r.c->>0)::numeric)=2;
 END $intermediate_fields$;
-ROLLBACK;
 
 -- A sibling containing U+0000 must not force JSONB serialization.
-BEGIN;
+-- Preserve shared inputs across expected failures. The warning tests
+-- at the end of the section are the final readers of these rows.
 DO $intermediate_frames$
 DECLARE
     r record;
@@ -1849,6 +1858,7 @@ BEGIN
         RAISE EXCEPTION 'expected a type error in the selected dynamic CASE arm';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    ROLLBACK;
     SELECT * INTO STRICT r FROM gql.request(
         $gql$MATCH (n:Tags) RETURN COALESCE(n.s,1+1,'c\u0000d') AS s,
              COALESCE(n.missing,1+1,0e0) AS f$gql$) t(s gql.property_scalar,f gql.property_scalar);
@@ -1872,6 +1882,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22G03' THEN
         ASSERT SQLERRM = 'GQL numeric expression requires a numeric operand';
     END;
+    ROLLBACK;
 
     SELECT * INTO STRICT r FROM gql.request(
         'MATCH (n:Tags) RETURN COALESCE(n.missing,1+1,0e0,n.s,0e0) AS a,
@@ -1888,6 +1899,7 @@ BEGIN
         RAISE EXCEPTION 'an empty COALESCE result bypassed the heading type check';
     EXCEPTION WHEN datatype_mismatch THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request(replace(q, 'n.s+1', $gql$'bad'+1$gql$)) t(v jsonb);
         RAISE EXCEPTION 'an empty COALESCE result bypassed the static argument type check';
@@ -1933,6 +1945,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22G03' THEN
         ASSERT SQLERRM = 'GQL Boolean expression requires a Boolean operand';
     END;
+    ROLLBACK;
     q := 'MATCH (n:Tags) RETURN CASE WHEN n.a=7 THEN n.s ELSE
               CASE WHEN TRUE THEN 1/0 WHEN FALSE THEN n.a ELSE FALSE END END AS v';
     ASSERT (SELECT gql.property_scalar_send(v)=nul FROM gql.request(q) t(v gql.property_scalar));
@@ -1941,6 +1954,7 @@ BEGIN
         RAISE EXCEPTION 'expected division by zero in the reached nested CASE arm';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 
     q := 'MATCH (n:MissingTag) RETURN CASE WHEN FALSE THEN
               CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE 0e0 END AS v';
@@ -1950,6 +1964,7 @@ BEGIN
         RAISE EXCEPTION 'expected a heading type error for the empty nested CASE';
     EXCEPTION WHEN datatype_mismatch THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request(replace(q, 'WHEN TRUE THEN n.s', 'WHEN 1 THEN n.s')) t(v jsonb);
         RAISE EXCEPTION 'expected a static condition type error in the skipped nested CASE';
@@ -1992,11 +2007,13 @@ BEGIN
         RAISE EXCEPTION 'the terminal page bypassed evaluation of a selected nested CASE';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 
     WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
     INSERT INTO type_resolution.nodes(id,labels,properties)
     SELECT id, ARRAY['Tags'], gql.pack_property_map(ARRAY['a'],ARRAY[gql.pack_property_scalar(8)])
     FROM ids;
+    COMMIT;
     q := 'RETURN EXISTS { '||replace(body, 'WHEN FALSE THEN n.s ELSE', 'WHEN n.a=7 THEN n.s ELSE')||
          ' ORDER BY n.a LIMIT 1 } AS hit';
     BEGIN
@@ -2004,6 +2021,7 @@ BEGIN
         RAISE EXCEPTION 'a preceding successful row bypassed completion of the child table';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 END $exists_nested_framed_case$;
 
 -- §14.12 SR 25–27 and §19.4 GR 1. A fixed SELECT receives its
@@ -2047,6 +2065,7 @@ BEGIN
         RAISE EXCEPTION 'a preceding successful SELECT row bypassed completion of the child table';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT hit FROM gql.request(
         'RETURN CASE WHEN FALSE THEN EXISTS { '||body||' } ELSE TRUE END AS hit') t(hit boolean));
 END $select_exists_nested_framed_case$;
@@ -2069,6 +2088,7 @@ BEGIN
               CASE n WHEN 1 THEN gql.pack_exact_scalar(0.1) ELSE gql.pack_property_scalar(0.1::float8) END,
               CASE n WHEN 1 THEN gql.pack_property_scalar(1::float8) ELSE gql.pack_exact_scalar(1.00) END])
     FROM ranked;
+    COMMIT;
 
     body := 'SELECT DISTINCT CASE WHEN TRUE THEN
                  CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE 0e0 END AS x
@@ -2093,6 +2113,7 @@ BEGIN
         RAISE EXCEPTION 'the terminal page bypassed comparison of incompatible DISTINCT values';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
 
     body := 'SELECT DISTINCT CASE
                  WHEN n.a=7 THEN CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END
@@ -2103,6 +2124,7 @@ BEGIN
         RAISE EXCEPTION 'DISTINCT compared projected values before the last projection error';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     body := replace(body, 'n:DistinctCase', 'n:MissingTag');
     ASSERT (SELECT NOT hit FROM gql.request('RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
     BEGIN
@@ -2146,6 +2168,7 @@ BEGIN
         RAISE EXCEPTION 'different leading keys masked incomparable values in the second column';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
 
     body := 'SELECT DISTINCT CAST(n.a AS INT) AS k, CASE
                  WHEN n.a=7 THEN CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END
@@ -2156,6 +2179,7 @@ BEGIN
         RAISE EXCEPTION 'the second-column domain diagnostic hid a later projection error';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     body := replace(body, 'n:DistinctCase', 'n:MissingTag');
     ASSERT (SELECT NOT hit FROM gql.request('RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
     BEGIN
@@ -2214,6 +2238,7 @@ BEGIN
             RAISE EXCEPTION 'incomparable DISTINCT column was skipped in %',projection;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'n:DistinctPair', 'n:MissingTag')) t(hit boolean));
     END LOOP;
 
@@ -2225,6 +2250,7 @@ BEGIN
         RAISE EXCEPTION 'an earlier DISTINCT domain hid a later projection error';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 END $select_distinct_exists_columns$;
 
 -- §§19.3, 22.12. Native keys use their static comparison domains.
@@ -2277,6 +2303,7 @@ BEGIN
         RAISE EXCEPTION 'native keys concealed incomparable framed values';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
     q := replace(q, '0e0 AS f', 'CASE WHEN n.a=9 THEN CAST(1/0 AS FLOAT) ELSE 0e0 END AS f');
     q := replace(q, 'n:DistinctPair', 'n:DistinctCase');
     BEGIN
@@ -2284,6 +2311,7 @@ BEGIN
         RAISE EXCEPTION 'a DISTINCT comparison preceded the last projection error';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'n:DistinctCase', 'n:MissingTag')) t(hit boolean));
 END $select_distinct_exists_native$;
 
@@ -2337,6 +2365,7 @@ BEGIN
             RAISE EXCEPTION 'incomparable values were allowed in %', item.e;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 
     q := 'RETURN EXISTS { SELECT DISTINCT {a:[CASE WHEN n.a=7 THEN n.s ELSE n.a END]} AS v,
@@ -2347,6 +2376,7 @@ BEGIN
         RAISE EXCEPTION 'DISTINCT comparison preceded the last projection error';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 END $select_distinct_exists_structures$;
 
 -- §§19.3 and 22.12. Compare each instant and fixed-domain referent
@@ -2387,6 +2417,7 @@ BEGIN
 
     PERFORM gql.request('MATCH (n:DistinctPair) WHERE n.a=7
         INSERT (n)-[:DistinctRef]->(:DistinctRefNode), (n)-[:DistinctRef]->(:DistinctRefNode)');
+    COMMIT;
     q := 'RETURN EXISTS { SELECT DISTINCT {r:[e],d:['||instant||'],s:n.s} AS v
               FROM CURRENT_GRAPH MATCH (n:DistinctPair)-[e:DistinctRef]->(:DistinctRefNode) OFFSET 1 } AS hit';
     ASSERT (SELECT hit FROM gql.request(q) t(hit boolean));
@@ -2400,6 +2431,7 @@ BEGIN
         RAISE EXCEPTION 'an incomparable sibling of a reference and a time was accepted';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
     q := replace(q, ' AS v',
         ' AS v, CASE WHEN n.a=9 THEN CAST(1/0 AS FLOAT) ELSE 0e0 END AS f');
     q := replace(q, 'n:DistinctPair', 'n:DistinctCase');
@@ -2408,6 +2440,7 @@ BEGIN
         RAISE EXCEPTION 'DISTINCT reported a comparison error before completing projection';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'n:DistinctCase', 'n:MissingTag')) t(hit boolean));
 END $select_distinct_exists_typed_leaves$;
 
@@ -2435,6 +2468,7 @@ BEGIN
                 RAISE EXCEPTION 'incomparable common position was not checked in %', q;
             EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
         q := syntax.prefix||'[n.small_value]'||syntax.suffix||syntax.ordering;
         ASSERT (SELECT count(*)=2 AND bool_and(v='[0.1]'::jsonb)
@@ -2637,6 +2671,7 @@ BEGIN
             RAISE EXCEPTION 'incomparable numeric and string keys in %',q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $numeric_identity_frames$;
 
@@ -2657,6 +2692,7 @@ BEGIN
             RAISE EXCEPTION 'incomparable sort positions were not checked in %', q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         q := syntax.prefix||'CASE WHEN n.a=7 THEN [n.a] ELSE [n.a,n.a] END'||syntax.suffix;
         SELECT ARRAY(SELECT v FROM gql.request(q||' ORDER BY v DESC') t(v jsonb)) INTO images;
         ASSERT images=ARRAY['[8,8]'::jsonb,'[7]'::jsonb], q;
@@ -2664,6 +2700,7 @@ BEGIN
     END LOOP;
 END $structured_result_order$;
 
+BEGIN;
 SET LOCAL client_min_messages = warning;
 \set VERBOSITY sqlstate
 \echo two reached constructors on each of two qualified rows
@@ -2704,6 +2741,9 @@ END $structured_comparison_warnings$;
 \set VERBOSITY default
 SET LOCAL client_min_messages = error;
 ROLLBACK;
+DELETE FROM type_resolution.edges WHERE label = 'DistinctRef';
+DELETE FROM type_resolution.nodes
+WHERE 'Tags'=ANY(labels) OR 'DistinctCase'=ANY(labels) OR 'DistinctRefNode'=ANY(labels);
 
 -- Each MATCH in the shared arithmetic probes below introduces
 -- a named heading from unit input. Check positions even when a shared
@@ -2720,7 +2760,8 @@ $flags$;
 -- §20.21 SR 1–3, GR 1, 3, 5–6 and §4.14.4. Only open inputs
 -- require candidate selection. An integral arithmetic result still has
 -- the range and scale determined by its operator. No optional syntax.
-BEGIN;
+-- Keep the Numbers input available to all the following comparisons.
+-- Filter, assignment, grouping and ordering probes remove their own rows.
 DO $arithmetic_candidates$
 DECLARE
     item record;
@@ -2747,6 +2788,7 @@ BEGIN
         gql.pack_property_scalar(5e-324::float8),gql.pack_property_scalar(true),gql.pack_property_scalar(0),
         gql.pack_property_scalar(convert_to('x','UTF8'))])
     FROM ids;
+    COMMIT;
     FOREACH nterms IN ARRAY ARRAY[1,520] LOOP
         FOR item IN SELECT * FROM (VALUES
             ('n.u'||repeat('+n.u',nterms),7*(1+nterms),0),
@@ -2797,6 +2839,7 @@ BEGIN
                     CASE err WHEN '22012' THEN 'division by zero' WHEN '22G03' THEN 'invalid value type'
                          ELSE 'numeric value out of range' END,item.expr||' '||err;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $arithmetic_candidates$;
@@ -2830,6 +2873,7 @@ BEGIN
                 CASE sample.err WHEN '22003' THEN 'numeric value out of range'
                      ELSE 'invalid value type' END,q;
         END;
+        ROLLBACK;
     END LOOP;
 END $candidate_ranges$;
 
@@ -2896,6 +2940,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - string data, right truncation',detail;
         END;
+        ROLLBACK;
     END LOOP;
 END $exact_source_casts$;
 
@@ -2940,6 +2985,7 @@ BEGIN
                         CASE sample.err WHEN '22003' THEN 'numeric value out of range'
                              ELSE 'invalid value type' END,q;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -2970,6 +3016,7 @@ BEGIN
         ) AS t(y,state) LOOP
             UPDATE sign_prefix.nodes SET properties=gql.pack_property_map(
                 ARRAY[key,'y'],ARRAY[NULL,item.y]) WHERE 'N'=ANY(labels);
+            COMMIT;
             FOREACH suffix IN ARRAY ARRAY['',repeat(' + 0',260),repeat(' + 0',520)] LOOP
                 FOR sample IN SELECT * FROM (VALUES
                     ('1 + (-n.y) + n.x',false),('1 + (+n.y) + n.x',false),
@@ -2992,6 +3039,7 @@ BEGIN
                             CASE item.state WHEN '22003' THEN 'numeric value out of range'
                                  ELSE 'invalid value type' END,left(q,100)||' '||SQLSTATE;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
             -- CHAR_LENGTH is outside the arithmetic replay language.
@@ -3009,6 +3057,7 @@ BEGIN
         SELECT z INTO STRICT v FROM gql.request('USE sign_prefix '||q) t(z gql.property_scalar);
         ASSERT gql.property_scalar_send(v)=gql.property_scalar_send(gql.pack_exact_scalar(-3637.7500)),left(q,100);
     END LOOP;
+    PERFORM gql.request('DROP GRAPH sign_prefix');
 END $grouped_sign_prefix$;
 
 -- A grouped sign also belongs to the deferred primary when the product
@@ -3041,6 +3090,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                     ASSERT detail='Status: error: data exception - numeric value out of range',q;
                 END;
+                ROLLBACK;
             END LOOP;
             q := 'RETURN '||seed||' + (-$x)*$y + $x*$y'||padding||' AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,100);
@@ -3052,7 +3102,6 @@ END $wide_grouped_sign$;
 -- §4.17.3 and §22.10 GR 4 b i. A dynamic source can rule out
 -- a whole destination even after an earlier field has overflowed.
 -- Check both the scalar frame and the tree with a temporal sibling.
-SAVEPOINT dynamic_target_filters;
 DO $dynamic_target_filters$
 DECLARE
     item record;
@@ -3068,6 +3117,7 @@ BEGIN
         gql.pack_property_scalar(true),gql.pack_property_scalar(1.25::float8),
         gql.pack_property_scalar(decode('610062','hex'))])
     FROM ids;
+    COMMIT;
     -- The public carrier is unchanged, including an embedded NUL.
     ASSERT (SELECT v::text=gql.pack_property_scalar(true)::text FROM gql.request(
         prefix||'BOOLEAN = n.b RETURN x AS v') t(v gql.property_scalar));
@@ -3097,6 +3147,7 @@ BEGIN
             GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE;
             ASSERT state=item.err,q||' '||state;
         END;
+        ROLLBACK;
     END LOOP;
     FOREACH q IN ARRAY ARRAY[
         'BOOLEAN = n.b RETURN x IS TRUE',
@@ -3139,9 +3190,10 @@ BEGIN
             RAISE EXCEPTION 'unexpected dynamic assignment in %',q;
         EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $dynamic_target_filters$;
-ROLLBACK TO dynamic_target_filters;
+DELETE FROM type_resolution.nodes WHERE 'Assign'=ANY(labels);
 
 -- §4.14.4.3 and §22.10. A property frame cannot supply a DATE,
 -- a byte string or a constructed value. Evaluate the original input
@@ -3181,6 +3233,7 @@ BEGIN
                                    WHEN '22003' THEN 'numeric value out of range'
                                    ELSE 'division by zero' END,q||' '||state;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -3277,6 +3330,7 @@ DECLARE
 BEGIN
     PERFORM gql.create_graph('assignment_null_sites');
     PERFORM gql.request('USE assignment_null_sites INSERT (:N {v:1})-[:E]->(:N {v:2})');
+    COMMIT;
     FOR item IN SELECT * FROM (VALUES
         ('MATCH (n:N) WHERE n.v=1', 'n.missing', 'INT', 'INT NOT NULL', true),
         ('OPTIONAL MATCH (n:Missing)', 'n', 'NODE', 'NODE NOT NULL', true),
@@ -3315,6 +3369,7 @@ BEGIN
                            AND diagnostic='Status: error: data exception - null value not allowed',
                            statement || ' ' || diagnostic;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
         END LOOP;
@@ -3359,6 +3414,7 @@ BEGIN
                         ASSERT required AND test<>'TRUE' AND
                             detail='Status: error: data exception - null value not allowed',q;
                     END;
+                    ROLLBACK;
                     n := n+1;
                 END LOOP;
             END LOOP;
@@ -3418,6 +3474,7 @@ BEGIN
                     ASSERT original IS NULL AND target LIKE '% NOT NULL',q;
                     rejected := rejected+1;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -3430,6 +3487,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22023' THEN
         ASSERT SQLERRM='invalid GQL assignment component';
     END;
+    ROLLBACK;
 END $property_value_assignment$;
 
 -- §22.10 GR 4 b. Use the original property frames for NEXT
@@ -3486,6 +3544,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
                 ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     ASSERT (SELECT v='["x  "]'::jsonb FROM gql.request(
@@ -3512,6 +3571,7 @@ BEGIN
             GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE;
             ASSERT state=item.err,q||' '||state;
         END;
+        ROLLBACK;
     END LOOP;
 END $next_frame_assignment$;
 
@@ -3567,6 +3627,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
                     ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -3604,6 +3665,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
                 ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     ASSERT (SELECT v FROM gql.request(
@@ -3661,6 +3723,7 @@ BEGIN
                         GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
                         ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
         END LOOP;
@@ -3730,6 +3793,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT detail LIKE 'Status: error: data exception - %',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $record_assignment_positions$;
@@ -3768,6 +3832,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT SQLSTATE=item.err AND detail LIKE 'Status: error: data exception - %',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $record_empty_slot$;
@@ -3828,6 +3893,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
                     ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -3873,6 +3939,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
         ASSERT detail LIKE 'Status: error: data exception - %';
     END;
+    ROLLBACK;
     ASSERT (SELECT x='{"p":{"b":null,"c":7}}'::jsonb FROM gql.request(
         'MATCH (n:Numbers) RETURN {a:CASE WHEN n.b THEN [n.i] END,
         z:{p:{b:CASE WHEN NOT n.b THEN [n.i,n.i] END,c:n.i}}} AS y
@@ -3949,6 +4016,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '2202F' THEN
         ASSERT SQLERRM='value does not fit the declared GQL type',SQLERRM;
     END;
+    ROLLBACK;
     -- LET assigns each arm before the projection. Retain its FLOAT
     -- tag even when the result has a short exact JSON representation.
     ASSERT (SELECT v FROM gql.request(
@@ -3995,6 +4063,7 @@ BEGIN
             GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
             ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT x='{"a":[{"m":"x","v":null}],"b":[]}'::jsonb FROM gql.request(
         'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {b:[],a:[{v:n.m,m:n.s}]}
@@ -4033,6 +4102,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
         ASSERT detail LIKE 'Status: error: data exception - %';
     END;
+    ROLLBACK;
 END $structured_slots$;
 
 -- §20.7 and §22.10. Different CASE branches can have equal physical
@@ -4069,6 +4139,7 @@ BEGIN
             GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
             ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT x='[[]]'::jsonb FROM gql.request(
         'MATCH (n:Numbers) RETURN CASE WHEN NOT n.b THEN {a:[[n.p]],b:[[]]}
@@ -4095,6 +4166,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail LIKE 'Status: error: data exception - %';
         END;
+        ROLLBACK;
     END LOOP;
 END $alternate_stores$;
 
@@ -4131,6 +4203,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
                 ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     q := 'MATCH (n:Numbers) RETURN CASE WHEN NOT n.b THEN {a:[n.p]} WHEN n.b THEN {a:[[]]}
@@ -4155,6 +4228,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail LIKE 'Status: error: data exception - %';
         END;
+        ROLLBACK;
     END LOOP;
     -- A repeated reference already carries its shape discriminator.
     ASSERT (SELECT v FROM gql.request(
@@ -4179,6 +4253,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail LIKE 'Status: error: data exception - %';
         END;
+        ROLLBACK;
     END LOOP;
     q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {b:n.s}
           WHEN NOT n.b THEN {a:[[n.m]],b:n.s} ELSE {a:[n.p],b:n.s} END AS r NEXT LET y TYPED '||target;
@@ -4190,6 +4265,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
         ASSERT detail LIKE 'Status: error: data exception - %';
     END;
+    ROLLBACK;
 END $fixed_alternatives$;
 
 -- Check the declared result type separately from the SQL JSONB carrier.
@@ -4349,6 +4425,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT detail='Status: error: data exception - values not comparable',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     -- No material value on the other side. Two incompatible values
@@ -4427,6 +4504,7 @@ BEGIN
                 RAISE EXCEPTION 'missed conditional comparison in %',q;
             EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     q := 'MATCH (n:Numbers) RETURN {x:CASE WHEN FALSE THEN n.f END} AS y
@@ -4479,6 +4557,7 @@ BEGIN
                     ASSERT detail = expected,left(q,80);
                     caught := caught + 1;
                 END;
+                ROLLBACK;
                 ASSERT (SELECT hit FROM gql.request('RETURN TRUE AS hit') AS t(hit boolean));
             END LOOP;
         END LOOP;
@@ -4542,6 +4621,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                 ASSERT state='22G03' AND detail='Status: error: data exception - invalid value type',item.product;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 
@@ -4572,6 +4652,7 @@ BEGIN
                     CASE err WHEN '22003' THEN 'numeric value out of range' ELSE 'division by zero' END,
                     item.term||' '||err;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $choice_candidates$;
@@ -4642,6 +4723,7 @@ BEGIN
                         ASSERT state='22003' AND detail='Status: error: data exception - numeric value out of range',
                             item.term||' '||style||' '||op||' '||via;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
         END LOOP;
@@ -4686,6 +4768,7 @@ BEGIN
                 want := CASE state WHEN '22003' THEN 'numeric value out of range' ELSE 'invalid value type' END;
                 ASSERT state=item.err AND detail='Status: error: data exception - '||want,q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $leaf_candidates$;
@@ -4764,6 +4847,7 @@ BEGIN
                     ELSE 'data exception - invalid value type' END,
                     right(q,140)||' '||state||' '||SQLERRM;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     -- GF01 controls use the same strict numeric selection.
@@ -4829,6 +4913,7 @@ BEGIN
                     ELSE 'data exception - numeric value out of range' END,
                     right(q,120)||' '||state||' '||SQLERRM;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $numeric_choice_arms$;
@@ -4869,6 +4954,7 @@ BEGIN
             ASSERT pair.invalid AND NOT pair.missing
                 AND detail='Status: error: data exception - invalid value type',q;
         END;
+        ROLLBACK;
         IF NOT pair.missing AND NOT pair.invalid THEN
             SELECT (gql.unpack_numeric_scalar(v)).* INTO STRICT r
                 FROM gql.request('MATCH (n:Numbers) RETURN '||pair.product||' AS v') t(v gql.property_scalar);
@@ -4905,6 +4991,7 @@ BEGIN
             GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE;
             ASSERT state=item.err,q||' '||state;
         END;
+        ROLLBACK;
     END LOOP;
 END $numeric_leaf_alias$;
 
@@ -5028,6 +5115,7 @@ BEGIN
                     ELSE 'data exception - numeric value out of range' END,
                     right(q,180)||' '||state||' '||SQLERRM;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $nested_choice_status$;
@@ -5083,6 +5171,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE;
                 ASSERT state=item.err,q||' '||state;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     FOREACH q IN ARRAY ARRAY[
@@ -5203,6 +5292,7 @@ END $simple_when_directed$;
 
 -- §19.9 and §20.7 SR 2 (Cor.1). Each alternative tests a singleton
 -- variable. NULL bound by OPTIONAL MATCH has the same truth in both spellings.
+BEGIN;
 SAVEPOINT simple_when_labeled;
 DO $simple_when_labeled$
 DECLARE
@@ -5281,6 +5371,7 @@ BEGIN
 END $simple_when_labeled$;
 ROLLBACK TO SAVEPOINT simple_when_labeled;
 RELEASE SAVEPOINT simple_when_labeled;
+ROLLBACK;
 
 -- §19.10 SR 2–3 and §20.7 SR 2g (Cor.1). Validate the two
 -- singleton variables independently of the other WHEN predicates.
@@ -5488,6 +5579,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT item.bad AND detail='Status: error: data exception - invalid value type',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $arithmetic_choices$;
@@ -5531,6 +5623,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT pair.invalid AND NOT pair.absent AND detail='Status: error: data exception - invalid value type',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     -- The outer CASE has two identical dynamic declarations. Only
@@ -5599,7 +5692,6 @@ END $combined_scales$;
 
 -- §20.8 SR 6 and §20.21 SR 2. CAST precedes the sign, ABS and
 -- extrema. A staged property must use the same conversion as NEXT.
-SAVEPOINT integer_property_casts;
 DO $integer_property_casts$
 DECLARE
     prefix constant text := 'MATCH (n:CastInput) RETURN ';
@@ -5613,6 +5705,7 @@ DECLARE
     detail text;
 BEGIN
     PERFORM gql.request('INSERT (:CastInput {i:-7,s:''-23'',wide:9007199254740993,b:TRUE,bad:''x''})');
+    COMMIT;
     FOREACH kind IN ARRAY ARRAY['INT','INT64'] LOOP
         carrier := CASE kind WHEN 'INT' THEN 'integer' ELSE 'bigint' END;
         FOR item IN SELECT * FROM (VALUES
@@ -5638,13 +5731,13 @@ BEGIN
                                 WHEN '22018' THEN 'invalid character value for cast'
                                 ELSE 'numeric value out of range' END,q;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
         END LOOP;
     END LOOP;
 END $integer_property_casts$;
-ROLLBACK TO SAVEPOINT integer_property_casts;
-RELEASE SAVEPOINT integer_property_casts;
+DELETE FROM type_resolution.nodes WHERE 'CastInput'=ANY(labels);
 
 -- §20.7 GR 2 casts the selected value to the final CASE type.
 -- A FLOAT64 target rounds before the subtraction. A union that
@@ -5779,6 +5872,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
         ASSERT detail='Status: error: data exception - invalid value type',q;
     END;
+    ROLLBACK;
 END $next_numeric_choices$;
 
 -- §20.7 SR1b. A closed choice in the second argument of NULLIF
@@ -5837,6 +5931,7 @@ BEGIN
                         CASE state WHEN '22G04' THEN 'values not comparable' ELSE 'division by zero' END,
                         right(q,140);
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -5880,6 +5975,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
         ASSERT detail='Status: error: data exception - values not comparable',q;
     END;
+    ROLLBACK;
 END $terminal_nullif_choices$;
 
 -- §§14.2,14.12 and 20.7. Preserve the same NULLIF result through a
@@ -5932,6 +6028,7 @@ BEGIN
         GET STACKED DIAGNOSTICS err=PG_EXCEPTION_DETAIL;
         ASSERT err='Status: error: data exception - values not comparable';
     END;
+    ROLLBACK;
 END $select_nullif_choices$;
 
 -- §§19.3 and 20.7. A shortest decimal is not the mathematical value
@@ -6442,15 +6539,17 @@ BEGIN
 END $structured_comparisons$;
 
 -- Equal JSON spellings do not imply equal numeric grouping keys.
-SAVEPOINT grouped_float;
-WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
-INSERT INTO type_resolution.nodes(id,labels,properties)
-SELECT id, ARRAY['Numbers'], gql.pack_property_map(ARRAY['f'], ARRAY[gql.pack_exact_scalar(0.1)])
-FROM ids;
 DO $grouped_float_components$
 DECLARE
     q text;
+    second_id gql.graphid;
+    third_id gql.graphid;
 BEGIN
+    WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
+    INSERT INTO type_resolution.nodes(id,labels,properties)
+    SELECT id, ARRAY['Numbers'], gql.pack_property_map(ARRAY['f'], ARRAY[gql.pack_exact_scalar(0.1)])
+    FROM ids RETURNING id INTO STRICT second_id;
+    COMMIT;
     -- An interior truncation can make distinct CASE layouts equal.
     q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:[[7,n.m]],b:[[]]}
           ELSE {a:[[7]],b:[[]]} END AS r
@@ -6493,12 +6592,14 @@ BEGIN
             ASSERT false,q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM x FROM gql.request('MATCH (n:Numbers) RETURN '||q||
                 ' AS x NEXT RETURN DISTINCT x NEXT RETURN x') t(x jsonb);
             ASSERT false,q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     -- Computed keys trigger a separate sort over the projection.
     FOREACH q IN ARRAY ARRAY[
@@ -6514,6 +6615,7 @@ BEGIN
             ASSERT false,q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     -- Unselected shapes, NULL components, unequal list lengths and
     -- discarded record fields cannot witness a shape mismatch.
@@ -6557,6 +6659,7 @@ BEGIN
             ASSERT false,q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     -- The conflict can occur at a shorter observed length only.
     -- A non-null record and a Boolean are not comparable there.
@@ -6571,6 +6674,7 @@ BEGIN
             ASSERT false,q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     -- No equal length, or a NULL element at the shared position.
     FOREACH q IN ARRAY ARRAY[
@@ -6594,13 +6698,15 @@ BEGIN
             ASSERT false,q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     -- Three rows, one shared length. A longer list cannot hide a
     -- shorter conflict or cause an error against a different length.
     WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
     INSERT INTO type_resolution.nodes(id,labels,properties)
     SELECT id, ARRAY['Numbers'], gql.pack_property_map(ARRAY['b'], ARRAY[gql.pack_property_scalar(false)])
-    FROM ids;
+    FROM ids RETURNING id INTO STRICT third_id;
+    COMMIT;
     q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN [n.f] WHEN n.b IS FALSE THEN [TRUE]
             ELSE [TRUE,2] END AS x ORDER BY x NEXT RETURN x';
     BEGIN
@@ -6608,6 +6714,7 @@ BEGIN
         ASSERT false,q;
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
     FOREACH q IN ARRAY ARRAY[
         'CASE WHEN n.b THEN [n.f] WHEN n.b IS FALSE THEN [] ELSE [TRUE,2] END AS x ORDER BY x',
         'CASE WHEN n.b THEN [n.f] WHEN n.b IS FALSE THEN [NULL] ELSE [TRUE,2] END AS x,
@@ -6624,9 +6731,8 @@ BEGIN
                 FROM gql.request('MATCH (n:Numbers) RETURN '||q||
                     ' AS m ORDER BY m NEXT RETURN DISTINCT m.x AS x NEXT RETURN x') t(x jsonb)),q;
     END LOOP;
+    DELETE FROM type_resolution.nodes WHERE id IN (second_id,third_id);
 END $grouped_float_components$;
-ROLLBACK TO grouped_float;
-RELEASE SAVEPOINT grouped_float;
 
 -- §20.7 and §4.14.4.3 with GQ20. NULLIF returns a member of its
 -- first operand only. Preserve the selected family or NULL across
@@ -6665,6 +6771,7 @@ BEGIN
                 ASSERT state=item.err AND detail='Status: error: data exception - '||
                     CASE state WHEN '22G03' THEN 'invalid value type' ELSE 'values not comparable' END,q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     q := prefix||'NULLIF(CASE WHEN n.b THEN TRUE ELSE 1 END,FALSE) AS x,
@@ -6679,7 +6786,6 @@ END $next_nullif_choices$;
 
 -- A tagged column retains the same domain checks as the original
 -- projection, including when the next statement requests no rows.
-SAVEPOINT choice_domains;
 DO $next_choice_domains$
 DECLARE
     q text;
@@ -6688,6 +6794,7 @@ DECLARE
     expr constant text := 'CASE WHEN n.i=1 THEN 1e0 ELSE TRUE END AS x';
 BEGIN
     PERFORM gql.request('INSERT (:ChoiceTags {i:1}), (:ChoiceTags {i:2})');
+    COMMIT;
     FOREACH after_projection IN ARRAY ARRAY['',' NEXT RETURN x AS v',' NEXT RETURN x AS v LIMIT 0'] LOOP
         FOREACH q IN ARRAY ARRAY[
             'MATCH (n:ChoiceTags) RETURN DISTINCT '||expr||after_projection,
@@ -6711,6 +6818,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT detail='Status: error: data exception - values not comparable',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $next_choice_domains$;
@@ -6783,9 +6891,9 @@ BEGIN
         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
         ASSERT detail='Status: error: data exception - values not comparable',q;
     END;
+    ROLLBACK;
 END $sort_domains$;
-ROLLBACK TO choice_domains;
-RELEASE choice_domains;
+DELETE FROM type_resolution.nodes WHERE 'ChoiceTags'=ANY(labels);
 
 -- The wide compiler fixes its carrier before normal result adaptation.
 DO $wide_next_choice$
@@ -6812,6 +6920,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT detail='Status: error: data exception - invalid value type',right(q,150);
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $wide_next_choice$;
@@ -6819,6 +6928,7 @@ END $wide_next_choice$;
 -- GV45 constructors before NEXT must preserve each scalar tag. Check
 -- both projected fields and whole records, including duplicate and
 -- distinct rows, a NULL slot and a sibling containing U+0000.
+BEGIN;
 SAVEPOINT dup_tags;
 DO $grouped_frames$
 DECLARE
@@ -6862,6 +6972,7 @@ BEGIN
 END $grouped_frames$;
 ROLLBACK TO dup_tags;
 RELEASE dup_tags;
+ROLLBACK;
 
 -- §20.21 SR 2 and GR 3/5. A property frame can hold either a raw
 -- property needing its first numeric selection or an already resolved
@@ -6919,6 +7030,7 @@ BEGIN
                         ASSERT state='22003' AND details='Status: error: data exception - numeric value out of range',
                             right(q,120);
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
         END LOOP;
@@ -7009,6 +7121,7 @@ BEGIN
             GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
             ASSERT details='Status: error: data exception - numeric value out of range',q;
         END;
+        ROLLBACK;
     END LOOP;
     -- Numeric columns still reject a statically incomparable branch.
     BEGIN
@@ -7133,6 +7246,7 @@ BEGIN
                     CASE err WHEN '22012' THEN 'division by zero' ELSE 'numeric value out of range' END,
                     right(q,130);
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $null_predicates$;
@@ -7190,6 +7304,7 @@ BEGIN
             GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
             ASSERT right(expr,2)='=0' AND details='Status: error: data exception - numeric value out of range',expr;
         END;
+        ROLLBACK;
     END LOOP;
 END $shared_signs$;
 
@@ -7239,6 +7354,7 @@ BEGIN
         GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
         ASSERT details='Status: error: data exception - invalid value type';
     END;
+    ROLLBACK;
 END $choice_primary_types$;
 
 -- NULL, [] and [NULL] must survive as three distinct keys. Each
@@ -7254,6 +7370,7 @@ BEGIN
     FOR j IN 1..2 LOOP
         PERFORM gql.request('INSERT (:SlotGroups {i:1}),(:SlotGroups {i:2}),(:SlotGroups {i:3})');
     END LOOP;
+    COMMIT;
     FOREACH prefix IN ARRAY ARRAY[
         'RETURN '||src||' AS r NEXT ',
         'LET r TYPED RECORD {a LIST<INT8>,b LIST<INT8>} = '||src||' ',
@@ -7286,12 +7403,16 @@ BEGIN
             RAISE EXCEPTION 'missed equal-length comparison for %',suffix;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         q := replace(prefix,'a:[[n.i]]','a:[[n.i],[n.i],[n.i]]')||suffix;
         ASSERT (SELECT count(*)=CASE WHEN suffix LIKE '%ORDER BY%' THEN 6 ELSE 3 END
                 FROM gql.request(q) t(x jsonb)),q;
     END LOOP;
 END $slot_groups$;
-ROLLBACK;
+DELETE FROM type_resolution.nodes WHERE 'Numbers'=ANY(labels) OR 'SlotGroups'=ANY(labels);
+DROP FUNCTION pg_temp.choice_input_flags(text,integer);
+DROP FUNCTION pg_temp.check_site_type_relationships();
+DROP FUNCTION pg_temp.null_site(text,text,boolean);
 
 -- Separate GV45 coverage. A directly selected field also retains the
 -- type of its value expression (§20.19 SR 5).
@@ -7311,7 +7432,6 @@ END $arithmetic_fields$;
 -- §20.21 SR 3. The SQL carrier can mask a known non-numeric type.
 -- Its use must be rejected even before an empty MATCH, NULL or CASE
 -- can skip the operation. A dynamic property is different.
-BEGIN;
 DO $primary_types$
 DECLARE
     primary_expr text;
@@ -7370,6 +7490,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail='Status: error: data exception - invalid value type';
     END;
+    ROLLBACK;
 END $primary_types$;
 
 -- §20.21 SR 1–2 and GR 1,3–6. Compare an ordinary term with a chain
@@ -7412,6 +7533,7 @@ BEGIN
                         AND detail='Status: error: data exception - numeric value out of range',
                         format('%s %s %s',template,q,n);
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
         FOREACH n IN ARRAY ARRAY[1,600] LOOP
@@ -7452,6 +7574,7 @@ BEGIN
                         CASE err WHEN '22012' THEN 'division by zero' ELSE 'numeric value out of range' END,
                         left(q,80);
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -7492,6 +7615,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail='Status: error: data exception - division by zero';
     END;
+    ROLLBACK;
     -- Stop at the first mismatch and leave the last divisor unreached.
     q := replace(q,'(a.i + 2)*8=72 RETURN a } THEN 1 ','(a.i + 2)*8=0 RETURN a } THEN 1 ');
     ASSERT (SELECT answer=1 FROM gql.request(q,args) t(answer numeric));
@@ -7538,6 +7662,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                 ASSERT detail='Status: error: data exception - numeric value out of range',op;
             END;
+            ROLLBACK;
             SELECT v INTO STRICT reply FROM gql.request(prefix||stop||tail,args) t(v numeric);
             ASSERT reply=2,op;
         END LOOP;
@@ -7574,6 +7699,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                 ASSERT detail='Status: error: data exception - numeric value out of range',q;
             END;
+            ROLLBACK;
         END LOOP;
         -- a.d is 7.25. Its product with y needs scale 16385, but
         -- only the comparison is projected. Check both significant digits.
@@ -7633,6 +7759,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                 ASSERT detail='Status: error: data exception - numeric value out of range',k;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $captured_range$;
@@ -7691,6 +7818,8 @@ BEGIN
             ASSERT detail='Status: error: data exception - numeric value out of range',q;
             ASSERT length(SQLERRM)<256,q;
         END;
+        ROLLBACK;
+        PERFORM set_config('pg_gql.allow_double_minus_comments','off',true);
     END LOOP;
     FOREACH q IN ARRAY ARRAY['$x/0','$x/-0e0','1e0/0','1e0/0e0'] LOOP
         BEGIN
@@ -7704,9 +7833,10 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - division by zero',q;
         END;
+        ROLLBACK;
+        PERFORM set_config('pg_gql.allow_double_minus_comments','off',true);
     END LOOP;
 END $numeric_operators$;
-ROLLBACK;
 
 -- Operand conversion must not round away the low bit before cancellation
 -- or overflow/underflow an intermediate that is not a declared result.
@@ -7740,7 +7870,6 @@ SELECT gql.request('INSERT (:Measure {i:1,d:1.20,k:127}),(:Measure {i:2,d:1.25,k
 
 -- Optional GA05. A numeric CAST with explicit limits stays in the
 -- expression tree instead of folding into the property reference.
-BEGIN;
 DO $bound_casts$
 DECLARE
     q text;
@@ -7774,18 +7903,19 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range',q;
         END;
+        ROLLBACK;
     END LOOP;
 END $bound_casts$;
-ROLLBACK;
 
 -- §20.8 GR 4 h) ii). A character value takes the unsigned literal
 -- syntax, including an optional exponent sign and radix prefixes.
-BEGIN;
 DO $unsigned_character_cast$
 DECLARE
     item record;
     q text;
     detail text;
+    rows_to_add constant text := $q$INSERT (:UIntText {s:'0xFF',n:255}), (:UIntText {s:'254.5',n:2.5}),
+        (:UIntText {n:1})$q$;
     args gql.parameter[] := ARRAY[
         ROW('p',gql.pack_property_scalar(convert_to('18446744073709551615','UTF8')))::gql.parameter];
 BEGIN
@@ -7798,9 +7928,7 @@ BEGIN
         'RETURN CAST($p AS UINT64) AS u NEXT RETURN u AS v',args) t(v numeric));
     ASSERT (SELECT v=255 FROM gql.request($q$SELECT CAST('0o377' AS UINT8) AS v$q$) t(v int4));
 
-    PERFORM gql.request($q$INSERT (:UIntText {s:'0xFF',n:255}), (:UIntText {s:'254.5',n:2.5}),
-        (:UIntText {n:1})$q$);
-    PERFORM gql.request($q$INSERT (:UIntBad {s:'-0'})$q$);
+    PERFORM gql.request(rows_to_add);
     ASSERT (SELECT array_agg(v ORDER BY v NULLS LAST) IS NOT DISTINCT FROM ARRAY[255,255,NULL]
         FROM gql.request('MATCH (n:UIntText) RETURN CAST(n.s AS UINT8) AS v') t(v int4));
     ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
@@ -7810,6 +7938,7 @@ BEGIN
     ASSERT (SELECT v=7 FROM gql.request($q$RETURN CAST(
         CASE WHEN TRUE THEN '7' ELSE '-0' END AS UINT8) AS v$q$) t(v int4));
 
+    ROLLBACK;
     FOR item IN SELECT * FROM (VALUES
         ($q$RETURN CAST('+1' AS UINT8) AS v$q$,'22018'),
         ($q$RETURN CAST('-0' AS UINT8) AS v$q$,'22018'),
@@ -7819,6 +7948,11 @@ BEGIN
         ('MATCH (n:UIntText) RETURN AVG(CAST(n.n AS UINT8)) AS v GROUP BY ()','22003')
     ) t(query,state) LOOP
         q := item.query;
+        IF q LIKE 'MATCH (n:UIntText)%' THEN
+            PERFORM gql.request(rows_to_add);
+        ELSIF q LIKE 'MATCH (n:UIntBad)%' THEN
+            PERFORM gql.request($q$INSERT (:UIntBad {s:'-0'})$q$);
+        END IF;
         BEGIN
             IF q LIKE '%AVG(%' THEN
                 PERFORM FROM gql.request(q) t(v numeric);
@@ -7835,17 +7969,17 @@ BEGIN
                 WHEN '22018' THEN 'Status: error: data exception - invalid character value for cast'
                 ELSE 'Status: error: data exception - numeric value out of range' END,q;
         END;
+        ROLLBACK;
     END LOOP;
 END $unsigned_character_cast$;
-ROLLBACK;
 
 -- §20.8 GR 4 g) ii). The NUMERIC carrier still has a signed
 -- binary width. Apply it after reading and rounding the character literal.
-BEGIN;
 DO $wide_signed_text_cast$
 DECLARE
     item record;
     q text;
+    rows_to_add constant text := $q$INSERT (:WideText {s:'-0xFF',n:2.5}),(:WideText {s:'+0xFF',n:-2.5}),(:WideText)$q$;
     args gql.parameter[] := ARRAY[ROW('p',gql.pack_property_scalar(convert_to('-0b1111','UTF8')))::gql.parameter];
     int128_max constant numeric := 170141183460469231731687303715884105727;
     int256_max constant numeric := 57896044618658097711785492504343953926634992332820282019728792003956564819967;
@@ -7858,32 +7992,35 @@ BEGIN
         t(a numeric,b numeric,c numeric,d numeric,e numeric));
     ASSERT (SELECT v=-15 FROM gql.request('RETURN CAST($p AS INT128) AS z NEXT RETURN z AS v',args)
         t(v numeric));
-    PERFORM gql.request($q$INSERT (:WideText {s:'-0xFF',n:2.5}),(:WideText {s:'+0xFF',n:-2.5}),(:WideText)$q$);
+    PERFORM gql.request(rows_to_add);
     ASSERT (SELECT array_agg(v ORDER BY v NULLS LAST) IS NOT DISTINCT FROM ARRAY[-255::numeric,255,NULL]
         FROM gql.request('MATCH (n:WideText) RETURN CAST(n.s AS INT128) AS v') t(v numeric));
     ASSERT (SELECT count(*)=1 AND bool_and(hit) FROM gql.request(
         'MATCH (n:WideText) WHERE CAST(n.s AS INT256)=-255 RETURN TRUE AS hit') t(hit boolean));
     ASSERT (SELECT v=0 FROM gql.request(
         'MATCH (n:WideText) RETURN AVG(CAST(n.s AS INT256)) AS v GROUP BY ()') t(v numeric));
+    ROLLBACK;
     FOR item IN SELECT * FROM (VALUES
         ($q$RETURN CAST('--2' AS INT128) AS v$q$,'22018'),
         ($q$RETURN CAST('170141183460469231731687303715884105727.5' AS INT128) AS v$q$,'22003'),
         ($q$RETURN CAST('-57896044618658097711785492504343953926634992332820282019728792003956564819968.5' AS INT256) AS v$q$,'22003'),
         ('MATCH (n:WideText) RETURN AVG(CAST(n.n AS INT256)) AS v GROUP BY ()','22003')
     ) e(stmt,status) LOOP
+        IF item.stmt LIKE 'MATCH %' THEN
+            PERFORM gql.request(rows_to_add);
+        END IF;
         BEGIN
             PERFORM FROM gql.request(item.stmt) t(v numeric);
             RAISE EXCEPTION 'Unexpected valid CAST: %',item.stmt;
         EXCEPTION WHEN SQLSTATE '22018' OR SQLSTATE '22003' THEN
             ASSERT SQLSTATE=item.status,item.stmt;
         END;
+        ROLLBACK;
     END LOOP;
 END $wide_signed_text_cast$;
-ROLLBACK;
 
 -- §20.9 GR 3 and 7. Generate expected endpoint strings independently of
 -- numeric division (whose PostgreSQL display scale is much narrower).
-BEGIN;
 DO $exact_reductions$
 DECLARE
     hi constant numeric := (repeat('9',131072)||'.'||repeat('9',16383))::numeric;
@@ -7924,6 +8061,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range',expr;
         END;
+        ROLLBACK;
     END LOOP;
 END $exact_reductions$;
 
@@ -7966,9 +8104,9 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range',expr;
         END;
+        ROLLBACK;
     END LOOP;
 END $binary_reductions$;
-ROLLBACK;
 
 -- IV002 uses local element identity order within a single graph.
 DO $reference_reductions$
@@ -8286,7 +8424,6 @@ END $property_presence$;
 -- §§19.11–12. Scan all arguments before deciding the result of a pair.
 CREATE FUNCTION pg_temp.element_site(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
-BEGIN;
 DO $element_relations$
 DECLARE
     q text;
@@ -8294,9 +8431,12 @@ DECLARE
     state text;
     detail text;
 BEGIN
+    -- Keep the same graph and element identities across the independent
+    -- failing requests. The final statements drop both fixtures.
     PERFORM gql.request('CREATE GRAPH relation_probe ANY');
     PERFORM gql.request('SESSION SET GRAPH relation_probe');
     PERFORM gql.request('INSERT (:A)-[:E]->(:B)');
+    COMMIT;
     FOREACH q IN ARRAY ARRAY[
         'MATCH (x:A)-[e:E]->(y) RETURN SAME(x,x,x) AND NOT SAME(x,y) AS ok',
         'MATCH (x:A)-[e:E]->(y) RETURN ALL_DIFFERENT(x,y) AND NOT ALL_DIFFERENT(x,y,y) AS ok',
@@ -8327,6 +8467,7 @@ BEGIN
             GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
             ASSERT state=t.expected AND detail LIKE 'Status: error: data exception%',t.stmt;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT pg_temp.element_site('USE relation_probe MATCH (a:A),(b:B) RETURN ALL_DIFFERENT(a,b,b) AS v',
                                 'BOOLEAN DATA',false);
@@ -8345,9 +8486,11 @@ BEGIN
         RAISE EXCEPTION 'wide CASE lost the last null';
     EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
     END;
+    ROLLBACK;
     -- A graph-local ID alone does not identify the referent.
     PERFORM gql.request('CREATE GRAPH relation_other ANY');
     PERFORM gql.request('USE relation_other INSERT (:A)-[:E]->(:B)');
+    COMMIT;
     q := 'USE relation_probe MATCH (a:A) RETURN a AS x NEXT USE relation_other MATCH (y:A)
           RETURN SAME(x,y) AS k, ALL_DIFFERENT(x,y) AS m';
     ASSERT (SELECT NOT k AND m FROM gql.request(q) res(k boolean,m boolean)),q;
@@ -8376,21 +8519,23 @@ BEGIN
         RAISE EXCEPTION 'duplicate pair masked NULL';
     EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request(q||'FILTER WHERE x IS NULL RETURN SAME(y,e,x) AS ok') res(ok boolean);
         RAISE EXCEPTION 'incomparability masked NULL';
     EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request(q||'FILTER WHERE x IS NOT NULL RETURN ALL_DIFFERENT(x,x,e) AS ok') res(ok boolean);
         RAISE EXCEPTION 'duplicate pair masked incomparable values';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
     PERFORM gql.request('DROP GRAPH relation_other');
     PERFORM gql.request('SESSION SET GRAPH type_resolution');
     PERFORM gql.request('DROP GRAPH relation_probe');
 END $element_relations$;
-ROLLBACK;
 
 -- Separate optional GQ15, GQ20 and GE01 from the minimum unit case.
 DO $reference_extrema$
@@ -8498,7 +8643,6 @@ AS '$libdir/pg_gql', 'pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
 
 -- The GQL declaration keeps the sum of scales. The SQL carrier can
 -- deliver the exact value when the discarded positions contain only zeros.
-BEGIN;
 DO $material_product_scale$
 DECLARE
     q constant text := 'RETURN $a * $b AS v';
@@ -8530,6 +8674,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
                 ASSERT details='Status: error: data exception - numeric value out of range',details;
             END;
+            ROLLBACK;
         ELSE
             ASSERT (SELECT v IS NOT DISTINCT FROM form.expected AND
                     scale(v) IS NOT DISTINCT FROM CASE WHEN form.expected IS NOT NULL THEN 16383 END
@@ -8585,15 +8730,15 @@ BEGIN
                         RAISE EXCEPTION 'wide exact declaration was shortened in %',q;
                     EXCEPTION WHEN SQLSTATE '22001' THEN NULL;
                     END;
+                    ROLLBACK;
+                    PERFORM set_config('client_min_messages','error',true);
                 END IF;
             END LOOP;
         END LOOP;
     END LOOP;
 END $published_exact_scale$;
-ROLLBACK;
 DROP FUNCTION pg_temp.check_product_null_site(text,text,text,integer,gql.parameter[]);
 
-BEGIN;
 DO $wide_exact_product$
 DECLARE
     factor constant text := '(1/3)';
@@ -8676,6 +8821,7 @@ BEGIN
         GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
         ASSERT details='Status: error: data exception - division by zero',details;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('RETURN '||product||' AS v') AS t(v numeric);
         RAISE EXCEPTION 'expected SQL numeric publication to reject the out-of-range value';
@@ -8683,6 +8829,7 @@ BEGIN
         GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
         ASSERT details='Status: error: data exception - numeric value out of range',details;
     END;
+    ROLLBACK;
 END $wide_exact_product$;
 
 DO $wide_exact_primary_guard$
@@ -8718,6 +8865,7 @@ BEGIN
                 WHEN '22012' THEN 'data exception - division by zero'
                 ELSE 'syntax error or access rule violation' END,q||' '||details;
         END;
+        ROLLBACK;
     END LOOP;
     -- Standalone FILTER is optional GQ08, not a mandatory success witness.
     q := 'FILTER WHERE (1/0*'||product||'*NULL) IS NULL RETURN TRUE AS v';
@@ -8781,6 +8929,7 @@ BEGIN
         GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
         ASSERT details='Status: error: data exception - division by zero',details;
     END;
+    ROLLBACK;
     -- Standalone FILTER remains an optional GQ08 caller of the same comparison.
     q := 'FILTER WHERE '||product||'>0 RETURN TRUE AS v';
     ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GQ08'];
@@ -8880,6 +9029,7 @@ BEGIN
                 WHEN '22012' THEN 'data exception - division by zero'
                 ELSE 'syntax error or access rule violation' END,q||' '||details;
         END;
+        ROLLBACK;
     END LOOP;
     -- Standalone FILTER remains optional GQ08, not a mandatory success witness.
     q := 'FILTER WHERE ('||product||'+0)>0 RETURN TRUE AS v';
@@ -8979,6 +9129,7 @@ BEGIN
                 WHEN '22012' THEN 'data exception - division by zero'
                 ELSE 'syntax error or access rule violation' END,q||' '||details;
         END;
+        ROLLBACK;
     END LOOP;
     -- Narrow-domain CAST controls are optional and retain their original range check.
     FOR item IN SELECT * FROM (VALUES
@@ -8995,13 +9146,12 @@ BEGIN
             GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
             ASSERT details='Status: error: data exception - numeric value out of range',details;
         END;
+        ROLLBACK;
     END LOOP;
 END $wide_exact_sign$;
-ROLLBACK;
 
 CREATE FUNCTION pg_temp.wide_choice_type(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_null_site' LANGUAGE C STRICT;
-BEGIN;
 DO $wide_exact_choices$
 DECLARE
     product text;
@@ -9078,6 +9228,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                     ASSERT details='Status: error: data exception - numeric value out of range',details;
                 END;
+                ROLLBACK;
             END IF;
         END LOOP;
         FOR item IN SELECT * FROM (VALUES
@@ -9100,6 +9251,7 @@ BEGIN
                     WHEN '22012' THEN 'data exception - division by zero'
                     ELSE 'syntax error or access rule violation' END,q||' '||details;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $wide_exact_choices$;
@@ -9194,6 +9346,7 @@ BEGIN
                     WHEN '22012' THEN 'data exception - division by zero'
                     ELSE 'syntax error or access rule violation' END,q||' '||details;
             END;
+            ROLLBACK;
         END LOOP;
         IF n=17 THEN
             q := 'RETURN ('||choice||'+0) AS v';
@@ -9205,6 +9358,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                 ASSERT details='Status: error: data exception - numeric value out of range',details;
             END;
+            ROLLBACK;
         END IF;
     END LOOP;
 END $wide_exact_choice_primaries$;
@@ -9241,11 +9395,10 @@ BEGIN
         GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
         ASSERT details='Status: error: data exception - division by zero',details;
     END;
+    ROLLBACK;
 END $wide_exact_choice_division$;
-ROLLBACK;
 DROP FUNCTION pg_temp.wide_choice_type(text,text,boolean);
 
-BEGIN;
 DO $wide_exact_division$
 DECLARE
     three constant numeric := repeat('3',1000)::numeric;
@@ -9316,6 +9469,7 @@ BEGIN
                     WHEN '22012' THEN 'data exception - division by zero'
                     ELSE 'syntax error or access rule violation' END,q||' '||details;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     q := 'RETURN (('||largest||'*'||p||')/'||p||') AS v';
@@ -9335,9 +9489,9 @@ BEGIN
             GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
             ASSERT details='Status: error: data exception - numeric value out of range',details;
         END;
+        ROLLBACK;
     END LOOP;
 END $wide_exact_division$;
-ROLLBACK;
 
 -- A RETURN aggregate is evaluated on one row for each matched binding.
 -- Commit the shared fixture before testing failing requests.
@@ -9346,7 +9500,6 @@ BEGIN
     PERFORM gql.request('INSERT (:WideCountOne),(:WideCountMany),(:WideCountMany)');
 END $wide_exact_unit_count_setup$;
 
-BEGIN;
 DO $wide_exact_unit_count$
 DECLARE
     p text;
@@ -9392,6 +9545,7 @@ BEGIN
                 ASSERT cardinality(item.expected)>0 AND
                     details='Status: error: data exception - division by zero',q;
             END;
+            ROLLBACK;
             q := 'MATCH (n:'||item.label||') RETURN COUNT(DISTINCT ('||p||
                 '*(CASE WHEN n IS NULL THEN 1/0 ELSE 1 END))) AS v';
             ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'] AND
@@ -9411,6 +9565,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                 ASSERT details='Status: error: data exception - numeric value out of range',details;
             END;
+            ROLLBACK;
         END IF;
     END LOOP;
     q := 'MATCH (:WideCountOne) RETURN COUNT(('||p||'/('||p||'*1'||
@@ -9422,6 +9577,7 @@ BEGIN
         GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
         ASSERT details='Status: error: data exception - numeric value out of range',details;
     END;
+    ROLLBACK;
     q := 'MATCH (:WideCountOne) RETURN ('||p||'/('||p||'*1'||
         repeat('0',1001)||'))=0 AS v';
     BEGIN
@@ -9431,6 +9587,7 @@ BEGIN
         GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
         ASSERT details='Status: error: data exception - numeric value out of range',details;
     END;
+    ROLLBACK;
 END $wide_exact_unit_count$;
 
 DO $wide_exact_choice_count$
@@ -9487,6 +9644,7 @@ BEGIN
                     ASSERT cardinality(item.expected)>0 AND
                         details='Status: error: data exception - division by zero',q;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
         choice := 'COALESCE('||p||','||p||')';
@@ -9503,6 +9661,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                 ASSERT details='Status: error: data exception - numeric value out of range',details;
             END;
+            ROLLBACK;
         END IF;
     END LOOP;
     BEGIN
@@ -9521,8 +9680,8 @@ BEGIN
         GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
         ASSERT details='Status: error: data exception - numeric value out of range',details;
     END;
+    ROLLBACK;
 END $wide_exact_choice_count$;
-ROLLBACK;
 
 -- §§20.7 SR 5 and 20.9 GR 5. Crossing the scalar program limit
 -- cannot change the set of CASE result types consumed by COUNT.
@@ -9593,7 +9752,6 @@ BEGIN
 END $wide_exact_unit_count_composition$;
 
 -- A closed choice can be a private exact primary of a unit extremum operand.
-BEGIN;
 DO $wide_exact_unit_extremum_choice_add$
 DECLARE
     p text;
@@ -9634,6 +9792,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                     ASSERT wanted>0 AND details='Status: error: data exception - division by zero',q;
                 END;
+                ROLLBACK;
             END LOOP;
             q := 'MATCH (:WideCountOne) RETURN '||fn||'((COALESCE('||p||','||p||')+0)) AS v';
             BEGIN
@@ -9644,6 +9803,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                 ASSERT n=17 AND details='Status: error: data exception - numeric value out of range',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $wide_exact_unit_extremum_choice_add$;
@@ -9697,6 +9857,7 @@ BEGIN
                         GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                         ASSERT wanted>0 AND details='Status: error: data exception - division by zero',q;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
             FOREACH operand IN ARRAY ARRAY['(0+COALESCE('||p||','||p||'))',
@@ -9710,6 +9871,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                     ASSERT n=17 AND details='Status: error: data exception - numeric value out of range',q;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -9762,6 +9924,7 @@ BEGIN
                             GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                             ASSERT wanted>0 AND details='Status: error: data exception - division by zero',q;
                         END;
+                        ROLLBACK;
                     END LOOP;
                 END LOOP;
                 q := 'MATCH (n:WideCountOne) RETURN MIN('||value||') AS v';
@@ -9773,6 +9936,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                     ASSERT n=17 AND details='Status: error: data exception - numeric value out of range',q;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -9836,6 +10000,7 @@ BEGIN
                             ASSERT expected>0 AND
                                 details='Status: error: data exception - division by zero',q;
                         END;
+                        ROLLBACK;
                     END LOOP;
                 END LOOP;
                 q := 'MATCH (n:WideCountOne) RETURN '||fn||'('||value||') AS v';
@@ -9849,6 +10014,7 @@ BEGIN
                     ASSERT n=CASE op WHEN '+' THEN 17 ELSE 9 END AND
                         details='Status: error: data exception - numeric value out of range',q;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -9871,6 +10037,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                 ASSERT expected>0 AND details='Status: error: data exception - division by zero',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $wide_exact_unit_extremum_choice_pair$;
@@ -9932,6 +10099,7 @@ BEGIN
                             GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                             ASSERT expected>0 AND details='Status: error: data exception - division by zero',q;
                         END;
+                        ROLLBACK;
                     END LOOP;
                 END LOOP;
                 IF kind<>'zero' THEN
@@ -9944,6 +10112,7 @@ BEGIN
                         GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                         ASSERT n=17 AND details='Status: error: data exception - numeric value out of range',q;
                     END;
+                    ROLLBACK;
                 END IF;
             END LOOP;
         END LOOP;
@@ -9967,10 +10136,10 @@ BEGIN
                 GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
                 ASSERT expected>0 AND details='Status: error: data exception - division by zero',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $wide_exact_unit_extremum_choice_subtract$;
-ROLLBACK;
 
 DO $wide_exact_carrier$
 DECLARE
@@ -10347,7 +10516,6 @@ CREATE FUNCTION pg_temp.bound_average_site(text,gql.parameter[],integer,integer)
 AS '$libdir/pg_gql', 'pg_gql_test_bound_average_site' LANGUAGE C STRICT;
 \set VERBOSITY sqlstate
 \echo one null product eliminated by AVG
-BEGIN;
 DO $bound_average_scale$
 DECLARE
     input_scale int;
@@ -10402,16 +10570,15 @@ BEGIN
         GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
         ASSERT details='Status: error: data exception - numeric value out of range',details;
     END;
+    ROLLBACK;
     PERFORM set_config('client_min_messages','warning',true);
     ASSERT (SELECT v IS NULL FROM gql.request('RETURN AVG($nil_arg*$tenth_arg) AS v',args) AS t(v numeric));
 END $bound_average_scale$;
-ROLLBACK;
 \set VERBOSITY default
 
 -- §§20.9 SR 8 d) and 21.2 SR 67. A unit average of one nonnull
 -- input keeps its known scale through comparison, including both
 -- neighbours of a value halfway to the smallest SQL numeric.
-BEGIN;
 DO $average_peer$
 DECLARE
     args constant gql.parameter[] := ARRAY[
@@ -10449,6 +10616,8 @@ BEGIN
                         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                         ASSERT detail='Status: error: data exception - numeric value out of range',detail;
                     END;
+                    ROLLBACK;
+                    PERFORM set_config('client_min_messages','error',true);
                 ELSE
                     ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL) FROM gql.request(q,args) t(v boolean)),q;
                 END IF;
@@ -10481,7 +10650,6 @@ BEGIN
     ASSERT n=171,n;
     PERFORM set_config('client_min_messages',saved_level,true);
 END $average_peer$;
-ROLLBACK;
 DROP FUNCTION pg_temp.bound_average_site(text,gql.parameter[],integer,integer);
 
 -- §§20.9 SR 8 c) and 20.21 SR 2. An outer sign preserves the unit
@@ -10715,7 +10883,6 @@ DROP FUNCTION pg_temp.aggregate_site(text,text,boolean);
 
 -- §20.9 GR 3. A failing operand must be evaluated even for COUNT and
 -- even when evaluating a sort key on a single incoming row.
-BEGIN;
 DO $set_overflow$
 DECLARE
     fn text;
@@ -10735,6 +10902,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - numeric value out of range',q;
         END;
+        ROLLBACK;
         FOREACH term IN ARRAY ARRAY[fn||'(1e308*1e308)',fn||'(DISTINCT 1e308*1e308)'] LOOP
             FOREACH q IN ARRAY ARRAY[
                 'RETURN '||term||' IS NULL AS v',
@@ -10755,13 +10923,13 @@ BEGIN
                     GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                     ASSERT detail='Status: error: data exception - numeric value out of range',q;
                 END;
+                ROLLBACK;
             END LOOP;
             q := 'MATCH (n:Missing) RETURN '||term||' IS NULL AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
         END LOOP;
     END LOOP;
 END $set_overflow$;
-ROLLBACK;
 
 -- §20.9 GR 7. A mandatory RETURN sees the current binding on a
 -- unit table. DISTINCT cannot change its only material input.

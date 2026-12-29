@@ -407,7 +407,7 @@ is($node->safe_psql('scope_clone', $identity), $base_ids,
     'template copy preserves the graph OID and both row incarnations');
 my $foreign = q{
     SET plpgsql.check_asserts = on;
-    BEGIN;
+    -- Isolate each expected execution failure, keeping the saved references.
     DO $refs$
     DECLARE
         params gql.parameter[];
@@ -427,6 +427,7 @@ my $foreign = q{
                 RAISE EXCEPTION 'a foreign reference read a local property in %',statement;
             EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
         FOR statement IN VALUES ('RETURN $n IS TYPED NODE LABEL N AS v'),
                                 ('RETURN $e IS TYPED (:N)-[:E]->(:N) AS v') LOOP
@@ -435,9 +436,9 @@ my $foreign = q{
                 RAISE EXCEPTION 'a foreign reference read a local descriptor in %',statement;
             EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
     END $refs$;
-    ROLLBACK;
 };
 is($node->safe_psql('scope_clone', $compare . $foreign), 'f|f',
     'references from another database can be copied but cannot bind or resolve locally');
@@ -514,7 +515,7 @@ is($node->safe_psql('postgres', $owner . q{
     SELECT gql.request('SESSION SET GRAPH wide_extrema_status');
     SELECT gql.request('INSERT (:One {x:1}),(:Many {x:1}),(:Many {x:3})');
     SET plpgsql.check_asserts = on;
-    BEGIN;
+    -- Keep the fixture and loop counters across per-case rollbacks (§4.6.2 D5).
     DO $$
     DECLARE
         p text;
@@ -587,6 +588,7 @@ is($node->safe_psql('postgres', $owner . q{
                                 ASSERT expected>0 AND
                                     details='Status: error: data exception - division by zero',q;
                             END;
+                            ROLLBACK;
                         END LOOP;
                         q := 'MATCH (:'||label||') RETURN '||fn||'('||quant||p||'/('||p||'-'||p||'))>0 AS v';
                         BEGIN
@@ -597,6 +599,7 @@ is($node->safe_psql('postgres', $owner . q{
                             ASSERT expected>0 AND
                                 details='Status: error: data exception - division by zero',q;
                         END;
+                        ROLLBACK;
                         q := 'MATCH (:'||label||') RETURN '||fn||'('||quant||p||'/('||p||'-'||p||')*NULL)=0 AS v';
                         SELECT count(*),coalesce(bool_and(v IS NULL),true) INTO actual,all_expected
                             FROM gql.request(q) AS t(v boolean);
@@ -610,6 +613,7 @@ is($node->safe_psql('postgres', $owner . q{
                             ASSERT expected>0 AND
                                 details='Status: error: data exception - division by zero',q;
                         END;
+                        ROLLBACK;
                     END LOOP;
                 END LOOP;
                 FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
@@ -627,6 +631,7 @@ is($node->safe_psql('postgres', $owner . q{
                             ASSERT n=17 AND
                                 details='Status: error: data exception - numeric value out of range',q;
                         END;
+                        ROLLBACK;
                     END LOOP;
                 END LOOP;
                 q := 'MATCH (:One) RETURN '||fn||'(DISTINCT '||p||')>0 AS v';
@@ -652,6 +657,7 @@ is($node->safe_psql('postgres', $owner . q{
                             ASSERT SQLERRM='GQL exact arithmetic exceeds the supported result precision'
                                 AND details='Status: error: data exception - numeric value out of range',q;
                         END;
+                        ROLLBACK;
                     END LOOP;
                 END IF;
             END LOOP;
@@ -674,7 +680,6 @@ is($node->safe_psql('postgres', $owner . q{
             ASSERT actual=expected AND all_expected,q;
         END LOOP;
     END $$;
-    ROLLBACK;
     SELECT 'unit extrema checked';
 }), 'unit extrema checked', 'unit MIN and MAX compare closed exact values without early numeric output');
 

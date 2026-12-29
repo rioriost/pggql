@@ -143,7 +143,8 @@ DROP FUNCTION pg_temp.numeric_admissibility();
 
 -- §4.16.5.2, §20.7. The static suffix is itself a COALESCE even
 -- when an earlier property is dynamic. Compare both execution paths.
-BEGIN;
+-- §4.6.2 D5. Check the diagnostic in the handler and roll back
+-- outside its subtransaction before continuing the same loop.
 DO $numeric_sites$
 DECLARE
     q text;
@@ -196,6 +197,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, msg = MESSAGE_TEXT;
                 ASSERT detail='Status: error: data exception - numeric value out of range' AND length(msg)<128;
             END;
+            ROLLBACK;
             q := 'MATCH (n:S) RETURN '||pre||'COALESCE(n.i,$x,1e0)=1 AS v';
             ASSERT (SELECT v FROM gql.request(q,args) AS t(v boolean));
         END LOOP;
@@ -252,6 +254,9 @@ BEGIN
                     ASSERT abs(x) NOT BETWEEN 1 AND 1e20 AND length(msg)<128
                         AND detail='Status: error: data exception - numeric value out of range',q;
                 END;
+                IF abs(x) NOT BETWEEN 1 AND 1e20 THEN
+                    ROLLBACK;
+                END IF;
             END LOOP;
             -- A skipped conversion must neither overflow nor underflow.
             q := 'MATCH (n:S) RETURN COALESCE(n.i,$x'||repeat('+$zero',width)||',0e0)=1 AS v';
@@ -268,7 +273,6 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION CLOSE');
 END $captured_numeric_sites$;
-ROLLBACK;
 
 -- The quotient has scale 1000. Approach a half unit from either
 -- side with the smallest supported decimal increment. At the maximum
@@ -303,7 +307,6 @@ END $nearest_exact$;
 -- §4.16.5.2, IA007. The last decimal in an exact quotient at scale
 -- 1000 can absorb less than half a unit beyond either finite endpoint.
 -- A carry at the tie would require a 131073rd integral digit.
-BEGIN;
 DO $exact_endpoints$
 DECLARE
     limit_at_scale numeric := (repeat('9',131072)||'.'||repeat('9',1000))::numeric;
@@ -324,6 +327,9 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT side>=0 AND detail='Status: error: data exception - numeric value out of range';
             END;
+            IF side>=0 THEN
+                ROLLBACK;
+            END IF;
         END LOOP;
     END LOOP;
 END $exact_endpoints$;
@@ -384,6 +390,9 @@ BEGIN
                         ASSERT want IS NULL AND detail='Status: error: data exception - numeric value out of range';
                         ASSERT length(SQLERRM)<128;
                     END;
+                    IF want IS NULL THEN
+                        ROLLBACK;
+                    END IF;
                 END LOOP;
             END LOOP;
         END LOOP;
@@ -423,10 +432,10 @@ BEGIN
                 RAISE EXCEPTION 'accepted arithmetic outside the unrounded range';
             EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $binary64_aggregates$;
-ROLLBACK;
 
 -- The staged planner resolves the static suffix after binding grouped
 -- properties. No earlier property may be coerced to the suffix type.
@@ -589,7 +598,6 @@ END $numeric_comparability$;
 
 -- D15–18 and D27. No arithmetic operators are needed to assign a
 -- static exact parameter to a FLOAT alternative and then reduce it.
-BEGIN;
 DO $aggregate_assignment$
 DECLARE
     args gql.parameter[];
@@ -635,13 +643,15 @@ BEGIN
                         ASSERT target IS NULL AND length(message)<128 AND
                             detail='Status: error: data exception - numeric value out of range',left(q,84);
                     END;
+                    IF target IS NULL THEN
+                        ROLLBACK;
+                    END IF;
                 END LOOP;
             END LOOP;
         END LOOP;
     END LOOP;
     PERFORM gql.request('SESSION CLOSE');
 END $aggregate_assignment$;
-ROLLBACK;
 
 -- A skipped exact branch can set a scale exceeding PostgreSQL's
 -- ordinary numeric typmod limit. Retain every digit of the selected
@@ -693,7 +703,6 @@ END $exact_assignment_scales$;
 -- occurrence. The final assignment can be selected or skipped.
 -- The root has no fields. Each written child MATCH introduces n and
 -- reports GA04 at its own position, even when the plan is reused.
-BEGIN;
 DO $shared_numeric_assignment$
 DECLARE
     args gql.parameter[];
@@ -740,6 +749,9 @@ BEGIN
                     ASSERT target IS NULL AND probe.reached AND
                         detail='Status: error: data exception - numeric value out of range',probe.src;
                 END;
+                IF target IS NULL AND probe.reached THEN
+                    ROLLBACK;
+                END IF;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -795,6 +807,7 @@ BEGIN
                 RAISE EXCEPTION 'integer overflow accepted for %', q;
             EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     ASSERT (SELECT a = 4294967295 AND b = 9223372036854775807 AND c = 18446744073709551615
@@ -900,6 +913,7 @@ BEGIN
         RAISE EXCEPTION 'selected out of range value accepted';
     EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT v = 0 FROM gql.request(
         'RETURN COALESCE(0e0,2' || repeat('0',308) || ') AS v') AS r(v float8));
     -- Exact division rounds the two half-unit ties away from zero at
@@ -915,6 +929,7 @@ BEGIN
         RAISE EXCEPTION 'nonzero quotient rounded to zero';
     EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
     END;
+    ROLLBACK;
 END $numeric_conditional$;
 
 -- §4.16.5.2 and §22.10 GR 4 b vii. Optional typed LET, including its
@@ -1004,9 +1019,9 @@ BEGIN
             RAISE EXCEPTION 'lossy assignment accepted for %', q;
         EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $numeric_assignment$;
-ROLLBACK;
 
 -- §22.10 GR 4 b vii, IA021. Check the binary64 source before narrowing
 -- it to binary32, including the SQL and closed graph storage paths.
@@ -1046,7 +1061,6 @@ END $float32_bounds$;
 
 -- §20.9 GR 5 a, §22.7. Use the same two-member group in both stores.
 -- Test membership before JSON projection erases the integral FLOAT tag.
-BEGIN;
 DO $$
 DECLARE
     g text;
@@ -1087,12 +1101,14 @@ BEGIN
             RAISE EXCEPTION 'incomparable MIN succeeded';
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(prefix ||
                 $q$MIN(CASE WHEN e.x=1 THEN DATE '2026-12-18' ELSE 's' END) AS v$q$) AS t(v jsonb);
             RAISE EXCEPTION 'DATE and STRING were compared as strings';
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(prefix ||
                 $q$SUM(CASE WHEN e.x>0 THEN 1 ELSE 'x' END) AS v$q$) AS t(v numeric);
@@ -1122,8 +1138,8 @@ BEGIN
     UPDATE prop_map.edges SET directed=false;
     ASSERT NOT EXISTS (SELECT FROM gql.request(prefix || 'COUNT(e.x) AS v') AS t(v bigint));
     UPDATE prop_map.edges SET directed=true;
+    ROLLBACK;
 END $$;
-ROLLBACK;
 
 -- §22.10 GR 4 b i. Test the actual conversion, not only the source tag.
 DO $$
@@ -1178,7 +1194,6 @@ END $$;
 
 -- An error in the source must propagate unchanged. When all eligible
 -- destinations fail, report the first one in type precedence order.
-BEGIN;
 DO $$
 DECLARE
     item record;
@@ -1201,13 +1216,12 @@ BEGIN
         EXCEPTION WHEN OTHERS THEN
             ASSERT SQLSTATE=item.expected, item.q || ' returned ' || SQLSTATE || ' ' || SQLERRM;
         END;
+        ROLLBACK;
     END LOOP;
 END $$;
-ROLLBACK;
 
 -- §13.3. One statement swaps two properties, writes a different type
 -- to an edge and changes labels. RETURN must see the final images.
-BEGIN;
 DO $$
 DECLARE
     image record;
@@ -1231,6 +1245,7 @@ BEGIN
     ASSERT (SELECT i AND j AND s FROM gql.request('USE prop_map MATCH (a:S)-[e:Changed]->(b:M)
         RETURN a.c IS TYPED INT NOT NULL AS i, b.d IS TYPED INT NOT NULL AS j,
         e.note IS TYPED STRING NOT NULL AS s') AS t(i boolean,j boolean,s boolean));
+    COMMIT;
 
     -- IA017 alternative a. Even equal values count as a repeated assignment.
     SELECT array_agg(properties::text ORDER BY id) INTO original FROM prop_map.nodes;
@@ -1245,6 +1260,8 @@ BEGIN
             RAISE EXCEPTION 'multiple assignments accepted for %', q;
         EXCEPTION WHEN SQLSTATE '22G0M' THEN NULL;
         END;
+        ASSERT (SELECT original=array_agg(properties::text ORDER BY id) FROM prop_map.nodes),q;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM gql.request('USE prop_map MATCH (a:S)-[e:Changed]->(b:M) SET a.i=9,e.x=1/0,b.i=8');
@@ -1252,6 +1269,7 @@ BEGIN
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
     ASSERT (SELECT original=array_agg(properties::text ORDER BY id) FROM prop_map.nodes);
+    ROLLBACK;
     ASSERT (SELECT v FROM gql.request('USE prop_map MATCH (a:S)-[e:Changed]->(b:M)
         RETURN e.x IS TYPED FLOAT NOT NULL AS v') AS t(v boolean));
     FOREACH q IN ARRAY ARRAY[
@@ -1275,8 +1293,8 @@ BEGIN
     PERFORM gql.request('USE prop_map MATCH (a:S),(b:M) SET b={},a={}');
     ASSERT (SELECT count(*)=2 AND bool_and(gql._property_map_cardinality(properties)=0)
         FROM prop_map.nodes WHERE labels && ARRAY['S','M']);
+    ROLLBACK;
 END $$;
-ROLLBACK;
 
 DO $$
 BEGIN
@@ -1327,7 +1345,6 @@ DROP FUNCTION pg_temp.continued_numeric_descriptor(text,text,boolean);
 
 -- A wide, non-compacted CASE compiles its node-parameter property and
 -- Boolean consumer together. No named MATCH heading is needed.
-BEGIN;
 DO $compiled_boolean_membership$
 DECLARE
     item record;
@@ -1347,6 +1364,7 @@ BEGIN
     PERFORM gql.request(
         'INSERT (:T {p:TRUE}),(:F {p:FALSE}),(:S {p:''str''}),(:I {p:7})');
     PERFORM gql.request('INSERT (:M),(:Many),(:Many)');
+    COMMIT;
     FOR item IN SELECT * FROM (VALUES
         ('T',true,true), ('F',true,false), ('S',false,NULL::boolean),
         ('I',false,NULL::boolean), ('M',NULL::boolean,NULL::boolean)
@@ -1378,6 +1396,7 @@ BEGIN
                     ASSERT message='GQL Boolean expression requires a Boolean operand',message;
                     ASSERT detail='Status: error: data exception - invalid value type',detail;
                 END;
+                ROLLBACK;
             ELSE
                 SELECT COALESCE(array_agg(v),ARRAY[]::boolean[]) INTO observed
                     FROM gql.request(source,args) t(v boolean);
@@ -1397,7 +1416,6 @@ BEGIN
     PERFORM gql.request('SESSION CLOSE');
     PERFORM gql.request('DROP GRAPH compiled_bool');
 END $compiled_boolean_membership$;
-ROLLBACK;
 
 DROP EXTENSION pg_gql;
 SELECT 'type propagation checked';

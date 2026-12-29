@@ -370,7 +370,6 @@ BEGIN
     ASSERT (SELECT NOT properties ? 'touched' FROM "typed ""graph".nodes WHERE id = '4');
 END;
 $$;
-BEGIN;
 DO $$
 DECLARE
     g constant text := 'iso_float_sum';
@@ -439,6 +438,8 @@ BEGIN
        SET properties = properties || jsonb_build_object(
            'wide', CASE WHEN id::text = '3' THEN -largest ELSE largest END,
            'rounded_mean', CASE WHEN id::text = '3' THEN 0 ELSE 5e-324 END);
+    -- Keep the graph across failures, but roll back every role change.
+    COMMIT;
     ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'iso_float_sum';
     ASSERT (SELECT total = largest AND distinct_total = 0 AND missing IS NULL
                    AND scaled = 3.75 AND scale(scaled) = 2 AND wide_integer = 6442450941
@@ -456,6 +457,8 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
+    ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'iso_float_sum';
     BEGIN
         PERFORM FROM gql.request('MATCH (n) RETURN SUM(CAST(n.boundary AS FLOAT)) AS total GROUP BY ()')
             AS q(total float8);
@@ -464,6 +467,8 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
+    ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'iso_float_sum';
     BEGIN
         PERFORM FROM gql.request('MATCH (n) RETURN SUM(CAST(n.wide AS INTEGER)) AS total GROUP BY ()')
             AS q(total bigint);
@@ -472,6 +477,8 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
+    ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'iso_float_sum';
     ASSERT (SELECT float8send(mean) = decode('0000000000000001', 'hex')
                AND missing_mean IS NULL
             FROM gql.request('MATCH (n) RETURN AVG(CAST(n.rounded_mean AS FLOAT)) AS mean,
@@ -489,12 +496,14 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
         END;
+        ROLLBACK;
+        ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'iso_float_sum';
     END LOOP;
     ALTER ROLE CURRENT_USER RESET pg_gql.home_graph;
+    ROLLBACK;
     PERFORM gql.drop_graph(g);
 END;
 $$;
-ROLLBACK;
 DO $$
 DECLARE g constant text := 'iso_exact_average';
         fine constant numeric := '1e-1001';

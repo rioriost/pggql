@@ -1477,6 +1477,14 @@ check_current_condition(PGconn *conn, Notices *seen, const CurrentCondition *sam
 	PQclear(execute(conn, "RELEASE diagnostic_sample"));
 	check(PQtransactionStatus(conn) == PQTRANS_INTRANS, sample->sql);
 	expect_session_status(session, sample->code, sample->description);
+	if (failure)
+	{
+		/* §4.6.2 D5. Savepoint recovery lets the host inspect the
+		 * condition. Start the next request in a fresh transaction. */
+		PQclear(execute(conn, "ROLLBACK AND CHAIN"));
+		check(PQtransactionStatus(conn) == PQTRANS_INTRANS, sample->sql);
+		expect_session_status(session, sample->code, sample->description);
+	}
 }
 
 /* Exercise all thirteen required server conditions on one connection.
@@ -1533,14 +1541,15 @@ request_condition_history(PGconn *conn, Notices *seen)
 	check_current_condition(conn, seen, &clean);
 	PQclear(execute(conn, "ROLLBACK; BEGIN"));
 	check_current_condition(conn, seen, &create);
+	/* Keep the probe available across individual sample rollbacks. */
 	PQclear(execute(conn, "SELECT gql.request('USE client_history INSERT (:Probe {i:1})');"
-					"SELECT gql.request('SESSION SET GRAPH client_history')"));
+					"SELECT gql.request('SESSION SET GRAPH client_history'); COMMIT AND CHAIN"));
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
 	{
 		check_current_condition(conn, seen, &cases[i]);
 		check_current_condition(conn, seen, &clean);
 	}
-	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH client_history')"));
+	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH client_history'); COMMIT AND CHAIN"));
 	check_current_condition(conn, seen, &deleted);
 	PQclear(execute(conn, "SELECT gql.request('SESSION RESET GRAPH')"));
 	check_current_condition(conn, seen, &clean);

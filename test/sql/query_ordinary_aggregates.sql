@@ -175,7 +175,9 @@ END $$;
 
 -- A mandatory ungrouped SUM acts on each input row's unit table.
 -- Its exact comparison need not materialize the wide operand as SQL numeric.
-BEGIN;
+-- §4.6.2 D5. Commit each input graph before testing expressions, then
+-- roll back after each expected execution error outside its handler.
+-- Session graph bindings survive these transaction boundaries.
 DO $wide_unit_sum$
 DECLARE
     product constant text := '((1/3)' || repeat('*(1/3)',16) || ')';
@@ -186,6 +188,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH unit_sum ANY');
     PERFORM gql.request('USE unit_sum INSERT (:One),(:Many),(:Many),(:Many)');
+    COMMIT;
     ASSERT current_setting('pg_gql.legacy_return_grouping') = 'off';
     FOR item IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
     LOOP
@@ -216,6 +219,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - division by zero',q;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM FROM gql.request('RETURN SUM('||product||') AS v') AS t(v numeric);
@@ -224,11 +228,10 @@ BEGIN
         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
         ASSERT detail='Status: error: data exception - numeric value out of range';
     END;
+    ROLLBACK;
     PERFORM gql.request('DROP GRAPH unit_sum');
 END $wide_unit_sum$;
-ROLLBACK;
 
-BEGIN;
 DO $wide_unit_sum_division$
 DECLARE
     product constant text := '((1/3)' || repeat('*(1/3)',16) || ')';
@@ -239,6 +242,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH unit_sum_division ANY');
     PERFORM gql.request('USE unit_sum_division INSERT (:One),(:Many),(:Many),(:Many)');
+    COMMIT;
     FOR item IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
     LOOP
         FOR form IN SELECT * FROM (VALUES
@@ -269,6 +273,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - division by zero',q;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         q := 'RETURN SUM('||product||')/('||product||'*1'||repeat('0',1001)||') AS v';
@@ -279,11 +284,10 @@ BEGIN
         ASSERT SQLERRM='nonzero GQL exact quotient rounded to zero' AND
             detail='Status: error: data exception - numeric value out of range';
     END;
+    ROLLBACK;
     PERFORM gql.request('DROP GRAPH unit_sum_division');
 END $wide_unit_sum_division$;
-ROLLBACK;
 
-BEGIN;
 DO $wide_unit_sum_difference$
 DECLARE
     p constant text := '((1/3)' || repeat('*(1/3)',16) || ')';
@@ -296,6 +300,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH unit_sum_difference ANY');
     PERFORM gql.request('USE unit_sum_difference INSERT (:One),(:Many),(:Many),(:Many)');
+    COMMIT;
     PERFORM gql.request('SESSION SET GRAPH unit_sum_difference');
     FOR heading IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
     LOOP
@@ -324,13 +329,12 @@ BEGIN
         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
         ASSERT detail='Status: error: data exception - numeric value out of range';
     END;
+    ROLLBACK;
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH unit_sum_difference');
 END $wide_unit_sum_difference$;
-ROLLBACK;
 
 -- Unit SUM keeps the wide input private until the final Boolean comparison.
-BEGIN;
 DO $wide_unit_sum_addition_control$
 DECLARE
     p text;
@@ -342,6 +346,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH unit_sum_addition ANY');
     PERFORM gql.request('USE unit_sum_addition INSERT (:One),(:Many),(:Many),(:Many)');
+    COMMIT;
     PERFORM gql.request('SESSION SET GRAPH unit_sum_addition');
     FOR repetitions IN 15..16 LOOP
         p := '((1/3)' || repeat('*(1/3)',repetitions) || ')';
@@ -375,6 +380,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - numeric value out of range',detail;
         END;
+        ROLLBACK;
     END LOOP;
 END $wide_unit_sum_addition_control$;
 
@@ -407,9 +413,7 @@ BEGIN
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH unit_sum_addition');
 END $wide_unit_sum_addition$;
-ROLLBACK;
 
-BEGIN;
 DO $wide_unit_sum_multiplication$
 DECLARE
     p text;
@@ -423,6 +427,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH unit_sum_multiplication ANY');
     PERFORM gql.request('USE unit_sum_multiplication INSERT (:One),(:Many),(:Many),(:Many)');
+    COMMIT;
     PERFORM gql.request('SESSION SET GRAPH unit_sum_multiplication');
     FOR factors IN 16..17 LOOP
         p := '((1/3)' || repeat('*(1/3)',factors-1) || ')';
@@ -467,6 +472,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - division by zero',q;
         END;
+        ROLLBACK;
         q := 'MATCH (:Missing) RETURN '||form||'=0 AS v';
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
             NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_multiplication')),q;
@@ -494,13 +500,12 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - numeric value out of range',q;
         END;
+        ROLLBACK;
     END LOOP;
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH unit_sum_multiplication');
 END $wide_unit_sum_multiplication$;
-ROLLBACK;
 
-BEGIN;
 DO $wide_unit_sum_choice$
 DECLARE
     p text;
@@ -516,6 +521,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH unit_sum_choice ANY');
     PERFORM gql.request('USE unit_sum_choice INSERT (:One),(:Many),(:Many),(:Many)');
+    COMMIT;
     PERFORM gql.request('SESSION SET GRAPH unit_sum_choice');
     FOR factors IN 16..17 LOOP
         p := '((1/3)' || repeat('*(1/3)',factors-1) || ')';
@@ -554,6 +560,9 @@ BEGIN
                         ASSERT form.outcome='error' AND heading.n>0 AND
                             detail='Status: error: data exception - division by zero',q;
                     END;
+                    IF form.outcome='error' AND heading.n>0 THEN
+                        ROLLBACK;
+                    END IF;
                 END LOOP;
             END LOOP;
             IF factors=17 AND form.outcome='value' THEN
@@ -567,6 +576,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                     ASSERT detail='Status: error: data exception - numeric value out of range',q;
                 END;
+                ROLLBACK;
             END IF;
         END LOOP;
     END LOOP;
@@ -582,10 +592,10 @@ BEGIN
         ASSERT detail='Status: error: data exception - numeric value out of range',q;
     END;
     ALTER FUNCTION gql._wide_exact_compare_saved(bytea,bytea) RENAME TO _wide_exact_compare;
+    ROLLBACK;
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH unit_sum_choice');
 END $wide_unit_sum_choice$;
-ROLLBACK;
 
 DROP EXTENSION pg_gql;
 SELECT 'ordinary aggregate scope, horizontal groups and legacy subexpressions checked';

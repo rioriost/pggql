@@ -109,7 +109,7 @@ BEGIN
 END $$;
 ROLLBACK;
 
-BEGIN;
+-- Each failing event trigger needs its own transaction (§4.6.2 D5).
 CREATE FUNCTION cross_kind_create() RETURNS event_trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_TAG = 'CREATE SCHEMA' THEN
@@ -118,6 +118,7 @@ BEGIN
         PERFORM gql.create_graph('type_trigger_name');
     END IF;
 END $$;
+BEGIN;
 CREATE EVENT TRIGGER graph_cross_kind ON ddl_command_start
     WHEN TAG IN ('CREATE SCHEMA') EXECUTE FUNCTION cross_kind_create();
 DO $$ BEGIN
@@ -131,6 +132,8 @@ DO $$ BEGIN
     ASSERT to_regtype('public.graph_trigger_name') IS NULL;
 END $$;
 DROP EVENT TRIGGER graph_cross_kind;
+ROLLBACK;
+BEGIN;
 CREATE EVENT TRIGGER type_cross_kind ON ddl_command_start
     WHEN TAG IN ('CREATE DOMAIN') EXECUTE FUNCTION cross_kind_create();
 DO $$ BEGIN
@@ -144,6 +147,7 @@ DO $$ BEGIN
     ASSERT to_regtype('public.type_trigger_name') IS NULL;
 END $$;
 ROLLBACK;
+DROP FUNCTION cross_kind_create();
 
 CREATE ROLE gql_type_owner;
 CREATE ROLE gql_type_consumer;

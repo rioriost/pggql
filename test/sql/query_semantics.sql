@@ -90,7 +90,8 @@ END $numeric_literals$;
 
 -- §§4.7.3 step 4(e) and 21.2 SR 18, 20. An unrepresentable literal
 -- violates a syntax rule even if its value would never be evaluated.
-BEGIN;
+-- End an unsuccessful procedure's transaction outside its handler.
+-- The graph and session context must be available in the next one.
 DO $literal_range_status$
 DECLARE
     t record;
@@ -105,6 +106,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH literal_range_probe ANY');
     PERFORM gql.request('SESSION SET GRAPH literal_range_probe');
+    COMMIT;
     FOR t IN SELECT * FROM (VALUES
         ('1e309','GQL FLOAT literal is out of range'),
         ('-1e309','GQL FLOAT literal is out of range'),
@@ -179,6 +181,7 @@ BEGIN
                 ASSERT split_part(marker,E'\n',1)='GQL request exception 22003',marker;
                 evaluated:=evaluated+1;
             END;
+            ROLLBACK;
         END LOOP;
         BEGIN
             PERFORM FROM gql.request(format('RETURN %s AS v,',t.body)) r(v float8);
@@ -193,7 +196,6 @@ BEGIN
     ASSERT evaluated=20;
     PERFORM gql.request('DROP GRAPH literal_range_probe SESSION CLOSE');
 END $literal_range_status$;
-ROLLBACK;
 
 -- §18.9 SR 32, 39, 44. The full-width preferred name of an inferred
 -- decimal must be usable without constructing the exclusive limit 10^131072.
@@ -503,7 +505,8 @@ SELECT 'graph diagnostics checked';
 
 -- §§16.3, 16.4 and 16.7. Parallel edges, a loop and disconnected
 -- patterns distinguish paths, anonymous elements and projected rows.
-BEGIN;
+-- Keep the pattern input across requests, including after expected
+-- execution failures. Drop both graphs before closing the session.
 DO $pattern_elements$
 DECLARE
     stmt text;
@@ -1006,6 +1009,7 @@ BEGIN
         RAISE EXCEPTION 'outer record hid the inner candidate';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
 END $pattern_context$;
 
 -- §§14.4, 16.10 and 22.8. OPTIONAL contributes only new fields.
@@ -1083,6 +1087,7 @@ BEGIN
         RAISE EXCEPTION 'negative page size accepted';
     EXCEPTION WHEN SQLSTATE '22G02' THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT v FROM gql.request('ORDER BY 1 RETURN TRUE AS v') t(v boolean));
 END $page_completion$;
 -- §14.11 GR 7. The primitive result publishes exactly once. A
@@ -1110,6 +1115,7 @@ BEGIN
         RAISE EXCEPTION 'suppressed a failing nested RETURN';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT hit FROM gql.request(replace(q,'1 / 0','COUNT(NULL)')) t(hit boolean));
     ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
 END $return_completion$;
@@ -1185,6 +1191,7 @@ BEGIN
         RAISE EXCEPTION 'invalid comparison did not fail in the second MATCH';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT count(*) = 2 AND bool_and(ok) FROM gql.request(
         'MATCH (x:P) OPTIONAL MATCH (x:Missing) RETURN TRUE AS ok') AS t(ok boolean));
     PERFORM gql.request('MATCH (x:Missing) OPTIONAL MATCH (y) RETURN TRUE AS v SESSION CLOSE');
@@ -1344,6 +1351,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - substring error',stmt;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM FROM gql.request($q$RETURN LEFT('ab',1/0) AS v$q$) AS t(v text);
@@ -1352,6 +1360,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero';
     END;
+    ROLLBACK;
 END $string_lengths$;
 
 -- IW017 preserves non-NFC operands. Folding uses full character
@@ -1491,6 +1500,7 @@ BEGIN
             RAISE EXCEPTION 'accepted a nonstring dynamic operand in %',stmt;
         EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $string_operands$;
 
@@ -1569,6 +1579,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - substring error', detail;
         END;
+        ROLLBACK;
     END LOOP;
 END $byte_slices$;
 
@@ -1617,6 +1628,7 @@ BEGIN
         RAISE EXCEPTION 'LET discarded a nonzero byte';
     EXCEPTION WHEN SQLSTATE '22001' THEN NULL;
     END;
+    ROLLBACK;
 END $byte_assignments$;
 
 -- §16.13 is used by FILTER and SELECT. The MATCH predicate has its
@@ -1655,6 +1667,7 @@ BEGIN
         RAISE EXCEPTION 'FILTER skipped an incomparable pair on a surviving row';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
 END $pattern_filter$;
 
 -- §16.3. Join the incoming table or correlated record on shared
@@ -1723,6 +1736,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', stmt;
         END;
+        ROLLBACK;
     END LOOP;
     FOR stmt IN VALUES
         ('MATCH (x:P) MATCH (x:Q) WHERE x.s=TRUE'),
@@ -1804,6 +1818,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', stmt;
         END;
+        ROLLBACK;
     END LOOP;
     FOR stmt IN VALUES
         ('RETURN 1 AS x NEXT MATCH (x:Missing)'),
@@ -1821,9 +1836,9 @@ BEGIN
             ASSERT detail = 'Status: error: syntax error or access rule violation', stmt;
         END;
     END LOOP;
+    PERFORM gql.request('DROP GRAPH truth_labels DROP GRAPH patt');
     PERFORM gql.request('SESSION CLOSE');
 END $pattern_input$;
-ROLLBACK;
 
 -- §18.9. A sign prefixes a verbose INTEGER form. The accepted short
 -- variants remain extensions and keep any standard width or size flag.
@@ -1863,7 +1878,6 @@ END $integer_aliases$;
 
 -- §§4.16.2, 19.1–3, 20.20. Check SQL scalar expressions and the
 -- compiled predicate path against PostgreSQL's three-valued operators.
-BEGIN;
 DO $truth_tables$
 DECLARE
     node_id gql.graphid;
@@ -1881,6 +1895,7 @@ BEGIN
     INSERT INTO truth_probe.nodes(id,labels,properties) VALUES (node_id,ARRAY['L'],
         gql.pack_property_map(ARRAY['t','f','z','i'],ARRAY[gql.pack_property_scalar(true),
             gql.pack_property_scalar(false),NULL,gql.pack_property_scalar(1)]));
+    COMMIT;
     FOR i IN 1..cardinality(spellings) LOOP
         a := truth[i];
         q := format('MATCH (p:L) RETURN NOT %1$s AS inv, %1$s IS TRUE AS it, %1$s IS FALSE AS f,
@@ -1949,6 +1964,7 @@ BEGIN
             RAISE EXCEPTION 'accepted non-Boolean property %',q;
         EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     FOREACH q IN ARRAY ARRAY['RETURN p.t = p.i AS v','RETURN p.i >= p.t AS v',
                              'WHERE p.i < p.f RETURN TRUE AS v','WHERE p.t <> p.i RETURN TRUE AS v'] LOOP
@@ -1957,10 +1973,11 @@ BEGIN
             RAISE EXCEPTION 'accepted incomparable properties %',q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
+    PERFORM gql.request('DROP GRAPH truth_probe');
     PERFORM gql.request('SESSION CLOSE');
 END $truth_tables$;
-ROLLBACK;
 
 -- §20.9. A bare RETURN uses one input record for each aggregate.
 -- A grouped control uses optional feature GQ15 to aggregate all five records.
@@ -2028,7 +2045,6 @@ ROLLBACK;
 
 -- §20.21 GR 1–2. A Boolean UNKNOWN is typed, while a missing numeric
 -- primary propagates a null within the containing numeric expression.
-BEGIN;
 DO $null_arithmetic$
 DECLARE
     node_id gql.graphid;
@@ -2042,6 +2058,7 @@ BEGIN
     INSERT INTO null_arithmetic_probe._ids(kind) VALUES ('n') RETURNING id INTO node_id;
     INSERT INTO null_arithmetic_probe.nodes(id,labels,properties) VALUES (node_id,ARRAY['L'],
         gql.pack_property_map(ARRAY['z','i'],ARRAY[NULL,gql.pack_property_scalar(1)]));
+    COMMIT;
     FOREACH arg IN ARRAY ARRAY['NULL','NULLIF(3,3)','NULLIF(3e0,3e0)','p.absent','p.z','NULLIF(p.i,1)'] LOOP
         signs := CASE WHEN arg = 'NULL' THEN 'TRUE AS a, TRUE AS b,'
             ELSE format('(+%1$s) IS NULL AS a, (-%1$s) IS NULL AS b,',arg) END;
@@ -2071,10 +2088,11 @@ BEGIN
             RAISE EXCEPTION 'null masked an independent numeric expression for %',q;
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
+    PERFORM gql.request('DROP GRAPH null_arithmetic_probe');
     PERFORM gql.request('SESSION CLOSE');
 END $null_arithmetic$;
-ROLLBACK;
 
 -- §§19.5, 20.21 SR 2–3 and 21.2 SR 67. A sign with no typed
 -- expression supplying a context applies ID085 to its primary.
@@ -3159,7 +3177,6 @@ ROLLBACK;
 
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
-BEGIN;
 DO $predicates$
 DECLARE
     item record;
@@ -3176,6 +3193,7 @@ BEGIN
         gql.pack_property_map(ARRAY['s','z','b','i'], ARRAY[
             gql.pack_property_scalar(decode('650065cc81', 'hex')), NULL,
             gql.pack_property_scalar(FALSE), gql.pack_property_scalar(0)]));
+    COMMIT;
     FOR item IN SELECT * FROM (VALUES
         ('NULL',true), ('UNKNOWN',true), ('NULLIF(1,1)',true),
         ('p.z',true), ('p.absent',true), ('q',true), ('e',true),
@@ -3228,6 +3246,7 @@ BEGIN
         RAISE EXCEPTION 'numeric property accepted as a string';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT ok FROM gql.request('RETURN (-1) IS NOT NULL AND (FALSE AND UNKNOWN) IS NOT NULL
         AND (TRUE AND UNKNOWN) IS NULL AND (TRUE AND UNKNOWN) IS NOT NULL IS FALSE AS ok') AS t(ok boolean));
     ASSERT NOT EXISTS (SELECT FROM gql.flag('RETURN (-1) IS NOT NULL AS ok'));
@@ -3253,9 +3272,9 @@ BEGIN
         EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
         END;
     END LOOP;
+    PERFORM gql.request('DROP GRAPH predicate_probe');
     PERFORM gql.request('SESSION CLOSE');
 END $predicates$;
-ROLLBACK;
 
 -- §4.6.4 and §8.3-4. The SQL host controls the encompassing transaction.
 BEGIN;
@@ -3264,7 +3283,9 @@ COMMIT;
 -- §4.7.7. Creating and projecting a binding table is a read, even
 -- when a table value is retained in the session. Assigning to the
 -- catalog or graph must instead respect the host's read-only mode.
-BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY;
+-- Run the DO outside an explicit block so each failed modification
+-- can roll back while retaining the same isolation and access mode.
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY;
 DO $transient_table$
 DECLARE
     stmt text;
@@ -3283,6 +3304,8 @@ BEGIN
         ('INSERT (:Forbidden)'),
         ('MATCH (n:Missing) SET n.k=1')
     LOOP
+        ASSERT current_setting('transaction_read_only')='on' AND
+            current_setting('transaction_isolation')='serializable';
         BEGIN
             PERFORM gql.request(stmt);
             RAISE EXCEPTION 'modification accepted in a read-only transaction: %',stmt;
@@ -3290,12 +3313,16 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: invalid transaction state - read-only GQL-transaction',stmt;
         END;
+        ASSERT NOT EXISTS (SELECT FROM host_tx.nodes) AND to_regnamespace('host_read_only') IS NULL;
+        ROLLBACK AND CHAIN;
     END LOOP;
     ASSERT NOT EXISTS (SELECT FROM host_tx.nodes) AND to_regnamespace('host_read_only') IS NULL;
     ASSERT (SELECT a = '[{"v":1}]'::jsonb FROM gql.request('RETURN TABLE $saved AS a') AS t(a jsonb));
     PERFORM gql.request('SESSION CLOSE');
+    ROLLBACK;
 END $transient_table$;
-ROLLBACK;
+RESET default_transaction_read_only;
+RESET default_transaction_isolation;
 BEGIN;
 DO $host_commit$
 BEGIN
@@ -3421,7 +3448,6 @@ DO $$ BEGIN PERFORM gql.drop_graph('stars'); END $$;
 DROP ROLE gql_star_reader;
 
 -- Check each bad value separately so the first exception cannot mask the rest.
-BEGIN;
 DO $$
 DECLARE
     expr text;
@@ -3433,6 +3459,7 @@ BEGIN
             RAISE EXCEPTION 'accepted %', expr;
         EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     FOREACH expr IN ARRAY ARRAY['123.456 AS DECIMAL(3,1)', '1.01 AS DECIMAL(3,1)',
         '100 AS DECIMAL(3,1)', '-100 AS DECIMAL(3,1)', '1.5 AS UINT64',
@@ -3442,6 +3469,7 @@ BEGIN
             RAISE EXCEPTION 'accepted %', expr;
         EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     FOREACH expr IN ARRAY ARRAY['TRUE AS CHAR(3)', 'FALSE AS STRING(2,4)'] LOOP
         BEGIN
@@ -3449,6 +3477,7 @@ BEGIN
             RAISE EXCEPTION 'accepted %', expr;
         EXCEPTION WHEN string_data_right_truncation THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT a = 0 AND b = 255 AND c = -128 AND d = 127 AND e = 18446744073709551615
             FROM gql.request('RETURN CAST(0 AS UINT8) AS a, CAST(255 AS UINT8) AS b,
@@ -3473,6 +3502,7 @@ BEGIN
         RAISE EXCEPTION 'accepted overflow in FLOAT32';
     EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('RETURN CAST(3.5 AS FLOAT(10, 11)) AS x') AS t(x float8);
         RAISE EXCEPTION 'ignored a floating-point scale';
@@ -3484,7 +3514,6 @@ BEGIN
     EXCEPTION WHEN feature_not_supported THEN NULL;
     END;
 END $$;
-ROLLBACK;
 
 DO $$
 DECLARE

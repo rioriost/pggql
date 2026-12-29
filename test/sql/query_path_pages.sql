@@ -8,8 +8,7 @@ SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
 
--- Discard the fixture after the caught execution failures.
-BEGIN;
+-- §4.6.2 D5. Keep the fixture when rolling back each failed procedure.
 DO $$
 BEGIN
     PERFORM gql.request('CREATE GRAPH gr ANY');
@@ -18,6 +17,7 @@ BEGIN
     PERFORM gql.request('USE gr MATCH (a:T) INSERT (a)-[:R {x:3}]->(:U {i:4})');
     PERFORM gql.request('CREATE GRAPH gr2 ANY');
     PERFORM gql.request('USE gr2 INSERT (:S {i:1})-[:R {x:1}]->(:M {i:2})-[:R {x:2}]->(:T {i:3})');
+    COMMIT;
 
     -- Path identity uses the graph and both ordered ID sequences, including parallel edges.
     ASSERT (SELECT count(*) = 4 AND bool_and(hit IS NOT DISTINCT FROM (v IN ('[1]'::jsonb, '[1,2]'::jsonb)))
@@ -309,12 +309,14 @@ BEGIN
         RAISE EXCEPTION 'expected division_by_zero';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('USE gr MATCH p = (a:S)-[e:R]->{1,2}(b) ORDER BY PATH_LENGTH(p) LIMIT 0 MATCH (x) RETURN x.i AS v',p_max_states=>1) AS t(v gql.property_scalar);
         RAISE EXCEPTION 'expected program_limit_exceeded';
     EXCEPTION WHEN OTHERS THEN
         ASSERT SQLSTATE = '54000', SQLSTATE;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('USE gr MATCH (a:S)-[e:R]->{1,3}(b) ORDER BY c.i LIMIT 1 MATCH (b)-[f:R]->{1,2}(c) RETURN c.i AS v') AS t(v gql.property_scalar);
         RAISE EXCEPTION 'expected undefined_column';
@@ -342,6 +344,7 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH result_paths ANY');
     PERFORM gql.request('SESSION SET GRAPH result_paths');
     PERFORM gql.request('INSERT (a:N)-[:E]->(a),(b:N)-[:E]->(b)');
+    COMMIT;
     ASSERT (SELECT count(*)=4 AND count(v)=0 FROM gql.request(prefix||'UNKNOWN AS v') t(v boolean));
     ASSERT (SELECT count(*)=4 AND count(v)=0 FROM gql.request(prefix||'UNKNOWN AS v') t(v jsonb));
     ASSERT (SELECT count(*)=4 AND count(v)=0 AND bool_and(w AND x=1.25 AND y='abc')
@@ -372,6 +375,7 @@ BEGIN
             RAISE EXCEPTION 'page skipped result evaluation in %', q;
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     -- §14.2. A streamed left branch still contributes an entire table.
     FOR item IN SELECT * FROM (VALUES
@@ -400,10 +404,9 @@ BEGIN
         RAISE EXCEPTION 'a composite path omitted its state budget';
     EXCEPTION WHEN program_limit_exceeded THEN NULL;
     END;
+    ROLLBACK;
     ASSERT NOT EXISTS (SELECT FROM (SELECT gql.request(prefix||'UNKNOWN AS v SESSION CLOSE')) s);
     PERFORM gql.request('DROP GRAPH result_paths');
 END $quantified_results$;
-
-ROLLBACK;
 DROP EXTENSION pg_gql;
 SELECT 'correlated paths and intermediate MATCH pages checked';

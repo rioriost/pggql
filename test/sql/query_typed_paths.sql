@@ -9,8 +9,6 @@ CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
 SET TIME ZONE 'UTC';
 
--- Discard the fixture after the caught execution failures.
-BEGIN;
 DO $$
 BEGIN
     PERFORM gql.request('CREATE GRAPH gr ANY');
@@ -126,6 +124,7 @@ BEGIN
         RAISE EXCEPTION 'incompatible DATE masked integer overflow';
     EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM gql._assign_tree(ARRAY[gql.pack_property_scalar(1)], ARRAY[2,0,0,4,0,-1,0,4,0]);
         RAISE EXCEPTION 'invalid skipped branch accepted';
@@ -137,6 +136,7 @@ BEGIN
         RAISE EXCEPTION 'other partition masked reference mismatch';
     EXCEPTION WHEN SQLSTATE '22G0W' THEN NULL;
     END;
+    ROLLBACK;
     SELECT ARRAY[ROW('n',gql.pack_node_reference('gr',id))::gql.parameter] INTO STRICT args FROM gr.nodes WHERE 'S'=ANY(labels);
     ASSERT (SELECT v FROM gql.request('LET a TYPED LIST<NODE LABEL S {i INT}> = [$n]
         RETURN a IS TYPED LIST<NODE LABEL S {i INT}> AS v', args) AS t(v boolean));
@@ -148,23 +148,27 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22G0W' THEN NULL;
     END;
     UPDATE gr.nodes SET labels=ARRAY['S'] WHERE 'Other'=ANY(labels);
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('USE gr MATCH (n:S) LET a TYPED LIST<NODE LABEL Wrong> = [n]
             RETURN a IS TYPED LIST<NODE> AS v') AS t(v boolean);
         RAISE EXCEPTION 'invalid constrained reference';
     EXCEPTION WHEN SQLSTATE '22G0W' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('LET a TYPED RECORD {x LIST<INT>[1]} = {x:[1,2]} RETURN a AS v') AS t(v jsonb);
         RAISE EXCEPTION 'non-null suffix dropped';
     EXCEPTION WHEN SQLSTATE '2202F' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request($q$LET a TYPED LIST<DATE NOT NULL> =
             [DATE '2022-01-01',NULL] RETURN a AS v$q$) AS t(v jsonb);
         RAISE EXCEPTION 'null date accepted';
     EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
     END;
+    ROLLBACK;
 END $$;
 
 -- §§13.2–5. Keep all matches for assignment conflicts and collapse
@@ -179,12 +183,15 @@ BEGIN
         WHERE COUNT(e.x)=2 SET b.i=89 RETURN b.i AS v') AS t(v gql.property_scalar));
     ASSERT (SELECT v FROM gql.request('USE gr MATCH WALK (a:S)-[e:R]->{2}(b:T)
         SET a.best=MAX(e.f) RETURN a.best IS TYPED FLOAT AS v') AS t(v boolean));
+    -- Preserve the successful assignments through the conflict rollback.
+    COMMIT;
     BEGIN
         PERFORM FROM gql.request('USE gr MATCH WALK (a:S)-[e:R]->{1,2}(b:T)
             SET a.i=8,b.i=9 RETURN a.i AS v') AS t(v gql.property_scalar);
         RAISE EXCEPTION 'duplicate path assignments committed';
     EXCEPTION WHEN SQLSTATE '22G0M' THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT v FROM gql.request('USE gr MATCH (a:S),(b:T) RETURN a.i=3 AND b.i=1 AS v') AS t(v boolean));
     ASSERT (SELECT v FROM gql.request('USE gr MATCH WALK (a:S)-[e:R]->{1,2}(b:T)
         ORDER BY b.i LIMIT 1 SET b.i=4 RETURN b.i=4 AS v') AS t(v boolean));
@@ -206,6 +213,5 @@ BEGIN
     ASSERT (SELECT count(*)=1 FROM gr.edges);
     PERFORM gql.request('DROP GRAPH gr');
 END $$;
-ROLLBACK;
 DROP EXTENSION pg_gql;
 SELECT 'typed paths and nested assignments checked';

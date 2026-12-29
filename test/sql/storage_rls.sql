@@ -468,7 +468,6 @@ BEGIN
     END;
 END;
 $$;
-BEGIN;
 DO $$
 DECLARE
     source text;
@@ -491,6 +490,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail || ': ' || source;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM FROM gql.query('tenant_graph', 'MATCH (n) WHERE n.tenant RETURN 1 = 1 AS hit')
@@ -508,6 +508,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - invalid character value for cast', detail;
     END;
+    ROLLBACK;
     FOR source IN VALUES
         ('MATCH (n:Missing) WHERE CHAR_LENGTH(n.tenant) RETURN 1 = 1 AS hit'),
         ('MATCH (n:Missing) WHERE UNKNOWN = (1 + 0) RETURN 1 = 1 AS hit'),
@@ -535,6 +536,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', detail || ': ' || source;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT count(*) = 2 AND bool_and(has_name AND missing AND skipped = 'true'::jsonb)
         FROM gql.request('MATCH (n) RETURN CHAR_LENGTH(n.tenant) > 0 AS has_name,
@@ -547,7 +549,6 @@ BEGIN
         AS t(hit boolean)), 'runtime curing preserves a valid numeric operand';
 END;
 $$;
-ROLLBACK;
 RESET SESSION AUTHORIZATION;
 SELECT format('ALTER ROLE gql_tenant_a IN DATABASE %I SET pg_gql.home_graph TO %L',
               current_database(), 'tenant_graph') \gexec

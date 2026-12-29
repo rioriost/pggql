@@ -18,7 +18,7 @@ BEGIN
     PERFORM gql.request('USE gr MATCH (a:S),(b:T) INSERT (a)-[:R {x:9}]->(b)');
 END $$;
 
-BEGIN;
+-- §4.6.2 D5. A rollback after each failed procedure also resets SET LOCAL.
 DO $$
 DECLARE
     q text := ' FROM gr MATCH (n)';
@@ -148,12 +148,16 @@ BEGIN
             RAISE EXCEPTION 'skipped aggregating item for %', source;
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
+        SET LOCAL pg_gql.legacy_select_grouping = off;
         BEGIN
             PERFORM FROM gql.request('SELECT COUNT(*) AS v' || source || ' HAVING FALSE ORDER BY SUM(1/0)')
                 AS t(v bigint);
             RAISE EXCEPTION 'skipped aggregate sort key for %', source;
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
+        SET LOCAL pg_gql.legacy_select_grouping = off;
     END LOOP;
 
     -- No implicit key or input variable survives the first RETURN/NEXT.
@@ -201,8 +205,8 @@ BEGIN
     SET LOCAL pg_gql.legacy_select_grouping = off;
     ASSERT ARRAY(SELECT v FROM gql.request('SELECT COUNT(*) AS v' || q) AS t(v bigint))
         = ARRAY[1,1,1]::bigint[];
+    ROLLBACK;
 END $$;
-ROLLBACK;
 
 -- Both transaction-local changes and a session RESET restore the default.
 DO $$

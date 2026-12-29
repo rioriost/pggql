@@ -13971,7 +13971,7 @@ check_empty_heading_values(const char *source, const GqlQuery *query,
 /* §§4.8.1, 16.3 SR 18–20 and 19.4. Every incoming and pattern
  * heading is empty; named MATCH cannot establish this minimum path. */
 static void
-check_empty_heading_exists(void)
+check_empty_heading_exists(ArrayBuildState *probes)
 {
 	static const struct
 	{
@@ -14062,14 +14062,14 @@ check_empty_heading_exists(void)
 				" ASSERT %s AND detail='Status: error: data exception - division by zero';"
 				" END; END $probe$", quote_literal_cstr(source), reached, reached);
 
-			VERIFY(SPI_execute(sql, false, 0) == SPI_OK_UTILITY);
+			accumArrayResult(probes, CStringGetTextDatum(sql), false, TEXTOID, probes->mcontext);
 		}
 }
 
 /* Compare lexical RETURN headings independently of the representative
  * witness plan, including occurrences without physical sites. */
 static void
-check_empty_heading_shared_exists(void)
+check_empty_heading_shared_exists(ArrayBuildState *probes)
 {
 	static const struct
 	{
@@ -14254,7 +14254,7 @@ check_empty_heading_shared_exists(void)
 						   " GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;"
 						   " ASSERT %s AND detail='Status: error: data exception - division by zero';"
 						   " END; END $probe$", quote_literal_cstr(source.data), reached, reached);
-			VERIFY(SPI_execute(sql, false, 0) == SPI_OK_UTILITY);
+			accumArrayResult(probes, CStringGetTextDatum(sql), false, TEXTOID, probes->mcontext);
 			arms = psprintf("WHEN EXISTS { %sRETURN 1/1 AS z } THEN TRUE "
 							"WHEN EXISTS { %sRETURN 1/0 AS a } THEN FALSE ", body, body);
 			resetStringInfo(&source);
@@ -14290,10 +14290,14 @@ pg_gql_test_child_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	const GqlValueType *fixed;
 	const GqlValueType *local;
 
+	/* Execute the division probes individually in the caller, where the
+	 * transaction can be rolled back between requests (§4.6.2 D5). */
+	ArrayBuildState *probes = initArrayResult(TEXTOID, CurrentMemoryContext, false);
+
 	check_exists_page();
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
-	check_empty_heading_exists();
-	check_empty_heading_shared_exists();
+	check_empty_heading_exists(probes);
+	check_empty_heading_shared_exists(probes);
 	q = working_query("USE ctx25 MATCH (n:N) RETURN EXISTS { MATCH (n),(m) "
 					  "RETURN EXISTS { MATCH (n),(r) RETURN r } AS z } AS hit");
 	child = checked_exists_child(q);
@@ -14386,7 +14390,7 @@ pg_gql_test_child_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(local && local->family == GQL_TYPED_LIST && local->group && !local->nullable);
 	VERIFY(fixed->element->family == GQL_TYPED_EDGE && local->element->family == GQL_TYPED_EDGE);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
-	PG_RETURN_BOOL(true);
+	PG_RETURN_DATUM(makeArrayResult(probes, CurrentMemoryContext));
 }
 
 /* §§4.8.2 and 4.13.3. FILTER before MATCH operates on a unit

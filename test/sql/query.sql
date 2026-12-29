@@ -979,7 +979,7 @@ BEGIN
     EXCEPTION WHEN program_limit_exceeded THEN NULL;
     END;
 END $integer_limit$;
-BEGIN;
+-- §4.6.2 D5. End the transaction outside each exception block before the next procedure.
 DO $$
 DECLARE
     source text;
@@ -1128,6 +1128,7 @@ BEGIN
         RAISE EXCEPTION 'the last input sort did not run';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     ASSERT NOT EXISTS (SELECT FROM gql.request(source || 'LIMIT 0 ORDER BY 1 / 0 RETURN TRUE AS hit')
         AS t(hit boolean)), 'a stage after empty paging must not evaluate its key';
     source := repeat('ORDER BY 1 + 1 ', 65);
@@ -1142,6 +1143,7 @@ BEGIN
         RAISE EXCEPTION 'an evaluated sort in a later batch was skipped';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('ORDER BY 1 / 0 ' || source
             || 'ORDER BY missing.rank RETURN TRUE AS hit') AS t(hit boolean);
@@ -1166,6 +1168,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - invalid value type', detail;
     END;
+    ROLLBACK;
     FOR source IN VALUES ('LIMIT 9223372036854775808 RETURN missing AS v'),
                          ('RETURN EXISTS { LIMIT 9223372036854775808 RETURN missing AS x } AS v')
     LOOP
@@ -1277,7 +1280,6 @@ BEGIN
     END;
 END;
 $$;
-ROLLBACK;
 DO $$
 DECLARE
     source text;
@@ -1388,7 +1390,6 @@ BEGIN
     END;
 END;
 $$;
-BEGIN;
 DO $$
 DECLARE
     prefix constant text := 'RETURN 7' || repeat('+999999999-999999998', 260);
@@ -1474,6 +1475,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request(products || '-2*3/0 AS v') AS q(v numeric);
         RAISE EXCEPTION 'a wide exact sum hid a reached division by zero';
@@ -1481,6 +1483,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('RETURN ' || quotients || '+2/0 AS v') AS q(v numeric);
         RAISE EXCEPTION 'a wide quotient sum hid a reached zero divisor';
@@ -1488,6 +1491,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request(leading_divisions || '/0 AS v') AS q(v numeric);
         RAISE EXCEPTION 'a wide unit division run hid a reached zero divisor';
@@ -1495,6 +1499,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.query(NULL, prefix || ' AS v') AS q(v numeric);
         RAISE EXCEPTION 'direct SQL accepted a wide exact sum';
@@ -1537,6 +1542,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT v = 520.25 FROM gql.request('RETURN CASE ' ||
         repeat('WHEN FALSE THEN 0 ', 520) || 'ELSE ' || wide || ' END AS v', args) AS q(v numeric)),
         'compiled wide conditionals retain the ordered addition sequence';
@@ -1569,6 +1575,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
 END;
 $$;
 DO $$
@@ -1608,6 +1615,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     ASSERT NOT EXISTS (SELECT FROM gql.flag('RETURN 1' || interleaved || ' AS v'));
     ASSERT (SELECT v = 257 FROM gql.request('RETURN 1' || repeat('+$step+1', 128) || ' AS v',
         args) AS q(v numeric)), 'a plain decimal operand can interleave with a captured parameter';
@@ -1647,6 +1655,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('RETURN 1/0' || repeat('+-($step)', 520) || '+-(-$min_value) AS v',
             args || ROW('min_value', gql.pack_property_scalar('-2147483648'::integer))::gql.parameter)
@@ -1656,6 +1665,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT v = -power(2::numeric, 171) FROM gql.request(
         'RETURN $step' || repeat('* -2', 171) || ' AS v', args) AS q(v numeric)),
         'signed literal factors keep their sign in a wide product';
@@ -1769,6 +1779,7 @@ BEGIN
                 RAISE EXCEPTION 'a compressed expression suppressed a reached operator';
             EXCEPTION WHEN division_by_zero THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
         FOREACH expr IN ARRAY ARRAY['1E308*1E308+' || product || '/0',
             product || '* -$minimum/0',
@@ -1779,11 +1790,11 @@ BEGIN
                 RAISE EXCEPTION 'a compressed expression suppressed a reached overflow';
             EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END;
 $$;
-ROLLBACK;
 DO $$
 DECLARE
     source text;
@@ -1812,7 +1823,6 @@ BEGIN
     END LOOP;
 END;
 $$;
-BEGIN;
 DO $$
 DECLARE
     amount constant numeric := 9007199254740993.00000000000000000100;
@@ -1840,6 +1850,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - invalid value type', detail;
     END;
+    ROLLBACK;
 END;
 $$;
 DO $$
@@ -1859,6 +1870,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
 END;
 $$;
 DO $$
@@ -1909,6 +1921,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - null value not allowed', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.query_typed(NULL, 'RETURN $truth AS b', parameters) AS t(b boolean);
         RAISE EXCEPTION 'direct SQL accepted a typed NULL parameter';
@@ -1921,7 +1934,6 @@ BEGIN
     END;
 END;
 $$;
-ROLLBACK;
 DO $$
 DECLARE
     midpoint constant numeric := gql._float_to_exact_numeric('5e-324'::double precision) * 0.5;
@@ -1948,7 +1960,6 @@ BEGIN
     END;
 END;
 $$;
-BEGIN;
 DO $$
 DECLARE
     source text;
@@ -1966,6 +1977,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail || ': ' || source;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.query(NULL, source) AS t(hit boolean);
             RAISE EXCEPTION 'a direct query divided by zero: %', source;
@@ -1996,6 +2008,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail || ': ' || source;
         END;
+        ROLLBACK;
         ASSERT (SELECT hit IS NULL FROM gql.query(NULL, source) AS t(hit boolean)),
             'direct SQL changed NULL-comparison evaluation: ' || source;
     END LOOP;
@@ -2037,6 +2050,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT hit FROM gql.request('RETURN CASE WHEN FALSE THEN
         (NULL * CASE WHEN 1 / 0 > 0 THEN 2 END) IS NULL ELSE TRUE END AS hit')
@@ -2058,6 +2072,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     FOR source IN VALUES
         ('RETURN (1 / 0 * NULL) IS NULL AS hit ORDER BY ((1 / 0) * NULL) IS NULL LIMIT 0'),
         ('RETURN TRUE AS hit ORDER BY (1 / 0 * NULL) IS NULL, ((1 / 0) * NULL) IS NULL')
@@ -2069,6 +2084,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END LOOP;
 END;
 $$;
@@ -2092,6 +2108,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range', detail || ': ' || expr;
         END;
+        ROLLBACK;
         ASSERT (SELECT float8send(abs(v)) = decode('0000000000000001', 'hex')
             FROM gql.query(NULL, 'RETURN ' || expr || ' AS v') AS q(v double precision)),
             'direct SQL still rounds to the least subnormal: ' || expr;
@@ -2114,6 +2131,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range', detail || ': ' || expr;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.query(NULL, 'RETURN ' || expr || ' AS v') AS q(v double precision);
             RAISE EXCEPTION 'a direct query accepted an out-of-range FLOAT result: %', expr;
@@ -2161,6 +2179,7 @@ BEGIN
             ASSERT detail = 'Status: error: data exception - numeric value out of range',
                 detail || ': ' || sample.column1;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.query(NULL, 'RETURN ' || sample.column2 || ' AS v') AS q(v numeric);
             RAISE EXCEPTION 'a direct query accepted an out-of-range exact result: %', sample.column1;
@@ -2207,6 +2226,7 @@ BEGIN
             ASSERT detail = 'Status: error: data exception - numeric value out of range',
                 detail || ': ' || source;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT hit FROM gql.request('RETURN DISTINCT 1.0 = 1 AS hit ORDER BY 01.0 = 1')
         AS q(hit boolean)), 'equivalent exact literals of the same scale still permit result reuse';
@@ -2214,7 +2234,6 @@ BEGIN
         AS q(hit boolean)), 'direct SQL retains value-based result reuse';
 END;
 $$;
-ROLLBACK;
 DO $$
 DECLARE
     half constant text := '0.' || repeat('0', 999) || '5';
@@ -2280,7 +2299,6 @@ BEGIN
     END;
 END;
 $$;
-BEGIN;
 DO $$
 BEGIN
     ASSERT (SELECT searched IS NULL AND simple_value IS NULL AND coalesced IS NULL AND compared IS NULL
@@ -2303,6 +2321,7 @@ BEGIN
         RAISE EXCEPTION 'a conditional result type discarded evaluation of a NULLIF comparand';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.query(NULL, 'RETURN CASE WHEN TRUE THEN (NULL) END AS v') AS t(v boolean);
         RAISE EXCEPTION 'direct SQL accepted the request-only Boolean conditional result carrier';
@@ -2351,6 +2370,8 @@ BEGIN
         RAISE EXCEPTION 'a terminal limit suppressed a selected standalone aggregate error';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
+    SET LOCAL pg_gql.legacy_vertical_subexpressions = on;
     SET LOCAL pg_gql.legacy_vertical_subexpressions = off;
     ASSERT (SELECT mean = tiny::numeric AND scale(mean) = 16383
             FROM (VALUES ('0.' || repeat('0', 16382) || '1')) AS input(tiny)
@@ -2361,7 +2382,6 @@ BEGIN
         'the legacy JSONB carrier in requests preserves scale without changing the direct SQL API';
 END;
 $$;
-ROLLBACK;
 DO $$
 DECLARE g text := 'query "graph';
         invalid text;
@@ -2577,7 +2597,6 @@ BEGIN
     PERFORM gql.drop_graph(g);
 END;
 $$;
-BEGIN;
 DO $$
 DECLARE g constant text := 'scalar_sort_probe';
         source text;
@@ -2786,6 +2805,7 @@ BEGIN
     ALTER ROLE gql_scalar_sort_reader SET pg_gql.home_graph TO 'scalar_sort_probe';
     GRANT USAGE ON SCHEMA gql, scalar_sort_probe TO gql_scalar_sort_reader;
     GRANT SELECT ON ALL TABLES IN SCHEMA scalar_sort_probe TO gql_scalar_sort_reader;
+    COMMIT;
     SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     FOR source, expected_flags IN VALUES
         ('/* 前 */ OPTIONAL MATCH (`leg` = ()) RETURN 1 AS one',
@@ -2915,6 +2935,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         ASSERT (SELECT v AND amount = 1
             FROM gql.request(head || $gql$COALESCE(n.idx, '\u0000') = 1 AS v,
                 COALESCE(n.idx, '\u0000') AS chosen$gql$) AS t(v boolean, chosen gql.property_scalar),
@@ -2952,6 +2974,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         source := head || 'COALESCE(n.absent, n.idx + 1)' ||
             repeat('* -n.idx', 521) || ' = -2 AS v';
         ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04'
@@ -3010,6 +3034,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         BEGIN
             PERFORM FROM gql.request(head || '(1' ||
                 repeat('*CASE WHEN n.too_long IS NOT NULL THEN 1 ELSE 0 END', 520) ||
@@ -3019,6 +3045,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - string data, right truncation', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         BEGIN
             PERFORM FROM gql.request(head || '(1' || repeat('*NULLIF(n.k,$step)', 520) ||
                 ' * $missing) IS NULL AS v', args) AS t(v boolean);
@@ -3027,6 +3055,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         source := repeat('*(n.idx + 0)', 520);
         ASSERT (SELECT v FROM gql.request(head || '(1 / 0' || source ||
             ' * $missing) IS NULL AS v', args) AS t(v boolean)),
@@ -3039,6 +3069,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         source := head || '0' || repeat('+$step*(n.idx + $step)', 520) || ' AS v';
         ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04'
                     AND character_position = strpos(source, 'MATCH'))
@@ -3061,6 +3093,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         source := head || 'CASE n.k WHEN $text_hint THEN $step WHEN n.too_long THEN 0 END' ||
             repeat('+NULLIF($step,0)', 520) || ' AS v';
         ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04'
@@ -3079,6 +3113,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - string data, right truncation', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         BEGIN
             PERFORM FROM gql.request(head || '(CASE 1 WHEN $text_hint THEN 2 ELSE 0 END' ||
                 repeat('+NULLIF($step,0)', 520) || ' + NULLIF(NULL,2)) IS NULL AS v', args) AS t(v boolean);
@@ -3139,6 +3175,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - string data, right truncation', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         BEGIN
             PERFORM FROM gql.request(head || '(0' ||
                 repeat('+CASE 1 WHEN 1,$text_hint THEN 2 ELSE 0 END', 520) ||
@@ -3168,6 +3206,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - string data, right truncation', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         source := repeat('+(n.k + $step)', 520);
         ASSERT (SELECT v FROM gql.request(head || '((1 / 0)' || source ||
             ' + (n.absent + $step)) IS NULL AS v', args) AS t(v boolean)),
@@ -3180,6 +3220,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         BEGIN
             PERFORM FROM gql.request(head || replace(expr, '<> 1', '= 1') || ' AS v')
                 AS t(v boolean);
@@ -3188,6 +3230,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         expr := 'COALESCE(%s' || repeat('(n.idx IS NFC NORMALIZED), ', 520) || 'FALSE)';
         ASSERT (SELECT v FROM gql.request(head || 'EXISTS { RETURN ' || format(expr, 'TRUE, ') ||
             ' AS x } AS v') AS t(v boolean)), 'a wide nested COALESCE skips invalid property operands';
@@ -3199,6 +3243,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         source := head || 'COUNT(n.k) = 1 AND COALESCE(' ||
             repeat('(n.k IS NFC NORMALIZED AND UNKNOWN), ', 520) || 'TRUE) AS v';
         ASSERT (SELECT v FROM gql.request(source) AS t(v boolean)),
@@ -3211,6 +3257,8 @@ BEGIN
             RAISE EXCEPTION 'a reached compiled scalar beside a set function accepted a numeric operand';
         EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         source := 'MATCH (n) ORDER BY (CASE n.k' || normalized_arms ||
             ' WHEN = ''a'' THEN FALSE ELSE TRUE END) = TRUE, n.idx DESC RETURN n.idx AS v';
         ASSERT ARRAY(SELECT v FROM gql.request(source) AS t(v jsonb))
@@ -3248,6 +3296,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         expr := repeat($gql$|| ''$gql$, 520);
         source := $gql$RETURN CHAR_LENGTH('e'$gql$ || expr || $gql$ || '\u0301') AS v$gql$;
         ASSERT NOT EXISTS (SELECT FROM gql.flag(source));
@@ -3273,6 +3323,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - string data, right truncation', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         expr := repeat($gql$||'\u0301'||'\u0300'$gql$, 260);
         source := $gql$RETURN RIGHT('e'$gql$ || expr ||
             $gql$,2) = '\u0301\u0300' AS v$gql$;
@@ -3307,6 +3359,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - substring error', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         source := head || 'CASE n.idx' || normalized_arms || ' ELSE FALSE END AS v';
         ASSERT (SELECT v FROM gql.request(replace(source, 'CASE n.idx', 'CASE n.idx WHEN 1 THEN TRUE'))
             AS t(v boolean)), 'a match skips later normalization tests on the numeric selector';
@@ -3317,12 +3371,16 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         BEGIN
             PERFORM FROM gql.request(replace(replace(source,
                 ' RETURN CASE', ' ORDER BY CASE'), ' END AS v', ' END RETURN TRUE AS v')) AS t(v boolean);
             RAISE EXCEPTION 'a wide input sort skipped a reached normalization test';
         EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         source := head || '1' || repeat('*n.idx', 255) || ' = 1 AS v';
         ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04'
                     AND character_position = strpos(source, 'MATCH'))
@@ -3349,12 +3407,16 @@ BEGIN
                 RAISE EXCEPTION 'a raw property conversion preceded the reached zero divisor';
             EXCEPTION WHEN division_by_zero THEN NULL;
             END;
+            ROLLBACK;
+            SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
             BEGIN
                 PERFORM FROM gql.request(head || prefix ||
                     '1+$step+n.k IS NULL' || suffix, args) AS t(v boolean);
                 RAISE EXCEPTION 'a reached raw property conversion ignored its invalid type';
             EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
             END;
+            ROLLBACK;
+            SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
             ASSERT (SELECT v FROM gql.request(head || prefix ||
                  '(1/0*n.k*$missing) IS NULL' || suffix, args) AS t(v boolean)),
                 'a NULL factor suppresses both arithmetic and conversion in its product';
@@ -3367,6 +3429,8 @@ BEGIN
                 RAISE EXCEPTION 'a grouped dynamic INTEGER was widened instead of reporting overflow';
             EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
             END;
+            ROLLBACK;
+            SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
             ASSERT (SELECT v FROM gql.request(head || prefix ||
                  '(1/0*n.k' || repeat('*n.idx', 255) || '*$missing) IS NULL' || suffix,
                  args) AS t(v boolean)),
@@ -3378,6 +3442,8 @@ BEGIN
                     RAISE EXCEPTION 'an earlier division was not reached: %', expr;
                 EXCEPTION WHEN division_by_zero THEN NULL;
                 END;
+                ROLLBACK;
+                SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
             END LOOP;
             BEGIN
                 PERFORM FROM gql.request(head || prefix ||
@@ -3385,6 +3451,8 @@ BEGIN
                 RAISE EXCEPTION 'a reached product accepted a nonnumeric property';
             EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
             END;
+            ROLLBACK;
+            SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         END LOOP;
         source := shared || 'WHEN EXISTS { MATCH (n WHERE n.idx = 1)
             WHERE (n.k/0*n.absent) IS NULL RETURN n } THEN TRUE ELSE FALSE END AS v';
@@ -3401,6 +3469,8 @@ BEGIN
             RAISE EXCEPTION 'shared EXISTS did not select the same exact candidate before negation';
         EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     END;
     source := 'MATCH (n) ORDER BY n.idx DESC ' || repeat('ORDER BY TRUE ', 65)
         || 'ORDER BY n.idx RETURN n.idx AS idx';
@@ -3440,12 +3510,16 @@ BEGIN
         RAISE EXCEPTION 'a reached nested sort was not evaluated';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
+    SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     BEGIN
         PERFORM FROM gql.request('MATCH (n) ' || repeat('ORDER BY n.mixed ', 65)
             || 'RETURN TRUE AS hit') AS t(hit boolean);
         RAISE EXCEPTION 'a repeated sort hid incomparable values';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
+    SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     source := 'MATCH (n) ' || repeat('ORDER BY n.idx ORDER BY n.idx DESC ', 32)
         || 'ORDER BY n.idx';
     ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04'
@@ -3484,6 +3558,8 @@ BEGIN
         RAISE EXCEPTION 'a reached nested batched sort was not evaluated before LIMIT 0';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
+    SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     ASSERT ARRAY(SELECT idx FROM gql.request('MATCH (n) '
         || repeat('ORDER BY n.idx ORDER BY n.idx DESC ', 8)
         || 'OFFSET 1 LIMIT 2 ' || repeat('ORDER BY n.idx DESC ORDER BY n.idx ', 24)
@@ -3500,6 +3576,8 @@ BEGIN
         RAISE EXCEPTION 'a reached batched sort was not evaluated before LIMIT 0';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
+    SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     ASSERT NOT EXISTS (SELECT FROM gql.request(source
         || ' LIMIT 0 ORDER BY 1/(n.idx - 1) RETURN TRUE AS hit') AS t(hit boolean)),
         'an empty batched table does not evaluate later sort keys';
@@ -3554,6 +3632,8 @@ BEGIN
                 ASSERT SQLSTATE = expected_state AND detail = 'Status: error: data exception - ' || description,
                     SQLSTATE || ', ' || detail || ': ' || source;
             END;
+            ROLLBACK;
+            SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         END LOOP;
         count_args := ARRAY[ROW('take', gql.pack_property_scalar(-1))::gql.parameter];
         ASSERT NOT EXISTS (SELECT FROM gql.request(
@@ -3572,6 +3652,8 @@ BEGIN
             RAISE EXCEPTION 'an invalid terminal count hid an earlier nested result error';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     END;
     FOR source, legacy_detail IN VALUES
         ('MATCH (n) ORDER BY n.mixed LIMIT 0 MATCH (:Missing) RETURN n.k AS k',
@@ -3595,6 +3677,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', detail || ': ' || source;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         BEGIN
             PERFORM FROM gql.query(g, source) AS t(hit boolean);
             RAISE EXCEPTION 'a direct query accepted incomparable JSONB result values: %', source;
@@ -3615,6 +3699,8 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - values not comparable', detail;
     END;
+    ROLLBACK;
+    SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     FOR source IN VALUES
         ('MATCH (n) ORDER BY n.idx, n.mixed RETURN n.idx AS idx'),
         ('MATCH (n) ORDER BY n.idx, MIN(n.mixed) LIMIT 0 RETURN n.idx AS idx'),
@@ -3629,6 +3715,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', source;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     END LOOP;
     ASSERT ARRAY(SELECT idx FROM gql.request(
         'MATCH (n) ORDER BY n.idx OFFSET 1 ORDER BY n.idx DESC, n.mixed
@@ -3706,6 +3794,8 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
+    SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     ASSERT (SELECT hits = 2 FROM gql.request(
         'MATCH (n) ORDER BY MIN(n.idx) DESC LIMIT 2 RETURN COUNT(*) AS hits GROUP BY ()') AS t(hits bigint)),
         'the sort does not change the terminal explicit group';
@@ -3730,6 +3820,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', source;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     END LOOP;
     FOR source IN VALUES
         ('MATCH (n) ORDER BY (SUM(1)) LIMIT 0 RETURN TRUE AS hit'),
@@ -3906,6 +3998,7 @@ BEGIN
     PERFORM gql.create_node(g, jsonb_build_object(
         'name', 'length check', 'at_limit', repeat(chr(128578), 131072),
         'oversized', repeat(chr(128578), 131073), 'wide', 2147483648));
+    COMMIT;
     SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
     ASSERT (SELECT hit FROM gql.request(
         'MATCH (n {name: ''length check''})
@@ -3926,6 +4019,8 @@ BEGIN
             ASSERT SQLSTATE = legacy_state
                 AND detail = 'Status: error: data exception - ' || expected_message, source;
         END;
+        ROLLBACK;
+        SET LOCAL SESSION AUTHORIZATION gql_scalar_sort_reader;
         BEGIN
             PERFORM FROM gql.query(g, source) AS t(hit boolean);
             RAISE EXCEPTION 'a direct query accepted an out-of-range JSONB graph property: %', source;
@@ -3940,7 +4035,6 @@ BEGIN
     DROP ROLE gql_scalar_sort_reader;
 END;
 $$;
-ROLLBACK;
 DO $$
 DECLARE g constant text := 'query "graph';
         fine_value constant numeric := ('0.' || repeat('0', 16382) || '1')::numeric;
@@ -6219,7 +6313,6 @@ BEGIN
     END LOOP;
 END;
 $$;
-BEGIN;
 DO $$
 DECLARE
     g constant text := 'query "graph';
@@ -6287,6 +6380,8 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
+    SET LOCAL pg_gql.legacy_return_grouping = off;
     BEGIN
         PERFORM FROM gql.request('RETURN -CAST(-9223372036854775808 AS BIGINT) AS v') AS q(v bigint);
         RAISE EXCEPTION 'a request widened a BIGINT under unary minus';
@@ -6294,6 +6389,8 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
+    SET LOCAL pg_gql.legacy_return_grouping = off;
     ASSERT (SELECT negated = -2 AND missing IS NULL AND lazy = '-2147483648'::integer
             FROM gql.request('RETURN -$page AS negated, -NULLIF($page, $page) AS missing,
                 CASE WHEN $flag THEN +$whole ELSE -$whole END AS lazy', params)
@@ -6339,7 +6436,6 @@ BEGIN
     END;
 END;
 $$;
-ROLLBACK;
 SET statement_timeout = '10s';
 DO $$
 DECLARE
@@ -6451,7 +6547,6 @@ BEGIN
     END;
 END;
 $$;
-BEGIN;
 DO $$
 DECLARE
     g constant text := 'query "graph';
@@ -6511,6 +6606,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail || ': ' || source;
         END;
+        ROLLBACK;
     END LOOP;
     FOR source IN VALUES
         (format($gql$RETURN ('%s' || 'xy') || NULL AS v$gql$, prefix)),
@@ -6526,6 +6622,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - string data, right truncation', detail;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM FROM gql.query(NULL, format($gql$RETURN '%s' || 'xy' || NULL AS v$gql$, prefix))
@@ -6572,6 +6669,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - string data, right truncation', probe || ': ' || detail;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.query(NULL, source) AS t(n integer);
             RAISE EXCEPTION 'a direct query accepted an over-limit result: %', probe;
@@ -6614,6 +6712,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - substring error', detail || ': ' || source;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.query(NULL, source) AS t(n integer);
             RAISE EXCEPTION 'a direct query accepted a negative substring length: %', source;
@@ -6643,6 +6742,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail || ': ' || source;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT n IS NULL FROM gql.query(NULL,
         $gql$RETURN CHAR_LENGTH(LEFT(CASE WHEN 1 / 0 = 0 THEN 'a' ELSE 'b' END, NULL)) AS n$gql$)
@@ -6672,7 +6772,6 @@ BEGIN
     END;
 END;
 $$;
-ROLLBACK;
 DO $$
 DECLARE
     g text := 'query "graph';
@@ -7693,7 +7792,6 @@ BEGIN
     END;
 END;
 $$;
-BEGIN;
 DO $$
 DECLARE
     text_query text;
@@ -7817,6 +7915,7 @@ BEGIN
         EXCEPTION WHEN OTHERS THEN
             GET STACKED DIAGNOSTICS actual = RETURNED_SQLSTATE, detail = PG_EXCEPTION_DETAIL;
         END;
+        ROLLBACK;
         ASSERT actual IS NOT DISTINCT FROM test_case.state
             AND detail = 'Status: error: data exception - ' || test_case.description,
             format('request %s returned %s, %s', test_case.source, actual, detail);
@@ -7910,7 +8009,6 @@ BEGIN
         'MATCH (n) RETURN GRAPH_ID(n)') AS t(id gql.graphid)) = 4;
 END;
 $$;
-ROLLBACK;
 DO $$
 BEGIN
     PERFORM gql.create_node('query "graph',

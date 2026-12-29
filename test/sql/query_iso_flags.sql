@@ -1098,7 +1098,7 @@ END $flags$;
 -- branch can never be reached. CASE operand types and NULLIF's second
 -- argument are not result types. A graph-free call cannot establish IV011;
 -- named root MATCH below separately requires the heading extension.
-BEGIN;
+-- §4.6.2 D5. End the transaction outside each exception block before the next procedure.
 DO $case_type_flags$
 DECLARE
     item record;
@@ -1180,6 +1180,7 @@ BEGIN
     EXCEPTION WHEN division_by_zero THEN
         NULL;
     END;
+    ROLLBACK;
     q := 'RETURN CASE WHEN TRUE THEN 1+1 '||repeat('WHEN FALSE THEN 0.00 ',1050)||
          $q$ELSE UPPER('last') END AS v$q$;
     ASSERT (SELECT v::text = '2.00' FROM gql.request(q) t(v jsonb));
@@ -1208,7 +1209,6 @@ BEGIN
     ASSERT (SELECT v = 1e0 FROM gql.request('RETURN COALESCE(NULL, 1, 2e0) AS v')
             AS t(v double precision));
 END $case_type_flags$;
-ROLLBACK;
 
 -- §§20.7 SR 5, 22.18 SR 2 and 22.19 SR 4. A fixed character
 -- or length function can distinguish the result arms of a choice.
@@ -2027,7 +2027,6 @@ ROLLBACK;
 
 -- §§22.13 and 22.14 CR1. Written comparisons use the native open
 -- property's declared domain even when the reached value is a string.
-BEGIN;
 DO $flag_graph_comparison_types$
 DECLARE
     open_graph constant text := 'flag_compare_open';
@@ -2184,6 +2183,7 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,open_graph) ORDER BY 1)
            =ARRAY['GA04@1','GV65@'||strpos(q,'NULLIF')],q;
     ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
+    COMMIT;
     FOR q,expected IN VALUES
         ('MATCH (:FlagProbe {word:TRUE}) RETURN TRUE AS v',ARRAY[]::integer[]),
         (source||'RETURN NULLIF(n.word,TRUE) IS NULL AS v',ARRAY[1])
@@ -2196,6 +2196,7 @@ BEGIN
             RAISE EXCEPTION 'implicit comparison accepted incompatible values: %',q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         q := replace(q,':FlagProbe',':AbsentFlagProbe');
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04')=expected,q;
         ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,open_graph) WHERE feature_id<>'GA04')
@@ -2453,7 +2454,7 @@ BEGIN
     q := 'RETURN CAST(NULL AS BOOL) AS y NEXT RETURN y = 1 AS v';
     ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[strpos(q,'=')],q;
 END $published_null_comparisons$;
-ROLLBACK;
+SELECT gql.request('DROP GRAPH flag_compare_open DROP GRAPH flag_compare_closed');
 
 -- §§20.9 SR8b and 22.14 CR1. MIN and MAX compare the declared
 -- operand domain even when the input is empty or contains only strings.

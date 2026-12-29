@@ -417,7 +417,6 @@ DROP TABLE directory_evidence;
 
 -- §4.3.1, §4.3.5 and §4.4.4. Reservations and endpoints belong to one
 -- graph. Neither graph names nor local element numbers are identities.
-BEGIN;
 DO $open_identity$
 DECLARE
     old_node gql.node_reference;
@@ -483,25 +482,28 @@ BEGIN
     ASSERT (SELECT v FROM gql.request(
         'RETURN $n IS TYPED NODE LABEL Changed AND $e IS TYPED (:Changed)-[:Changed]->(:B) AS v',
         params) AS r(v boolean));
+    -- Restore the same graph after each failed dereference (§4.6.2 D5).
+    COMMIT;
     -- §4.1. Even when SQL dependencies retain the physical node and
     -- edge tables, neither GQL object survives the containing graph.
-    BEGIN
-        CREATE VIEW open_ids.saved_pairs AS SELECT n.id AS src,e.id AS eid
-            FROM open_ids.nodes n JOIN open_ids.edges e ON e.source = n.id;
-        PERFORM gql.request('CREATE OR REPLACE GRAPH open_ids ANY');
-        ASSERT (SELECT count(*) = 2 FROM open_ids.saved_pairs);
-        ASSERT NOT EXISTS (SELECT FROM gql.request('USE open_ids MATCH (n) RETURN n')
-                           AS r(n gql.typed_node_value));
-        FOR stmt IN VALUES ('RETURN $n.p AS v'),('RETURN $e.p AS v') LOOP
+    FOR stmt IN VALUES ('RETURN $n.p AS v'),('RETURN $e.p AS v') LOOP
+        BEGIN
+            CREATE VIEW open_ids.saved_pairs AS SELECT n.id AS src,e.id AS eid
+                FROM open_ids.nodes n JOIN open_ids.edges e ON e.source = n.id;
+            PERFORM gql.request('CREATE OR REPLACE GRAPH open_ids ANY');
+            ASSERT (SELECT count(*) = 2 FROM open_ids.saved_pairs);
+            ASSERT NOT EXISTS (SELECT FROM gql.request('USE open_ids MATCH (n) RETURN n')
+                               AS r(n gql.typed_node_value));
             BEGIN
                 PERFORM FROM gql.request(stmt,params) AS r(v gql.property_scalar);
                 RAISE EXCEPTION 'retained storage kept a component alive in %', stmt;
             EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
             END;
-        END LOOP;
-        RAISE SQLSTATE 'PZ001';
-    EXCEPTION WHEN SQLSTATE 'PZ001' THEN NULL;
-    END;
+            RAISE SQLSTATE 'PZ001';
+        EXCEPTION WHEN SQLSTATE 'PZ001' THEN NULL;
+        END;
+        ROLLBACK;
+    END LOOP;
     ASSERT (SELECT v FROM gql.request(
         'RETURN $n IS TYPED NODE LABEL Changed AND $e IS TYPED (:Changed)-[:Changed]->(:B) AS v',
         params) AS r(v boolean));
@@ -514,12 +516,14 @@ BEGIN
     ASSERT gql._compare_references(old_edge,gql.pack_edge_reference('open_ids','3')) <> 0;
     ASSERT (SELECT gql._compare_references(n,old_node) = 0 AND gql._compare_references(e,old_edge) = 0
             FROM gql.request('RETURN $n AS n, $e AS e',params) AS r(n gql.node_reference,e gql.edge_reference));
+    COMMIT;
     FOR stmt IN VALUES ('RETURN $n.p AS v'),('RETURN $e.p AS v') LOOP
         BEGIN
             PERFORM FROM gql.request(stmt,params) AS r(v gql.property_scalar);
             RAISE EXCEPTION 'a stale reference was rebound in %', stmt;
         EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     FOR stmt IN VALUES ('RETURN $n IS TYPED NODE LABEL Changed AS v'),
                        ('RETURN $e IS TYPED (:Changed)-[:Changed]->(:B) AS v') LOOP
@@ -528,10 +532,10 @@ BEGIN
             RAISE EXCEPTION 'a stale descriptor was read in %', stmt;
         EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     PERFORM gql.request('DROP GRAPH open_ids DROP GRAPH open_peer DROP GRAPH open_clone SESSION CLOSE');
 END $open_identity$;
-ROLLBACK;
 
 -- §4.3.3. A mapped open graph has its own descriptor and identity.
 -- Replacing it does not change an independent graph's live references.
@@ -665,7 +669,6 @@ END $contained_element_descriptors$;
 
 -- §4.17.2. A reentrant SQL trigger runs in the same transaction and
 -- therefore holds the same advisory locks as its enclosing request.
-BEGIN;
 CREATE FUNCTION public.gql_change_pending_site() RETURNS event_trigger LANGUAGE plpgsql AS $$
 DECLARE
     action text := current_setting('site_probe.action', true);
@@ -685,8 +688,6 @@ BEGIN
     END CASE;
 END;
 $$;
-CREATE EVENT TRIGGER gql_change_pending_site ON ddl_command_start
-    WHEN TAG IN ('CREATE SCHEMA') EXECUTE FUNCTION public.gql_change_pending_site();
 DO $catalog_sites$
 DECLARE
     original oid;
@@ -694,6 +695,7 @@ DECLARE
     probe record;
 BEGIN
     PERFORM gql.request('CREATE GRAPH pending_site ANY');
+    COMMIT;
     original := 'pending_site._graph'::regclass;
     generation := col_description(original,2);
     FOR probe IN VALUES
@@ -704,6 +706,8 @@ BEGIN
         ('replace','yes','CREATE OR REPLACE GRAPH pending_site ANY
                           CREATE GRAPH trigger_site ANY DROP GRAPH /pending_site','pending_site')
     LOOP
+        CREATE EVENT TRIGGER gql_change_pending_site ON ddl_command_start
+            WHEN TAG IN ('CREATE SCHEMA') EXECUTE FUNCTION public.gql_change_pending_site();
         BEGIN
             PERFORM set_config('site_probe.skip',probe.column2,true);
             PERFORM set_config('site_probe.action',probe.column1,true);
@@ -714,13 +718,18 @@ BEGIN
         END;
         ASSERT 'pending_site._graph'::regclass::oid = original AND col_description(original,2) = generation;
         ASSERT to_regnamespace('trigger_site') IS NULL AND to_regnamespace('new_site') IS NULL;
+        ROLLBACK;
     END LOOP;
+    CREATE EVENT TRIGGER gql_change_pending_site ON ddl_command_start
+        WHEN TAG IN ('CREATE SCHEMA') EXECUTE FUNCTION public.gql_change_pending_site();
     PERFORM set_config('site_probe.action','unrelated',true);
     PERFORM gql.request('CREATE GRAPH trigger_site ANY DROP GRAPH pending_site');
     ASSERT to_regnamespace('pending_site') IS NULL AND to_regnamespace('unrelated_site') IS NOT NULL;
     PERFORM gql.request('SESSION CLOSE');
+    ROLLBACK;
+    PERFORM gql.execute_ddl('DROP GRAPH pending_site');
 END $catalog_sites$;
-ROLLBACK;
+DROP FUNCTION public.gql_change_pending_site();
 
 -- §4.17.2 and §20.3. Reuse the same SQL statement and graph with a
 -- different authorization identifier. SET ROLE changes only SQL access.
@@ -992,7 +1001,6 @@ ROLLBACK;
 -- §§4.7.6 and 4.8.2. Compare the fused path with the same two
 -- predicates evaluated independently. The two children reuse m and
 -- the grandchildren reuse k. None may shadow the surrounding n.
-BEGIN;
 DO $stack_children$
 DECLARE
     q text;
@@ -1017,12 +1025,14 @@ BEGIN
           b || ' AS second_hit,' || a || ' AS again NEXT RETURN v,first_hit,second_hit,again';
     ASSERT (SELECT count(*)=4 AND bool_and(first_hit=(v=2) AND second_hit=(v=1) AND first_hit=again)
         FROM gql.request(q,args) AS t(v integer,first_hit boolean,second_hit boolean,again boolean));
+    COMMIT;
     BEGIN
         PERFORM FROM gql.request('MATCH (n:A) RETURN EXISTS { MATCH (m:B) WHERE
             m.v=n.v AND EXISTS { MATCH (k:C) WHERE k.v=m.v AND 1/0=1 } } AS bad',args) AS t(hit boolean);
         RAISE EXCEPTION 'nested execution failed to propagate an exception';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     FOREACH q IN ARRAY ARRAY['m','k'] LOOP
         BEGIN
             PERFORM FROM gql.request('MATCH (n:A) RETURN '||a||' AS hit,'||q||' IS NULL AS leaked',args)
@@ -1037,8 +1047,8 @@ BEGIN
         FROM gql.request('RETURN $probe AS value_seen, CURRENT_GRAPH AS graph_seen')
         AS t(value_seen numeric,graph_seen jsonb));
     PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.execute_ddl('DROP GRAPH child_rows');
 END $stack_children$;
-ROLLBACK;
 SELECT 'request stack entry and cleanup checked';
 
 BEGIN;
@@ -1131,8 +1141,7 @@ ROLLBACK;
 
 -- §4.9.2 D5 and §4.4.4. A policy can catch a SQL reference error.
 -- The subsequent GQL property read still owns its own exception.
-BEGIN;
-SET LOCAL SESSION AUTHORIZATION gql_ddl_owner;
+SET SESSION AUTHORIZATION gql_ddl_owner;
 DO $$ BEGIN PERFORM gql.request('CREATE GRAPH read_source ANY'); END $$;
 CREATE FUNCTION read_source.origin_check() RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE
@@ -1174,6 +1183,7 @@ BEGIN
             DELETE FROM read_source.nodes;
         ELSE NULL;
         END CASE;
+        COMMIT;
         FOREACH q IN ARRAY ARRAY['RETURN $n.x AS v','RETURN $e.x AS v'] LOOP
             BEGIN
                 ASSERT (SELECT gql._property_scalar_numeric(v,true)=CASE WHEN q LIKE '%$n.x%' THEN 1 ELSE 2 END
@@ -1186,18 +1196,23 @@ BEGIN
                               ELSE 'Status: error: data exception - reference value, referent deleted' END,detail;
                 ASSERT split_part(ctx,E'\n',1)='GQL request exception '||SQLSTATE,ctx;
             END;
+            IF stage IN (2,4) THEN
+                ROLLBACK;
+            END IF;
         END LOOP;
     END LOOP;
     ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
     -- Rolling back the SQL transaction does not close the GQL session.
     PERFORM gql.request('SESSION CLOSE');
+    DROP POLICY hide_source ON read_source.nodes;
+    DROP FUNCTION read_source.origin_check();
+    PERFORM gql.execute_ddl('DROP GRAPH read_source');
 END $reference_origin$;
-ROLLBACK;
+RESET SESSION AUTHORIZATION;
 
 ALTER ROLE gql_ddl_owner SET pg_gql.home_graph TO 'ddl_request_home';
 SET SESSION AUTHORIZATION gql_ddl_owner;
-BEGIN;
-SET LOCAL pg_gql.typed_open_graphs TO off;
+SET pg_gql.typed_open_graphs TO off;
 DO $element_lifetime$
 DECLARE
     state text;
@@ -1219,11 +1234,13 @@ BEGIN
     ASSERT gql._graph_storage_version('ddl_request_home') = 'native-typed-v3',
         'catalog requests create lossless open graphs with the SQL compatibility setting off';
     ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_request_temp');
+    COMMIT;
     BEGIN
         PERFORM gql.request('RETURN 1 / 0 AS bad LIMIT 0 SESSION CLOSE');
         RAISE EXCEPTION 'a terminal close skipped evaluation of the preceding RETURN';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM gql.request('SESSION CLOSE RETURN 1 AS extra');
         RAISE EXCEPTION 'SESSION CLOSE was accepted before another statement';
@@ -1465,6 +1482,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END;
     DECLARE
         projections text;
@@ -1500,6 +1518,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
         FOR statement IN VALUES
             ('RETURN 1 / 0 AS bad, ' || projections),
             ('MATCH ' || patterns || ', (n65) RETURN *')
@@ -1601,6 +1620,7 @@ BEGIN
         END;
 
         UPDATE ddl_request_home.edges SET directed = true WHERE id = edge;
+        COMMIT;
         SELECT '(n0)' || string_agg(CASE WHEN i = 65 THEN ', (n64)' ELSE '' END ||
                                   format('-[:`LOOP`]->(n%s)', i), '' ORDER BY i)
         INTO path FROM generate_series(1, 128) AS i;
@@ -1615,6 +1635,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
         ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (n0) MATCH ' || replace(path, ', (n64)', '') ||
             '-[:Missing]->(afterlast) WHERE 1 / 0 > 0 RETURN TRUE AS hit') AS t(hit boolean)),
             'an empty wide structural candidate table does not evaluate its scalar predicate';
@@ -1639,6 +1660,7 @@ BEGIN
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
         ASSERT current_setting('jit') = jit_setting, 'wide internal plans leave the caller JIT setting unchanged';
+        ROLLBACK;
         UPDATE ddl_request_home.edges SET directed = false WHERE id = edge;
 
         statement := '';
@@ -1713,6 +1735,7 @@ BEGIN
         'MATCH (n:Updated) OPTIONAL MATCH (n)-[e WHERE e.absent IS NOT NULL]-() RETURN n, e')
         AS t(n gql.typed_node_value, e gql.typed_edge_value)),
         'a failed inline test must null-extend only new OPTIONAL bindings';
+    COMMIT;
     -- Exercise the pre-§20.1 extension explicitly, only within these assertions.
     SET LOCAL pg_gql.legacy_vertical_subexpressions = on;
     DECLARE
@@ -1753,6 +1776,8 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
+        SET LOCAL pg_gql.legacy_vertical_subexpressions = on;
     END;
     ASSERT (SELECT _incarnation = node_incarnation FROM ddl_request_home.nodes);
     ASSERT (SELECT _incarnation = edge_incarnation AND NOT directed FROM ddl_request_home.edges);
@@ -1887,6 +1912,7 @@ BEGIN
         'wide unit extrema keep matched identities for comparison and computed property access';
     ALTER TABLE ddl_request_home.nodes ENABLE ROW LEVEL SECURITY;
     ALTER TABLE ddl_request_home.nodes FORCE ROW LEVEL SECURITY;
+    COMMIT;
     ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (n) RETURN n') AS t(n gql.node_reference)),
         'reference output only includes rows visible to MATCH';
     ASSERT (SELECT v FROM gql.request('RETURN $n = $n AS v', refs) AS t(v boolean));
@@ -1898,6 +1924,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '42000' THEN
         ASSERT SQLERRM = 'no GQL element is visible for this reference';
     END;
+    ROLLBACK;
     BEGIN
         PERFORM gql.pack_edge_reference('ddl_request_home', edge);
         RAISE EXCEPTION 'issued an edge reference with a hidden endpoint';
@@ -1912,6 +1939,7 @@ BEGIN
         ASSERT SQLERRM = 'no GQL element is visible for this reference'
             AND detail = 'Status: error: syntax error or access rule violation';
     END;
+    ROLLBACK;
     ASSERT (SELECT v FROM gql.request('RETURN $e = $e AS v', refs) AS t(v boolean)),
         'comparing references does not require endpoint visibility';
     ALTER TABLE ddl_request_home.nodes DISABLE ROW LEVEL SECURITY;
@@ -1939,6 +1967,18 @@ BEGIN
     EXCEPTION WHEN feature_not_supported THEN
         ASSERT SQLERRM = 'graph entity incarnation is immutable';
     END;
+    -- Reservations expire at transaction end. Copy the visible pair under
+    -- fresh IDs so deletion and reuse of those same IDs occur in one transaction.
+    INSERT INTO ddl_request_home._ids (kind) VALUES ('n') RETURNING id INTO node;
+    INSERT INTO ddl_request_home.nodes (id, labels, properties)
+        SELECT node, labels, properties FROM ddl_request_home.nodes
+        RETURNING _incarnation INTO STRICT node_incarnation;
+    INSERT INTO ddl_request_home._ids (kind) VALUES ('e') RETURNING id INTO edge;
+    INSERT INTO ddl_request_home.edges (id, source, target, label, directed, properties)
+        SELECT edge, node, node, label, directed, properties FROM ddl_request_home.edges
+        RETURNING _incarnation INTO STRICT edge_incarnation;
+    refs[1] := ROW('n', gql.pack_node_reference('ddl_request_home', node))::gql.parameter;
+    refs[2] := ROW('e', gql.pack_edge_reference('ddl_request_home', edge))::gql.parameter;
     DELETE FROM ddl_request_home.edges;
     DELETE FROM ddl_request_home.nodes;
     INSERT INTO ddl_request_home.nodes (id, _incarnation) VALUES (node, node_incarnation);
@@ -1947,6 +1987,7 @@ BEGIN
     ASSERT (SELECT id = node AND _incarnation <> node_incarnation FROM ddl_request_home.nodes);
     ASSERT (SELECT id = edge AND _incarnation <> edge_incarnation FROM ddl_request_home.edges),
         'reinserting an ID assigns a new incarnation even when the old token was supplied';
+    COMMIT;
     ASSERT (SELECT copied AND changed AND skipped FROM gql.request(
         'RETURN $n = $n AS copied, $e <> $replacement AS changed,
                 CASE WHEN FALSE THEN $n.p = 42 ELSE TRUE END AS skipped',
@@ -1995,6 +2036,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - reference value, referent deleted', detail;
         END;
+        ROLLBACK;
     END;
     BEGIN
         PERFORM FROM gql.request('RETURN $n.p AS v', refs) AS t(v gql.property_scalar);
@@ -2003,6 +2045,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - reference value, referent deleted', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT count(*) = 1 FROM gql.request('MATCH (n) RETURN n') AS t(n gql.typed_node_value));
     ASSERT gql.session_time_zone_displacement() IS NOT DISTINCT FROM '+00:00';
     ASSERT NOT EXISTS (SELECT FROM (SELECT gql.request('MATCH (n) RETURN n SESSION CLOSE')) AS result);
@@ -2065,6 +2108,8 @@ BEGIN
     END;
     ASSERT (SELECT (n).id = old_node FROM gql.request('MATCH (n) RETURN n') AS t(n gql.typed_node_value)),
         'rolling back a logical drop restores the catalog and session reference';
+    -- Preserve the view and replay the replacement after rolling back the stale read.
+    COMMIT;
     PERFORM gql.request('CREATE OR REPLACE GRAPH ddl_request_home ANY');
     ASSERT (SELECT storage_schema <> 'ddl_request_home'
         FROM gql.graphs WHERE graph_name = 'ddl_request_home');
@@ -2074,25 +2119,30 @@ BEGIN
         RAISE EXCEPTION 'a retained SQL view kept a GQL reference alive';
     EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
     END;
+    ROLLBACK;
+    PERFORM gql.request('CREATE OR REPLACE GRAPH ddl_request_home ANY');
     PERFORM gql.request('SESSION CLOSE');
     ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (n) RETURN n') AS t(n gql.typed_node_value));
     PERFORM gql.request('DROP GRAPH ddl_request_home');
     ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_request_home');
     ASSERT (SELECT id = old_node FROM ddl_request_home.saved_nodes);
+    ROLLBACK;
+    DROP VIEW ddl_request_home.saved_nodes;
+    PERFORM gql.execute_ddl('DROP GRAPH ddl_request_home');
 END;
 $$;
-ROLLBACK;
+RESET pg_gql.typed_open_graphs;
 DO $$ BEGIN PERFORM gql.request('CREATE GRAPH ddl_read_only_existing ANY'); END $$;
 RESET SESSION AUTHORIZATION;
 SELECT gql.execute_ddl('CREATE GRAPH TYPE ddl_read_only_type { (:Tag) }') \gset
 ALTER DOMAIN public.ddl_read_only_type OWNER TO gql_ddl_owner;
-BEGIN READ ONLY;
-SET LOCAL ROLE gql_ddl_owner;
+SET ROLE gql_ddl_owner;
 DO $catalog_read_only$
 DECLARE
     probe record;
     detail text;
 BEGIN
+    SET LOCAL transaction_read_only = on;
     FOR probe IN VALUES
         ('CREATE GRAPH /ddl_read_only_existing ANY', '42000',
          'GQL graph "ddl_read_only_existing" already exists'),
@@ -2132,6 +2182,7 @@ BEGIN
                 ASSERT detail = 'Status: error: invalid transaction state - read-only GQL-transaction', detail;
             END IF;
         END;
+        ROLLBACK AND CHAIN;
     END LOOP;
     BEGIN
         PERFORM gql.execute_ddl('DROP GRAPH ddl_request_home');
@@ -2143,6 +2194,8 @@ BEGIN
     ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_read_only_existing');
     ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_request_home');
 END $catalog_read_only$;
+RESET ROLE;
+BEGIN READ ONLY;
 SET LOCAL ROLE gql_ddl_writer;
 DO $$
 DECLARE detail text;
@@ -2164,7 +2217,6 @@ BEGIN
         ASSERT detail = 'Status: error: syntax error or access rule violation', detail;
     END;
 END $$;
--- A caught procedure failure precludes commit of this fixture.
 ROLLBACK;
 DO $$ BEGIN PERFORM gql.request('DROP GRAPH ddl_read_only_existing'); END $$;
 SELECT gql.execute_ddl('DROP GRAPH TYPE ddl_read_only_type') \gset
@@ -4082,8 +4134,6 @@ RETURNS boolean LANGUAGE sql AS $$
     FROM expected
 $$;
 
-BEGIN;
-SET LOCAL pg_gql.typed_open_graphs TO off;
 DO $$
 DECLARE
     widest constant text := repeat(U&'\+01D7F5_', 131071) || U&'\+01D7F5';
@@ -4103,11 +4153,15 @@ DECLARE
         repeat('WHEN EXISTS { MATCH (q:Reading) WHERE q.val / -1 + q.val + q.val IS NULL RETURN q } THEN 4 ', 520) ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE q.active / -1 + q.val + q.missing IS NULL RETURN q } THEN 8 ELSE 0 END AS total';
 BEGIN
+    SET LOCAL pg_gql.typed_open_graphs TO off;
     PERFORM gql.execute_ddl('CREATE GRAPH json_arithmetic_scope ANY');
     INSERT INTO json_arithmetic_scope._ids(id, kind) VALUES ('1', 'n');
     INSERT INTO json_arithmetic_scope.nodes(id, labels, properties)
         VALUES ('1', ARRAY['Reading'], jsonb_build_object('val', 2, 'active', true, 'tiny', tiny,
             'empty', NULL, 'document', '{"items":[1,true]}'::jsonb, 'message', 'hello'));
+    -- Commit the rows before changing the role setting. The session pins this
+    -- graph on first use and keeps it across SQL rollbacks.
+    COMMIT;
     ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'json_arithmetic_scope';
     PERFORM gql.request('SESSION CLOSE');
     DECLARE
@@ -4134,6 +4188,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', detail;
         END;
+        ROLLBACK;
     END;
     DECLARE
         prefix constant text := 'MATCH (n:Reading {active: CASE n WHEN ';
@@ -4238,6 +4293,7 @@ BEGIN
             RAISE EXCEPTION 'a JSONB map accepted incomparable operands after compiling its Boolean value';
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(indexed_filter)) = ARRAY['GA04@1']
             AND (SELECT ARRAY(SELECT hit FROM gql.request(indexed_filter) AS q(hit boolean))) = ARRAY[true]
             AND NOT EXISTS (SELECT FROM gql.request(replace(indexed_filter, '{active: CASE', '{missing: CASE'))
@@ -4254,6 +4310,7 @@ BEGIN
             RAISE EXCEPTION 'a missed shared run skipped a failing ELSE';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(unit_count)) = ARRAY['GA04@1']
             AND (SELECT total = 3 FROM gql.request(unit_count) AS q(total numeric)),
             'a bounded JSONB set-function operand retains SQL evaluation beside a compiled conditional';
@@ -4265,6 +4322,7 @@ BEGIN
             RAISE EXCEPTION 'a JSONB object passed a truth test in a compiled choice';
         EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
         END;
+        ROLLBACK;
         ASSERT (SELECT v FROM gql.request(computed_boolean || ' = TRUE AS v') AS q(v boolean)),
             'a projected comparison preserves JSONB Boolean equality';
         ASSERT (SELECT ARRAY(SELECT v FROM gql.request(replace(computed_boolean,
@@ -4316,6 +4374,7 @@ BEGIN
             RAISE EXCEPTION 'a missed shared JSONB CASE skipped a failing ELSE';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(json_shared_identity)) = ARRAY['GA04@1']
             AND (SELECT ARRAY(SELECT v FROM gql.request(json_shared_identity) AS q(v boolean))) = ARRAY[true],
             'a source-shared guard can fall through to a wide identity-valued ELSE';
@@ -4335,6 +4394,7 @@ BEGIN
             RAISE EXCEPTION 'a reached raw Boolean operand accepted a number';
         EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
         END;
+        ROLLBACK;
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(json_guard_dispatch)) = ARRAY['GA04@1']
             AND (SELECT ARRAY(SELECT v FROM gql.request(json_guard_dispatch) AS q(v boolean))) = ARRAY[true],
             'wide searched CASE treats missing raw JSONB guards as unknown';
@@ -4354,12 +4414,14 @@ BEGIN
             RAISE EXCEPTION 'a reached raw JSONB guard accepted a number';
         EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(replace(json_guard_dispatch, ').missing THEN',
                 ').document > n.document THEN')) AS q(v boolean);
             RAISE EXCEPTION 'a reached ordered guard compared JSONB containers';
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(json_guard_operator)) = ARRAY['GA04@1']
             AND (SELECT ARRAY(SELECT v FROM gql.request(json_guard_operator) AS q(v boolean))) = ARRAY[true]
             AND (SELECT ARRAY(SELECT v FROM gql.request(replace(json_guard_operator,
@@ -4383,6 +4445,7 @@ BEGIN
             RAISE EXCEPTION 'a left JSONB conversion ran before a failing mixed FLOAT primary';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         ASSERT (SELECT ARRAY(SELECT v FROM gql.request(replace(json_guard_dispatch,
             'WHEN (CASE WHEN EXISTS { RETURN 1 AS probe } THEN n END).missing THEN',
             'WHEN LEFT((CASE WHEN EXISTS { RETURN 1 AS probe } THEN n END).message,n.val) = ''he'' THEN'))
@@ -4399,12 +4462,14 @@ BEGIN
         EXCEPTION WHEN SQLSTATE '22G03' THEN
             ASSERT SQLERRM = 'GQL property value does not have the JSON type required for numeric', SQLERRM;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(bad_json_string) AS q(v boolean);
             RAISE EXCEPTION 'a NULL string hid a reached incompatible JSONB slice length';
         EXCEPTION WHEN SQLSTATE '22G03' THEN
             ASSERT SQLERRM = 'GQL property value does not have the JSON type required for numeric', SQLERRM;
         END;
+        ROLLBACK;
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(json_simple_filter)) = ARRAY['GA04@1']
             AND (SELECT ARRAY(SELECT v FROM gql.request(json_simple_filter) AS q(v boolean))) = ARRAY[true],
             'a raw simple CASE selector compares against compiled arithmetic in a wide clause WHERE';
@@ -4436,6 +4501,7 @@ BEGIN
             RAISE EXCEPTION 'a reached probe was skipped in a name-sorted Boolean projection';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         ASSERT NOT EXISTS (SELECT FROM gql.flag(map_guard))
             AND (SELECT ARRAY(SELECT v FROM gql.request(map_guard) AS q(v boolean))) = ARRAY[true],
             'a flat guard in a property map skips an unreached probe before comparing the selected value';
@@ -4453,6 +4519,7 @@ BEGIN
         EXCEPTION WHEN datatype_mismatch THEN
             ASSERT SQLERRM = 'GQL dynamic MIN and MAX require scalar property values', SQLERRM;
         END;
+        ROLLBACK;
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(json_atom_group)) = ARRAY['GA04@1']
             AND (SELECT ARRAY(SELECT v FROM gql.request(json_atom_group) AS q(v boolean))) = ARRAY[true],
             'independent fixed predicates share a program with element presence, equality and order tests';
@@ -4465,6 +4532,7 @@ BEGIN
             RAISE EXCEPTION 'a reached independent predicate did not report division by zero';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(json_atom_head || 'FALSE AND ' || repeat(json_atom, 520) ||
                 'EXISTS { RETURN unknown_name.val AS probe }' || json_atom_tail) AS q(v boolean);
@@ -4477,6 +4545,7 @@ BEGIN
             RAISE EXCEPTION 'a reached simple CASE comparison accepted incompatible JSONB values';
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(replace(json_dispatch,
                 'WHEN (CASE WHEN EXISTS { RETURN 1 AS probe } THEN n END).empty THEN NULL',
@@ -4484,6 +4553,7 @@ BEGIN
             RAISE EXCEPTION 'a JSONB object passed a reached ordered simple CASE comparison';
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(replace(replace(skipped_comparand, 'n:Reading', 'n:Absent'),
                 'RETURN 1/0 AS bad', 'RETURN unknown_name.val AS bad')) AS q(v numeric);
@@ -4502,6 +4572,7 @@ BEGIN
         RAISE EXCEPTION 'the reached right product ran ahead of the left quotient';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     statement := 'MATCH (n:Reading) RETURN CASE ' ||
         repeat('WHEN EXISTS { MATCH (q:Reading) WHERE 1 + 1 + q.val = 2 RETURN q } THEN 4 ', 520) ||
         format('WHEN EXISTS { MATCH (q:Reading) WHERE -%s + %s + q.val = 2 RETURN q } THEN 8 ELSE 0 END AS total',
@@ -4556,6 +4627,7 @@ BEGIN
                 RAISE EXCEPTION 'a reached set-function operand did not evaluate: %', divisor;
             EXCEPTION WHEN division_by_zero THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     ASSERT (SELECT v = tiny AND scale(v) = 16383
@@ -4610,11 +4682,10 @@ BEGIN
             'an empty shared node domain skips qualification and null-extends the optional row';
     END;
     PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.execute_ddl('DROP GRAPH json_arithmetic_scope');
 END $$;
-ROLLBACK;
 \set VERBOSITY sqlstate
 CREATE ROLE gql_typed_reader;
-BEGIN;
 DO $$
 DECLARE
     g constant text := 'typed_open';
@@ -5569,7 +5640,9 @@ BEGIN
     DROP POLICY reached_property_reads ON typed_open.nodes;
     DROP SEQUENCE typed_open.property_read_visits;
 
-    SET LOCAL SESSION AUTHORIZATION gql_typed_reader;
+    -- Keep the reader identity across rollbacks until RESET SESSION AUTHORIZATION.
+    SET SESSION AUTHORIZATION gql_typed_reader;
+    COMMIT;
     DECLARE
         prefix text := '';
         probes text;
@@ -5597,6 +5670,7 @@ BEGIN
             RAISE EXCEPTION 'a reached probe did not receive both ancestor bindings';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         prefix := 'MATCH ' ||
             (SELECT string_agg(format('(w%s:Reading)', i), ', ' ORDER BY i)
              FROM generate_series(1, 128) i) || ' RETURN ';
@@ -5840,6 +5914,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail || ': ' || statement;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT hit FROM gql.request($gql$
         MATCH (n:Reading) RETURN CASE WHEN n.active THEN CHAR_LENGTH(n.val) = 3
@@ -5854,6 +5929,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.query(g, statement) AS q(hit boolean);
         RAISE EXCEPTION 'a direct query widened a framed INTEGER under unary minus';
@@ -5904,6 +5980,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                 ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
             END;
+            ROLLBACK;
         END LOOP;
         ASSERT (SELECT hit FROM gql.request('MATCH (n:Reading) RETURN n.active OR (-' ||
                 compiled_factor || ' IS NULL) AS hit', exact_args) AS q(hit boolean)),
@@ -5967,6 +6044,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', detail || ': ' || statement;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM FROM gql.query(g, 'MATCH (n:Reading) RETURN n.metric = n.active AS hit') AS q(hit boolean);
@@ -5988,6 +6066,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail || ': ' || statement;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.query(g, statement) AS q(hit boolean);
             RAISE EXCEPTION 'a direct typed query divided by zero: %', statement;
@@ -6017,6 +6096,7 @@ BEGIN
             ASSERT detail = 'Status: error: data exception - numeric value out of range',
                 detail || ': ' || statement;
         END;
+        ROLLBACK;
         ASSERT (SELECT NOT hit FROM gql.query(g, statement) AS q(hit boolean)),
             'direct typed queries still round to the least subnormal';
     END LOOP;
@@ -6032,6 +6112,7 @@ BEGIN
             ASSERT detail = 'Status: error: data exception - numeric value out of range',
                 detail || ': ' || statement;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.query(g, statement) AS q(hit boolean);
             RAISE EXCEPTION 'a direct query accepted an out-of-range framed FLOAT: %', statement;
@@ -6072,7 +6153,8 @@ BEGIN
         'request DISTINCT only compares values on RLS-visible rows';
     RESET SESSION AUTHORIZATION;
     ALTER POLICY visible_readings ON typed_open.nodes USING (true);
-    SET LOCAL SESSION AUTHORIZATION gql_typed_reader;
+    SET SESSION AUTHORIZATION gql_typed_reader;
+    COMMIT;
     SELECT string_agg(format('(w%s%s)', i, CASE WHEN i IN (5, 34) THEN '' ELSE ':Reading' END),
                       ', ' ORDER BY i)
     INTO statement FROM generate_series(1, 129) AS i;
@@ -6155,6 +6237,7 @@ BEGIN
             RAISE EXCEPTION 'a wide element key skipped a reached error before a zero limit';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         statement := replace(key, 'RETURN a.active AS witness', 'MATCH (q:Reading) ORDER BY 1 / 0 RETURN q');
         ASSERT (SELECT (n).id = second_node FROM gql.request(
                 replace(prefix, 'ORDER BY', 'WHERE NOT n.active ORDER BY') || statement || ' RETURN n')
@@ -6164,6 +6247,7 @@ BEGIN
             RAISE EXCEPTION 'a reached probe skipped its nested sort error';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END;
     DECLARE
         prefix text;
@@ -6185,6 +6269,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(prefix || ', n, n.weight LIMIT 0 MATCH (:Nonexistent) RETURN n')
                 AS q(n gql.typed_node_value);
@@ -6193,6 +6278,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', detail;
         END;
+        ROLLBACK;
     END;
     ASSERT (SELECT (n).id = second_node FROM gql.request(
         'MATCH (n) ORDER BY MIN(n) DESC LIMIT 1 RETURN n') AS q(n gql.typed_node_value)),
@@ -6269,6 +6355,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - values not comparable', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request($gql$
             MATCH (n:Reading) RETURN EXISTS {
@@ -6281,6 +6368,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - values not comparable', detail;
     END;
+    ROLLBACK;
     ASSERT ARRAY(SELECT (image).id FROM gql.request(
         'MATCH (n) RETURN n AS image, n.metric AS measure ORDER BY image DESC, measure')
             AS q(image gql.typed_node_value, measure gql.property_scalar))
@@ -6300,6 +6388,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - values not comparable', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT count(*) = 1 FROM gql.request(
         'MATCH (n) RETURN DISTINCT n.metric AS measure ORDER BY measure, measure')
             AS q(measure gql.property_scalar)),
@@ -6317,6 +6406,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - values not comparable', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT (n).id = first_node FROM gql.request($gql$
         MATCH (n:Reading) ORDER BY CASE WHEN MAX(n.val) = 'a\u0000b' THEN 0 ELSE 1 / 0 END
         LIMIT 1 RETURN n
@@ -6528,6 +6618,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail;
         END;
+        ROLLBACK;
     END;
     statement := 'MATCH (n:Reading)-[:LINK]->(m) WHERE '
         || repeat('(n.active AND m.active) OR ', 64000)
@@ -6569,6 +6660,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT hit FROM gql.request('MATCH (n:Reading)-[:LINK]->(m) WHERE ' ||
         repeat('CHAR_LENGTH(n.val) = 3 AND ', 512) ||
         '5 = CHARACTER_LENGTH(n.decomposed) AND (CHAR_LENGTH(m.val)) IS NULL RETURN TRUE AS hit')
@@ -6588,6 +6680,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - invalid value type', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT hit FROM gql.request('MATCH (n:Reading) WHERE ' ||
         repeat($gql$TRIM('  ' || LOWER(UPPER(n.val)) || '  ') = 'a\u0000b' AND $gql$, 512) ||
         '(UPPER(n.missing)) IS NULL RETURN TRUE AS hit') AS q(hit boolean)),
@@ -6707,6 +6800,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail;
         END;
+        ROLLBACK;
     END;
     DECLARE
         from_edges constant text := 'MATCH (n:Reading)-[e:LINK]->() ';
@@ -6740,6 +6834,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail;
         END;
+        ROLLBACK;
     END;
     DECLARE
         args constant text := repeat('(CASE WHEN EXISTS { (:Absent) } THEN n END).weight, ', 520);
@@ -6758,6 +6853,7 @@ BEGIN
             RAISE EXCEPTION 'a reached selector probe skipped its projection error';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(replace(replace(statement, 'n:Reading', 'n:Absent'),
                                             'RETURN 1 / 0 AS bad', 'RETURN unknown_name.active AS bad'))
@@ -6790,6 +6886,7 @@ BEGIN
             RAISE EXCEPTION 'a reached NULLIF probe skipped its projection error';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END;
     DECLARE
         args constant text := repeat('NULLIF(EXISTS { (:Absent) }, FALSE), ', 520);
@@ -6810,6 +6907,7 @@ BEGIN
             RAISE EXCEPTION 'a shared ancestor skipped a reached error in its wide projection';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         statement := prefix || format(varied, 41) || format(varied, 42) || 'ELSE FALSE END AS hit';
         ASSERT pg_temp.check_child_match_flags(statement,2)
             AND (SELECT hit FROM gql.request(statement) AS q(hit boolean))
@@ -6833,6 +6931,7 @@ BEGIN
             RAISE EXCEPTION 'a reached probe did not propagate its error after an identity test';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         statement := prefix || 'CASE n WHEN ' || repeat(key, 520) ||
             'm THEN FALSE WHEN other_n THEN TRUE ELSE FALSE END AS hit';
         ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
@@ -6850,6 +6949,7 @@ BEGIN
             RAISE EXCEPTION 'a null CASE selector skipped a reached comparand';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         statement := prefix || 'COALESCE(' || repeat(presence, 520) || 'TRUE) AS hit';
         ASSERT (SELECT hit FROM gql.request(statement) AS q(hit boolean))
             AND (SELECT NOT hit FROM gql.request(replace(statement, '(:Reading)', '(:Absent)'))
@@ -6877,6 +6977,7 @@ BEGIN
                 RAISE EXCEPTION 'a reached wide WHERE probe did not propagate its error';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
                 PERFORM FROM gql.request(replace(replace(statement, 'n:Reading', 'n:Absent'),
                     'RETURN 1 / 0 AS bad } THEN FALSE ELSE TRUE END RETURN',
@@ -6915,6 +7016,7 @@ BEGIN
             RAISE EXCEPTION 'a wide element COALESCE skipped a reached projection error';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END;
     DECLARE
         prefix constant text := 'MATCH (n:Reading)-[:LINK]->(m) RETURN ';
@@ -6933,6 +7035,7 @@ BEGIN
             RAISE EXCEPTION 'a reached nested element branch did not raise its error';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(replace(prefix, 'n:Reading', 'n:Absent') ||
                 replace(choice, '1/0 AS bad', 'undefined_binding.active AS bad'))
@@ -6964,6 +7067,7 @@ BEGIN
         RAISE EXCEPTION 'a distinct late comparand of a compacted WHEN was not evaluated';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
     DECLARE
         prefix constant text := 'MATCH (n:Reading) RETURN NULLIF(';
         guard constant text := 'CASE WHEN EXISTS { (:Absent {active: TRUE}) } THEN FALSE ' ||
@@ -6984,6 +7088,7 @@ BEGIN
             RAISE EXCEPTION 'a null first operand suppressed a reached NULLIF comparand error';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         ASSERT (SELECT ARRAY(SELECT hit FROM gql.request(replace(statement, '(:Absent {active: TRUE})',
                 '(:Reading {active: TRUE})')) AS q(hit boolean))) = ARRAY[NULL::boolean],
             'the selected shared result skips the failing fallback in a NULLIF comparand';
@@ -7028,6 +7133,7 @@ BEGIN
             RAISE EXCEPTION 'a reached set-function operand inside EXISTS was not evaluated';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END;
     ASSERT (SELECT hit FROM gql.request('RETURN CASE ' ||
         repeat('WHEN FALSE THEN FALSE ', 1024) ||
@@ -7072,6 +7178,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     statement := 'MATCH (n:Reading) RETURN CASE ' ||
         repeat('WHEN SUM(2) = 1 THEN 0 WHEN n.Val = 3 THEN 4 ', 512) ||
         'WHEN SUM(2) = 2 THEN 8 WHEN COUNT(1/(n.Val-42)) = 0 THEN 9 ELSE 0 END AS total ORDER BY total';
@@ -7086,6 +7193,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     statement := 'MATCH (n:Reading)-[e:LINK]->() RETURN CASE ' ||
         repeat('WHEN COUNT(DISTINCT n) = 0 THEN 0 WHEN n.Val = 3 THEN 4 ', 512) ||
         'WHEN COUNT(e) = 1 THEN 8 ELSE 0 END AS total ORDER BY total';
@@ -7136,6 +7244,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     statement := 'MATCH (n:Reading) RETURN CASE ' ||
         repeat('WHEN EXISTS { (:Reading) } AND AVG(2) = 3 THEN 4 ' ||
             'WHEN COUNT(n) = 0 AND EXISTS { RETURN 1/(n.Val-42) AS bad } THEN 5 ', 600) ||
@@ -7151,6 +7260,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     statement := 'MATCH (n:Reading) RETURN CASE ' ||
         repeat('WHEN (NOT EXISTS { (:Reading) } OR EXISTS { (n)-[:LINK]->(:Absent) }) AND AVG(2) = 2 THEN 3 ', 600) ||
         'WHEN (EXISTS { (:Reading) } OR EXISTS { RETURN 1/(n.Val-42) AS bad }) ' ||
@@ -7168,6 +7278,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     SELECT 'MATCH (n:Reading) RETURN CASE ' ||
         string_agg(format('WHEN EXISTS { MATCH (%1$s:Reading) WHERE %1$s.Val = 3 ' ||
             'RETURN %1$s.Val AS val ORDER BY val } AND n.Val = 42 THEN 4 ',
@@ -7258,6 +7369,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - values not comparable', detail;
     END;
+    ROLLBACK;
     SELECT 'MATCH (n:Reading) RETURN CASE ' ||
         string_agg(format('WHEN EXISTS { MATCH (q:Reading) WHERE q.Val = 3 ' ||
             'RETURN 1/COALESCE(q."missing %1$s", q."missing %1$s", 0) AS val } ' ||
@@ -7282,6 +7394,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     SELECT 'MATCH (n:Reading) RETURN CASE ' ||
         string_agg(format('WHEN EXISTS { MATCH (q:Reading) ' ||
             'WHERE q."left %1$s" = COALESCE(q."right %1$s", q."right %1$s") + 0 RETURN q } ' ||
@@ -7420,6 +7533,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - invalid value type', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request(replace(statement, 'q.Val + 2 * 4 - 2',
             'q.missing / 0 + 1 / 0')) AS q(total numeric);
@@ -7428,6 +7542,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     statement := replace(statement, ' = 48 RETURN q', ' + q.zero = 48 RETURN q');
     ASSERT pg_temp.check_child_match_flags(statement,514)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
@@ -7443,6 +7558,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     statement := replace(replace(statement, 'q.Val ', 'q.Val * q.Val '),
         '= 48 RETURN q', '= 1770 RETURN q');
     ASSERT pg_temp.check_child_match_flags(statement,514)
@@ -7459,6 +7575,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     statement := 'MATCH (n:Reading) RETURN CASE ' ||
         repeat('WHEN EXISTS { MATCH (q:Reading) WHERE q.Val / 2 * q.Val = 1764 RETURN q } THEN 4 ', 520) ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE q.Val / 1 * q.Val = 1764 RETURN q } THEN 8 ELSE 0 END AS total';
@@ -7486,6 +7603,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     SELECT 'MATCH (n:Reading) RETURN CASE ' ||
         string_agg(format('WHEN EXISTS { MATCH (q:Reading) WHERE 2 * q.Val %s = 69 RETURN q } THEN 4 ',
             (SELECT string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '+ 0' ELSE '/ 1' END, ' ' ORDER BY bit)
@@ -7506,6 +7624,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     statement := 'MATCH (n:Reading) RETURN CASE ' ||
         repeat('WHEN EXISTS { MATCH (q:Reading) WHERE 2 * q.Val = 42 RETURN q } THEN 4 ', 520) ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE 2 / 2 * q.Val = 42 RETURN q } THEN 8 ELSE 0 END AS total';
@@ -7534,6 +7653,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     SELECT 'MATCH (n:Reading) RETURN CASE ' ||
         string_agg(format('WHEN EXISTS { MATCH (q:Reading) WHERE n.Val + q.Val %s + q.zero * 1.0 = 126 RETURN q } THEN 4 ',
             (SELECT string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '+ 0' ELSE '/ 1' END, ' ' ORDER BY bit)
@@ -7554,6 +7674,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     SELECT 'MATCH (n:Reading) RETURN CASE ' ||
         string_agg(format('WHEN EXISTS { MATCH (q:Reading) WHERE (n.Val + (q.Val %s)) = 126 RETURN q } THEN 4 ',
             (SELECT string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '+ 0' ELSE '/ 1' END, ' ' ORDER BY bit)
@@ -7577,6 +7698,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     SELECT 'MATCH (n:Reading) RETURN CASE ' ||
         string_agg(format('WHEN EXISTS { MATCH (q:Reading) WHERE 2 + n.Val + (q.Val %s) = 0 RETURN q } THEN 4 ',
             (SELECT string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '+ 0 * -1 * -1' ELSE '/ 1 * -1 * -1' END,
@@ -7610,6 +7732,7 @@ BEGIN
         ASSERT SQLERRM = 'GQL numeric expression requires a numeric operand'
             AND detail = 'Status: error: data exception - invalid value type', ARRAY[SQLERRM, detail];
     END;
+    ROLLBACK;
     SELECT 'MATCH (n:Reading) RETURN CASE ' ||
         string_agg(format('WHEN EXISTS { MATCH (q:Reading) WHERE (q.Val * %s %s) = 0 RETURN q } THEN 4 ',
             CASE WHEN i = 514 THEN '2147483648'
@@ -7673,6 +7796,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                     ASSERT detail = 'Status: error: data exception - division by zero', detail;
                 END;
+                ROLLBACK;
             ELSE
                 ASSERT (SELECT total = 0 FROM gql.request(replace(statement, '(8 / 2)', '(8 / 1)'))
                     AS q(total numeric)), 'the searched CASE uses its own reached comparison operands';
@@ -7748,6 +7872,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                     ASSERT detail = 'Status: error: data exception - division by zero', detail;
                 END;
+                ROLLBACK;
             ELSE
                 ASSERT (SELECT total = 0 FROM gql.request(replace(statement, shape.before, shape.after))
                     AS q(total numeric)), 'changing only the reached arithmetic removes the match';
@@ -7787,6 +7912,8 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
+    SET LOCAL pg_gql.legacy_vertical_subexpressions = on;
     statement := 'MATCH (n:Reading) RETURN CASE WHEN n.active THEN 4 ELSE COUNT(COALESCE(' ||
         repeat('NULLIF(n.Val,n.Val),', 512) || '1/(n.Val-42))) + 1 END AS total';
     ASSERT (SELECT total = 4 FROM gql.request(statement) AS q(total numeric)),
@@ -7804,6 +7931,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT hit FROM gql.request('MATCH (n:Reading) RETURN COALESCE(' ||
         repeat('NULLIF(1=1,TRUE),', 512) ||
         'EXISTS { RETURN n.active AS captured }) AS hit') AS q(hit boolean)),
@@ -7923,6 +8051,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END;
     DECLARE
         prefix constant text := 'RETURN CASE ';
@@ -7945,6 +8074,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END;
     DECLARE
         prefix constant text := 'RETURN CASE ';
@@ -7977,6 +8107,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END;
     DECLARE
         prefix constant text := 'RETURN CASE ';
@@ -8012,6 +8143,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END;
     ASSERT (SELECT hit IS NULL FROM gql.request('MATCH (n:Reading) RETURN CASE ' ||
         (SELECT string_agg(format($gql$WHEN EXISTS {
@@ -8051,6 +8183,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END;
     ASSERT (SELECT hit FROM gql.request('MATCH (n:Reading) RETURN CASE ' ||
         'WHEN EXISTS { MATCH (n:Reading {Val: 0}) RETURN 1/(n.Val - 42) AS v } THEN TRUE ' ||
@@ -8085,6 +8218,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                 ASSERT detail = 'Status: error: data exception - division by zero', detail;
             END;
+            ROLLBACK;
         END LOOP;
     END;
     DECLARE
@@ -8111,6 +8245,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END;
     DECLARE
         prefix constant text := 'MATCH (n:Reading) WHERE CASE ';
@@ -8133,6 +8268,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - substring error', detail;
         END;
+        ROLLBACK;
     END;
     DECLARE
         prefix constant text := 'MATCH (n:Reading) RETURN CASE ';
@@ -8155,6 +8291,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END;
     ASSERT (SELECT hit FROM gql.request('RETURN CASE ' ||
         (SELECT string_agg(format($gql$WHEN EXISTS { MATCH (n:Reading) WHERE n.val = 'a\u0000%s' RETURN n } THEN FALSE
@@ -8199,6 +8336,7 @@ BEGIN
         RAISE EXCEPTION 'a reached shared division did not report a zero divisor';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT hit = 1 FROM gql.request('RETURN CASE ' ||
         (SELECT string_agg(format('WHEN EXISTS { RETURN %sE0/%s AS val } THEN %s ',
                                   i, CASE WHEN i = 1 THEN 1 ELSE 0 END, i), '' ORDER BY i)
@@ -8219,6 +8357,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     SELECT 'RETURN CASE ' ||
         string_agg(format('WHEN FALSE AND EXISTS { RETURN 2 %1$s AS x, 1 / 0 %1$s AS y, 1E0 / 0E0 AS z } THEN 4 ',
             (SELECT string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '+ 0' ELSE '* 1' END, ' ' ORDER BY bit)
@@ -8235,6 +8374,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     SELECT 'RETURN CASE ' ||
         string_agg(format('WHEN FALSE AND EXISTS { RETURN -(1 / 0 %s) AS v } THEN 4 ',
             (SELECT string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '+ 0' ELSE '* 1' END, ' ' ORDER BY bit)
@@ -8251,6 +8391,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     SELECT 'MATCH (n:Reading) OPTIONAL MATCH (q:Absent) RETURN CASE ' ||
         string_agg(format('WHEN FALSE AND EXISTS { MATCH (:Reading) WHERE FALSE%s RETURN 1/0 AS v } THEN 4 ',
             (SELECT string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN ' AND FALSE' ELSE ' OR FALSE' END,
@@ -8276,6 +8417,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     DECLARE
         prefix constant text := 'RETURN CASE WHEN EXISTS { (:Absent {Val: 12345}) } THEN FALSE ';
         arm constant text := 'WHEN EXISTS {
@@ -8295,6 +8437,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
         END;
+        ROLLBACK;
     END;
     statement := 'CASE ' ||
         (SELECT string_agg(format($gql$WHEN EXISTS {
@@ -8313,6 +8456,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - substring error', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT hit FROM gql.request('MATCH (n:Reading) WHERE ' || statement || ' RETURN TRUE AS hit')
             AS q(hit boolean))
         AND (SELECT hit FROM gql.request('MATCH (n:Reading WHERE ' || statement || ') RETURN TRUE AS hit')
@@ -8517,6 +8661,7 @@ BEGIN
         RAISE EXCEPTION 'a reached late comparand of a compiled WHEN was not evaluated';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('MATCH (n:Absent) RETURN COALESCE(TRUE,' ||
             repeat('NULL,', 1024) || 'EXISTS { RETURN missing AS missing }) AS hit') AS q(hit boolean);
@@ -8555,6 +8700,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - invalid value type', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('MATCH (n:Reading) WHERE ' ||
             repeat($gql$LEFT(n.val,2) = 'a\u0000' AND $gql$, 512) ||
@@ -8564,6 +8710,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - invalid value type', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT hit FROM gql.request('MATCH (n:Reading) WHERE ' ||
         repeat($gql$n.val || 'e' || '\u0301' = 'a\u0000b\u00E9' AND $gql$, 512) ||
         $gql$(n.val || 'x' || n.missing) IS NULL RETURN TRUE AS hit$gql$) AS q(hit boolean)),
@@ -8586,6 +8733,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid value type', detail;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT hit FROM gql.request('MATCH (n:Reading) WHERE ' ||
         repeat('n.val || $suffix <> n.phrase AND ', 9000) || 'n.active RETURN TRUE AS hit',
@@ -8601,6 +8749,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - invalid value type', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('MATCH (n:Reading) WHERE ' ||
             repeat('n.Val >= 42 AND ', 512) || 'n.active = 42 RETURN TRUE AS hit') AS q(hit boolean);
@@ -8609,6 +8758,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - values not comparable', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('MATCH (n:Reading)-[:LINK]->(m) WHERE ' ||
             repeat('n.active = TRUE AND n.explicit_null IS NULL AND ', 512) ||
@@ -8618,6 +8768,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - values not comparable', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT hit FROM gql.request(
         'MATCH (n:Reading)-[:LINK]->(m) WHERE (' ||
         repeat('n.missing AND n.active OR ', 512) ||
@@ -8631,6 +8782,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - invalid value type', detail;
     END;
+    ROLLBACK;
     ASSERT (SELECT hit FROM gql.request(format(
         'RETURN EXISTS { (:%sReading) } AS hit', repeat('Reading&!Reading|', 10000)))
         AS q(hit boolean)), 'a large mixed filter reaches its last alternative without expanding into SQL';
@@ -8676,6 +8828,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', detail || ': ' || statement;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT hits = 1 FROM gql.request(
         'MATCH (n) RETURN COUNT(DISTINCT n.metric) AS hits GROUP BY ()') AS q(hits bigint)),
@@ -8780,8 +8933,8 @@ BEGIN
 
     PERFORM gql.execute_ddl('DROP GRAPH typed_open DROP GRAPH legacy_closed DROP GRAPH legacy_sql');
     REVOKE USAGE ON SCHEMA gql FROM gql_typed_reader;
+    ALTER ROLE gql_typed_reader RESET pg_gql.home_graph;
 END $$;
-ROLLBACK;
 DROP FUNCTION pg_temp.check_child_match_flags(text,integer,integer,text);
 DO $$
 DECLARE
@@ -8871,8 +9024,7 @@ BEGIN
             AS t(e gql.typed_edge_value)), 'an edge in the previous layout remains directed';
     PERFORM gql.execute_ddl('DROP GRAPH old_typed');
 END $$;
-BEGIN;
-SET LOCAL statement_timeout = '10s';
+SET statement_timeout = '10s';
 DO $$
 DECLARE
     g text;
@@ -9005,6 +9157,7 @@ BEGIN
         IF g = 'fixed_product_native' THEN
             UPDATE fixed_product_native.edges SET directed = false WHERE id = '12';
         END IF;
+        COMMIT;
         EXECUTE format('ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO %L', g);
         PERFORM gql.request('SESSION CLOSE');
         ASSERT NOT EXISTS (
@@ -9052,6 +9205,7 @@ BEGIN
             RAISE EXCEPTION 'a late packed identity mismatch hid the reached qualifier error';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         ASSERT (SELECT count(*) = 1 AND bool_and(z_absent)
             FROM gql.request('OPTIONAL MATCH (a:Absent) OPTIONAL MATCH ' || pattern ||
                 ' RETURN z IS NULL AS z_absent') AS t(z_absent boolean)),
@@ -9205,6 +9359,7 @@ BEGIN
             RAISE EXCEPTION 'a dense shorthand identity mismatch hid a reached inline qualifier';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         linked := replace(dense_captures, '(c1600)', '()') || ', (c1600:SharedTarget)';
         ASSERT (SELECT same_hit AND NOT different_hit FROM gql.request('MATCH ' || linked ||
             ' RETURN EXISTS { MATCH ' || linked || ' RETURN TRUE AS witness } AS same_hit, EXISTS { ' ||
@@ -9219,6 +9374,7 @@ BEGIN
             RAISE EXCEPTION 'a dense enclosing mismatch hid a reached qualifier';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         ASSERT (SELECT count(*) = 3 AND count(*) FILTER (WHERE hit) = 1
             FROM gql.request('MATCH (a:Anchor|Independent) RETURN EXISTS { MATCH ' || pattern ||
                 ' WHERE COALESCE(a.missing, 1) = 1 MATCH (:Anchor) RETURN TRUE AS witness } AS hit')
@@ -9230,6 +9386,7 @@ BEGIN
             RAISE EXCEPTION 'a missed enclosing identity hid a reached qualifier in the wide inner clause';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         FOREACH linked IN ARRAY ARRAY[repeated_branch, replace(repeated_branch, '<-[e:Branch]-', '-[e:Branch]-')] LOOP
             ASSERT (SELECT NOT hit FROM gql.request('RETURN EXISTS { ' || linked ||
                 ', (:Anchor)-[:Absent]->() } AS hit') AS t(hit boolean)),
@@ -9244,6 +9401,7 @@ BEGIN
             RAISE EXCEPTION 'inherited identity was applied before the reached qualifier';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request('RETURN EXISTS { MATCH ' || pattern ||
                 ' WHERE GRAPH_ID(e) = 10 OR 1 / 0 > 0 RETURN TRUE AS witness } AS hit')
@@ -9251,6 +9409,7 @@ BEGIN
             RAISE EXCEPTION 'a reached later qualifier was skipped';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         ASSERT (SELECT count(*) = 1 AND bool_and(z_absent)
             FROM gql.request('OPTIONAL MATCH ' || replace(pattern, ':Step&!Absent', ':Absent') ||
                 ' WHERE 1 / 0 > 0 RETURN z IS NULL AS z_absent') AS t(z_absent boolean)),
@@ -9270,6 +9429,7 @@ BEGIN
                 WHERE id = '9223372036854775807';
             UPDATE fixed_product_jsonb.edges SET properties = '{"rank":3,"tag":"s"}' WHERE id = '20';
         END IF;
+        COMMIT;
         ASSERT (SELECT array_agg(edge_id::bigint) = ARRAY[9223372036854775807::bigint]
             FROM gql.request(dense_match || ' ORDER BY ' || dense_keys ||
                 ', e.rank DESC NULLS LAST LIMIT 1 MATCH (n3600) RETURN GRAPH_ID(e) AS edge_id')
@@ -9291,6 +9451,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable', detail;
         END;
+        ROLLBACK;
         IF g = 'fixed_product_native' THEN
             refs := ARRAY[
                 ROW('nodeRef', gql.pack_node_reference(g, '2'))::gql.parameter,
@@ -9327,6 +9488,7 @@ BEGIN
             RESET SESSION AUTHORIZATION;
             ALTER TABLE fixed_product_native.edges ENABLE ROW LEVEL SECURITY;
             CREATE POLICY visible_edges ON fixed_product_native.edges TO gql_typed_reader USING (directed);
+            COMMIT;
             SET LOCAL SESSION AUTHORIZATION gql_typed_reader;
             ASSERT (SELECT count(*) = 6 AND bool_and(edge_id <> '12')
                 FROM gql.request('MATCH ' || pattern || projection)
@@ -9343,6 +9505,7 @@ BEGIN
             EXCEPTION WHEN SQLSTATE '42000' THEN
                 ASSERT SQLERRM LIKE '%row-level security policy for table "edges"%';
             END;
+            ROLLBACK;
             SET LOCAL row_security = on;
             RESET SESSION AUTHORIZATION;
             ALTER TABLE fixed_product_native.nodes ENABLE ROW LEVEL SECURITY;
@@ -9382,6 +9545,11 @@ BEGIN
             END LOOP;
             PERFORM gql.request('SESSION CLOSE');
             RESET SESSION AUTHORIZATION;
+            ROLLBACK;
+            ALTER TABLE fixed_product_native.edges DISABLE ROW LEVEL SECURITY;
+            DROP POLICY visible_edges ON fixed_product_native.edges;
+            REVOKE USAGE ON SCHEMA gql FROM gql_typed_reader;
+            ALTER ROLE gql_typed_reader RESET pg_gql.home_graph;
         END IF;
     END LOOP;
 END $$;
@@ -10008,6 +10176,8 @@ BEGIN
         EXCEPTION WHEN division_by_zero THEN
             NULL;
         END;
+        ROLLBACK;
+        SET LOCAL pg_gql.legacy_vertical_subexpressions = on;
         BEGIN
             PERFORM * FROM gql.request(
                 'RETURN CASE ' ||
@@ -10019,6 +10189,8 @@ BEGIN
         EXCEPTION WHEN division_by_zero THEN
             NULL;
         END;
+        ROLLBACK;
+        SET LOCAL pg_gql.legacy_vertical_subexpressions = on;
         BEGIN
             PERFORM * FROM gql.request(
                 'RETURN CASE ' ||
@@ -10030,6 +10202,8 @@ BEGIN
         EXCEPTION WHEN division_by_zero THEN
             NULL;
         END;
+        ROLLBACK;
+        SET LOCAL pg_gql.legacy_vertical_subexpressions = on;
         SELECT * INTO elem_row
         FROM gql.request(
             'RETURN CASE ' ||
@@ -10640,10 +10814,10 @@ BEGIN
         PERFORM gql.request('SESSION CLOSE');
     END LOOP;
     SET LOCAL pg_gql.legacy_vertical_subexpressions = off;
+    PERFORM gql.execute_ddl('DROP GRAPH fixed_product_native DROP GRAPH fixed_product_jsonb');
 END $$;
-ROLLBACK;
+RESET statement_timeout;
 
-BEGIN;
 DO $$
 DECLARE
     detail text;
@@ -10775,6 +10949,16 @@ BEGIN
         WHEN feature_not_supported THEN NULL;
     END;
 
+    -- Check the JSONB expression while its mutation fixture still exists.
+    ASSERT (SELECT ok FROM gql.query(
+        'gd01_req_g',
+        'MATCH (p:Person) WHERE p.name = ''alice'' AND (TRUE XOR FALSE) ' ||
+        'RETURN (ABS(-p.score) = 10 AND MOD(p.score + 7, 5) = 2 AND ' ||
+        '        FLOOR(p.score + 0.7) = 10 AND CEIL(p.score + 0.3) = 11 AND ' ||
+        '        SQRT(p.score - 1) = 3 AND POWER(2, 3) = 8 AND LN(1) = 0 AND ' ||
+        '        BTRIM(p.name, ''ae'') = ''lic'' AND TRIM(BOTH ''a'' FROM p.name) = ''lice'') AS ok'
+    ) AS t(ok boolean));
+
     BEGIN
         SET LOCAL transaction_read_only = on;
         PERFORM gql.request('INSERT (:Person {name: ''ro''})');
@@ -10784,6 +10968,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: invalid transaction state - read-only GQL-transaction';
     END;
+    ROLLBACK;
 
     ALTER ROLE CURRENT_USER RESET pg_gql.home_graph;
     PERFORM gql.request('SESSION CLOSE');
@@ -10875,6 +11060,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - trim error', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('RETURN TRIM(BOTH '''' FROM ''abba'') AS v') AS t(v text);
         RAISE EXCEPTION 'expected 22027 for empty explicit TRIM character';
@@ -10883,6 +11069,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - trim error', detail;
     END;
+    ROLLBACK;
 
     -- GE07: Boolean XOR in predicate and scalar value expressions
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
@@ -10956,6 +11143,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('RETURN MOD(1.5, 1) AS v') AS t(v numeric);
         RAISE EXCEPTION 'expected 42000 for non-integer MOD operand';
@@ -10970,6 +11158,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid argument for power function', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('RETURN POWER(0, -1) AS v') AS t(v float8);
         RAISE EXCEPTION 'expected 2201F for POWER(0, -1)';
@@ -10978,6 +11167,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid argument for power function', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('RETURN POWER(-2, 0.5) AS v') AS t(v float8);
         RAISE EXCEPTION 'expected 2201F for negative base with non-integer exponent';
@@ -10986,6 +11176,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid argument for power function', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('RETURN LN(0) AS v') AS t(v float8);
         RAISE EXCEPTION 'expected 2201E for LN(0)';
@@ -10994,6 +11185,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid argument for natural logarithm', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('RETURN LOG(1, 8) AS v') AS t(v float8);
         RAISE EXCEPTION 'expected 2201E for LOG with base 1';
@@ -11002,6 +11194,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - invalid argument for natural logarithm', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('RETURN COT(0) AS v') AS t(v float8);
         RAISE EXCEPTION 'expected 22012 for COT(0)';
@@ -11010,6 +11203,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('RETURN ASIN(2) AS v') AS t(v float8);
         RAISE EXCEPTION 'expected 22003 for ASIN(2)';
@@ -11018,8 +11212,9 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
     END;
+    ROLLBACK;
 
-    -- Verify open-property evaluation of GF01-GF03, GF05-GF06, GE07 over both typed-open and JSONB graphs
+    -- Verify the corresponding open-property functions over a typed-open graph.
     PERFORM gql.request('CREATE GRAPH gf_typed_g ANY');
     INSERT INTO gf_typed_g._ids (id, kind) VALUES ('1', 'n');
     INSERT INTO gf_typed_g.nodes (id, labels, properties)
@@ -11045,14 +11240,6 @@ BEGIN
         '        CEIL(n.f) = -2 AND SQRT(n.p + 1) = 3 AND POWER(n.b, 3) = 8 AND ' ||
         '        ABS(LOG(n.b, n.p) - 3) < 1e-12 AND BTRIM(n.s, ''x'') = ''hi'' AND ' ||
         '        TRIM(BOTH ''x'' FROM n.s) = ''hi'' AND (n.t XOR n.u) = TRUE) AS ok'
-    ) AS t(ok boolean));
-    ASSERT (SELECT ok FROM gql.query(
-        'gd01_req_g',
-        'MATCH (p:Person) WHERE p.name = ''alice'' AND (TRUE XOR FALSE) ' ||
-        'RETURN (ABS(-p.score) = 10 AND MOD(p.score + 7, 5) = 2 AND ' ||
-        '        FLOOR(p.score + 0.7) = 10 AND CEIL(p.score + 0.3) = 11 AND ' ||
-        '        SQRT(p.score - 1) = 3 AND POWER(2, 3) = 8 AND LN(1) = 0 AND ' ||
-        '        BTRIM(p.name, ''ae'') = ''lic'' AND TRIM(BOTH ''a'' FROM p.name) = ''lice'') AS ok'
     ) AS t(ok boolean));
 
     ALTER ROLE CURRENT_USER RESET pg_gql.home_graph;
@@ -11647,8 +11834,8 @@ RETURN @'a\nb''c' AS s1, // inline comment
             $gql$) AS t(b_name jsonb));
 
     PERFORM gql.drop_graph('annex_d_bc');
+    ROLLBACK;
 END $$;
-ROLLBACK;
 
 DROP ROLE gql_typed_reader;
 DROP EXTENSION pg_gql;

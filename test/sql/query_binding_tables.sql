@@ -237,7 +237,7 @@ END $inline_next$;
 
 -- §§9.2, 10.3, 15.2. A child imports the computed VALUE, not the
 -- initializer or any other field needed by the defining procedure.
-BEGIN;
+-- §4.6.2 D5. End the transaction outside each exception block before the next procedure.
 DO $inline_value$
 DECLARE
     q text;
@@ -313,18 +313,20 @@ BEGIN
         RAISE EXCEPTION 'initializer skipped by empty result';
     EXCEPTION WHEN SQLSTATE '22012' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('CALL { VALUE v TYPED INT8=200 RETURN 1 AS y } RETURN y') t(y numeric);
         RAISE EXCEPTION 'unused out-of-range assignment skipped';
     EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('CALL { VALUE v TYPED INT NOT NULL=NULL RETURN 1 AS y } RETURN y') t(y numeric);
         RAISE EXCEPTION 'unused required VALUE accepted NULL';
     EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
     END;
+    ROLLBACK;
 END $inline_value$;
-ROLLBACK;
 
 -- §§14.8, 20.17 and 22.18. Compute the list element type once, across
 -- all branches, and keep the position variable out of that calculation.
@@ -474,7 +476,6 @@ BEGIN
 END $for_fixed_record$;
 
 -- §§14.5 and 19.4. An inline CALL can begin an explicit EXISTS query.
-BEGIN;
 DO $call_first_exists$
 DECLARE
     test record;
@@ -484,6 +485,7 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH call_first_probe');
     PERFORM gql.request('INSERT (:N&Single {k:1}),(:N {k:2}),(:N {k:3})');
     PERFORM gql.request('MATCH (a:Single),(b:N) WHERE b.k=2 INSERT (a)-[:R]->(b)');
+    COMMIT;
     FOR test IN SELECT * FROM (VALUES
         ('RETURN EXISTS { CALL { RETURN 1 AS item } RETURN item } AS v', ARRAY[true]),
         ('RETURN EXISTS { CALL { RETURN 1 AS item LIMIT 0 } RETURN item } AS v', ARRAY[false]),
@@ -570,6 +572,7 @@ BEGIN
         EXCEPTION WHEN OTHERS THEN
             ASSERT SQLSTATE = test.code AND SQLERRM = test.message,test.q;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM FROM gql.request('RETURN EXISTS { LIMIT $p CALL { RETURN 1/0 AS item } RETURN item } AS v',
@@ -577,6 +580,7 @@ BEGIN
         RAISE EXCEPTION 'invalid initial CALL page count accepted';
     EXCEPTION WHEN SQLSTATE '22G02' THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT NOT v FROM gql.request('RETURN EXISTS { LIMIT $p CALL {
         RETURN 1/0 AS item } RETURN item } AS v',
         ARRAY[ROW('p',gql.pack_property_scalar(0))::gql.parameter]) AS t(v boolean));
@@ -586,7 +590,6 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH call_first_probe');
 END $call_first_exists$;
-ROLLBACK;
 
 -- §4.15.4 and §16.3. A projected alias replaces a node value while
 -- two inherited bindings still supply the hidden ordering expressions.
@@ -1804,7 +1807,7 @@ BEGIN
            = ARRAY[strpos(q,'ORDER BY z, ')+length('ORDER BY z, ')],q;
 END $sort_bindings$;
 
-BEGIN;
+CREATE TEMP TABLE before_nodes AS SELECT id FROM bag.nodes;
 DO $order_domains$
 DECLARE
     hi constant numeric := (repeat('9',131072) || '.' || repeat('9',16383))::numeric;
@@ -1838,6 +1841,7 @@ BEGIN
     ASSERT (SELECT count(*) = 3 FROM gql.request(
         'MATCH (n:S) RETURN DISTINCT n.s AS s') AS t(s gql.property_scalar));
     PERFORM gql.request('INSERT (:M {i:1,x:TRUE}),(:M {i:2,x:1}),(:M {i:3,x:''text''})');
+    COMMIT;
     FOR stmt IN VALUES
         ('MATCH (n:M) RETURN DISTINCT n ORDER BY n.x'),
         ('MATCH (n:M) RETURN DISTINCT * ORDER BY n.i,n.x LIMIT 0')
@@ -1847,6 +1851,7 @@ BEGIN
             RAISE EXCEPTION 'incomparable element properties accepted in %',stmt;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     FOR stmt IN VALUES
         ('MATCH (n:M) ORDER BY n.x RETURN CAST(n.i AS INT) AS i'),
@@ -1866,16 +1871,17 @@ BEGIN
             RAISE EXCEPTION 'incomparable values accepted in %',stmt;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $order_domains$;
-ROLLBACK;
+DELETE FROM bag.nodes WHERE id NOT IN (SELECT id FROM pg_temp.before_nodes);
+DROP TABLE pg_temp.before_nodes;
 
 CREATE FUNCTION pg_temp.check_request_context() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_request_context' LANGUAGE C;
 
 -- §4.8.1–2. The same prepared call must not reuse a result or a
 -- diagnostic from an earlier evaluation, including after an exception.
-BEGIN;
 DO $result_sites$
 DECLARE
     stmt text;
@@ -1895,6 +1901,7 @@ BEGIN
                 RAISE EXCEPTION 'suppressed a failing result evaluation';
             EXCEPTION WHEN division_by_zero THEN NULL;
             END;
+            ROLLBACK;
             stmt := 'MATCH (w:Missing) RETURN TRUE AS ok';
         END IF;
         SELECT count(*),bool_and(t.ok) INTO n,ok FROM gql.request(stmt) t(ok boolean);
@@ -1911,7 +1918,6 @@ BEGIN
     ASSERT (SELECT count(*)=3 FROM gql.request('MATCH (w:N) RETURN w AS v')
         t(v gql.typed_node_value));
 END $result_sites$;
-ROLLBACK;
 
 -- §4.17.1 D4. An SQL cursor retains the published rows while another
 -- request evaluates fresh working sites with its own arguments.
@@ -2215,7 +2221,6 @@ END $parameter_sources$;
 CREATE FUNCTION pg_temp.check_site_types() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_site_types' LANGUAGE C;
 
-BEGIN;
 DO $site_types$
 DECLARE
     ty text;
@@ -2230,6 +2235,7 @@ BEGIN
             RAISE EXCEPTION 'accepted a non-null excess element for %',ty;
         EXCEPTION WHEN SQLSTATE '2202F' THEN NULL;
         END;
+        ROLLBACK;
         ASSERT (SELECT x FROM gql.request('LET x TYPED '||ty||' | LIST<FLOAT> = [1,2]
             RETURN x IS TYPED LIST<FLOAT> AS x') t(x boolean)),ty;
         ASSERT (SELECT x = '{"v":[1]}'::jsonb FROM gql.request(
@@ -2238,7 +2244,6 @@ BEGIN
     ASSERT (SELECT x FROM gql.request('RETURN [1,TRUE] IS TYPED LIST[2] AS x') t(x boolean));
     ASSERT (SELECT x FROM gql.request('RETURN [1,2] IS TYPED LIST[1]|LIST[2] AS x') t(x boolean));
 END $site_types$;
-ROLLBACK;
 
 -- §22.16, ID022. Keep UCS_BASIC inside the request even when the host
 -- asks for case-insensitive output and regards distinct spellings as equal.
@@ -2272,7 +2277,6 @@ END $default_order$;
 
 -- §20.21 SR 2, GR 3 and 5. Monadic minus checks the declared factor
 -- domain, including when the host carrier is wider than the GQL type.
-BEGIN;
 DO $factor_bounds$
 DECLARE
     expr text;
@@ -2285,6 +2289,7 @@ BEGIN
             RAISE EXCEPTION 'missed unary overflow in %',expr;
         EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     FOREACH expr IN ARRAY ARRAY['-CAST(-9223372036854775808 AS INT64)', '-CAST(1 AS UINT32)'] LOOP
         BEGIN
@@ -2292,6 +2297,7 @@ BEGIN
             RAISE EXCEPTION 'missed bigint overflow in %',expr;
         EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     FOREACH expr IN ARRAY ARRAY['-CAST(1 AS UINT64)', '-CAST(-128 AS INT8) + 1'] LOOP
         BEGIN
@@ -2299,12 +2305,14 @@ BEGIN
             RAISE EXCEPTION 'missed intermediate overflow in %',expr;
         EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM FROM gql.request('RETURN -CAST(-128 AS INT8) = 128 AS x') t(x boolean);
         RAISE EXCEPTION 'lost unary bounds in comparison';
     EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT a = 0 AND b = 127 AND c = -128 AND d = -1.20 AND scale(d) = 2
         FROM gql.request('RETURN -CAST(0 AS UINT8) AS a, -CAST(-127 AS INT8) AS b,
                           +CAST(-128 AS INT8) AS c, -CAST(1.20 AS DECIMAL(4,2)) AS d')
@@ -2344,6 +2352,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range';
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT a=127 AND b=0 AND c=128 AND d=7 AND e IS NULL
         FROM gql.request('RETURN CAST(-127 AS INT8) AS x,CAST(0 AS UINT8) AS y,
@@ -2351,10 +2360,8 @@ BEGIN
             NEXT RETURN -x AS a,-y AS b,-(z+0) AS c,CASE WHEN FALSE THEN -z ELSE 7 END AS d,-u AS e')
             t(a int,b int,c numeric,d numeric,e int));
 END $factor_inputs$;
-ROLLBACK;
 
 -- Mandatory profile. No explicit cast, closed schema, group or NEXT.
-BEGIN;
 DO $factor_primary$
 DECLARE
     q text;
@@ -2363,6 +2370,7 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH factor_core ANY');
     PERFORM gql.request('SESSION SET GRAPH factor_core');
     PERFORM gql.request('INSERT (:N {k:-2147483648,u:-127,wide:-2147483649})');
+    COMMIT;
     q := 'MATCH (n:N) RETURN -MIN(n.u)=127 AS a,+MAX(n.k)=-2147483648 AS b,
         -MAX(n.wide)=2147483649 AS c';
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
@@ -2379,6 +2387,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range';
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT a IS NULL AND b IS NULL FROM gql.request(
         'MATCH (n:N) RETURN -MIN(n.missing) AS a,-MIN(n.k)+NULL AS b')
@@ -2386,11 +2395,9 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH factor_core');
 END $factor_primary$;
-ROLLBACK;
 
 -- §20.21 SR2 and GR3,5. MIN and MAX keep the primary's domain even
 -- inside an expression. A dyadic operation introduces a separate domain.
-BEGIN;
 DO $factor_extrema$
 DECLARE
     item record;
@@ -2399,6 +2406,7 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH factor_any ANY');
     PERFORM gql.request('SESSION SET GRAPH factor_any');
     PERFORM gql.request('INSERT (:N {k:-128,u:1,ok:-127})');
+    COMMIT;
     FOR item IN SELECT * FROM (VALUES
         ('RETURN -MIN(CAST(-128 AS INT8)) AS v','int'),
         ('RETURN -MAX(CAST(1 AS UINT64)) AS v','numeric'),
@@ -2420,6 +2428,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range',item.q;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT a=127 AND b=-128 AND c=128 AND d=7 FROM gql.request(
         'MATCH (n:N) RETURN -MIN(CAST(n.ok AS INT8)) AS a,+MAX(CAST(n.k AS INT8)) AS b,
@@ -2430,11 +2439,9 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH factor_any');
 END $factor_extrema$;
-ROLLBACK;
 
 -- Optional GG02. A closed graph carries its integer widths separately
 -- from JSONB. Long right-hand factors run in the deferred evaluator.
-BEGIN;
 DO $closed_factors$
 DECLARE
     expr text;
@@ -2444,6 +2451,7 @@ BEGIN
         NODE TYPE N LABEL N { k INT8, u UINT8, wide INT64, ok INT8 } }');
     PERFORM gql.request('SESSION SET GRAPH factor_closed');
     PERFORM gql.request('INSERT (:N {k:-128,u:1,wide:-2147483648,ok:-127})');
+    COMMIT;
     FOREACH expr IN ARRAY ARRAY['-n.k','-n.u','-(+n.k)','-n.k+0','-MIN(n.k)','-MAX(n.u)',
         '1 + -n.k'||repeat('+1',90),'1 * -n.k'||repeat('*1',540),
         '1 + -n.u'||repeat('+1',540),'CASE WHEN TRUE THEN -n.k ELSE 1 END',
@@ -2458,12 +2466,14 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range',expr;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM FROM gql.request('MATCH (n:N) WHERE -n.k=128 RETURN 1 AS v') t(v numeric);
         RAISE EXCEPTION 'missed closed property overflow in predicate';
     EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT a=127 AND b=2147483648 AND c=128 AND d=128 AND e=-1 AND f IS NULL
         FROM gql.request('MATCH (n:N) RETURN -n.ok AS a,-n.wide AS b,-(n.k+0) AS c,
             -CAST(n.k AS INT16) AS d,-CAST(n.u AS INT16) AS e,-n.k + CAST(NULL AS INT8) AS f')
@@ -2473,7 +2483,6 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH factor_closed');
 END $closed_factors$;
-ROLLBACK;
 
 -- §20.21. Approximate properties of an open graph retain their numeric
 -- domain through an extremum, a unary sign and conditional evaluation.
@@ -2552,7 +2561,6 @@ BEGIN
     PERFORM gql.request('INSERT (:M {k:1,x:TRUE}),(:M {k:2,x:1}),(:M {k:3,x:''abc''})');
 END $distinct_fields_setup$;
 
-BEGIN;
 DO $distinct_fields$
 DECLARE
     q text;
@@ -2580,6 +2588,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable',q;
         END;
+        ROLLBACK;
     END LOOP;
     q := 'MATCH (n:D) RETURN DISTINCT n.k AS k,n.x AS v';
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
@@ -2591,7 +2600,6 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT (SELECT count(*)=3 AND bool_and(c=1) FROM gql.request(q) t(c bigint));
 END $distinct_fields$;
-ROLLBACK;
 
 -- §§14.11 GR3–4, 22.11 GR2d and 22.12 GR2. Numerically equal rows
 -- have complementary exact/FLOAT tags. Keep one complete input row,
@@ -2654,7 +2662,8 @@ BEGIN
     PERFORM gql.request('DROP GRAPH distinct_whole_rows');
 END $distinct_whole_rows$;
 
-BEGIN;
+CREATE TEMP TABLE before_edges AS SELECT id FROM bag.edges;
+CREATE TEMP TABLE before_nodes AS SELECT id FROM bag.nodes;
 -- An anonymous MATCH has the same empty heading as the unit input.
 -- Each occurrence produces the same three values, including a typed
 -- NULL in the middle. An empty input contributes no representative.
@@ -2718,6 +2727,7 @@ BEGIN
                                 (:Triples {x:1,y:1}),(:Triples)');
     PERFORM gql.request('INSERT (:BadTriple {x:1,y:1,z:4}),(:BadTriple {x:2,z:3}),
                                 (:BadTriple {u:3,v:TRUE,w:2}),(:BadTriple {x:4,v:"s",w:1})');
+    COMMIT;
     SELECT array_agg(v ORDER BY v) INTO expected
     FROM unnest(variants||fixed||ARRAY['-:-:-']) AS t(v);
     -- Direct named MATCH and positive OFFSET are optional controls.
@@ -2785,6 +2795,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT detail='Status: error: data exception - values not comparable',q;
             END;
+            ROLLBACK;
             BEGIN
                 PERFORM FROM gql.request(nested) t(hit boolean);
                 RAISE EXCEPTION 'missing 22G04 in %',nested;
@@ -2792,6 +2803,7 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT detail='Status: error: data exception - values not comparable',nested;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $distinct_dynamic_rows$;
@@ -2813,6 +2825,7 @@ BEGIN
                                 (h)-[:Link]->(:Good {y:1e0}), (h)-[:Link]->(:Good)');
     PERFORM gql.request('INSERT (h:Owner)-[:Link]->(:Bad {x:1}), (h)-[:Link]->(:Bad),
                                 (h)-[:Link]->(:Bad {y:TRUE})');
+    COMMIT;
     src := 'MATCH (h:Owner)-[e:Link]->(n:Good),(:RepeatRow) RETURN ';
     FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
         rows_expected := CASE WHEN quantifier='DISTINCT ' THEN 4 ELSE 8 END;
@@ -2854,6 +2867,7 @@ BEGIN
             GET STACKED DIAGNOSTICS err=PG_EXCEPTION_DETAIL;
             ASSERT err='Status: error: data exception - values not comparable',q;
         END;
+        ROLLBACK;
         BEGIN
             PERFORM FROM gql.request(child) t(hit boolean);
             RAISE EXCEPTION 'missed field comparison in %',child;
@@ -2861,13 +2875,16 @@ BEGIN
             GET STACKED DIAGNOSTICS err=PG_EXCEPTION_DETAIL;
             ASSERT err='Status: error: data exception - values not comparable',child;
         END;
+        ROLLBACK;
     END LOOP;
 END $distinct_reference_rows$;
-ROLLBACK;
+DELETE FROM bag.edges WHERE id NOT IN (SELECT id FROM pg_temp.before_edges);
+DROP TABLE pg_temp.before_edges;
+DELETE FROM bag.nodes WHERE id NOT IN (SELECT id FROM pg_temp.before_nodes);
+DROP TABLE pg_temp.before_nodes;
 
 -- §22.12 GR2 f. The SQL btree order covers all tags but a GQL
 -- DISTINCT cannot silently rank incompatible dynamic values.
-BEGIN;
 DO $distinct_domains$
 DECLARE
     q text;
@@ -2899,6 +2916,7 @@ BEGIN
                 ASSERT detail = 'Status: error: data exception - values not comparable',q;
                 caught := caught+1;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     ASSERT caught = 35, caught::text;
@@ -2928,6 +2946,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable',q;
         END;
+        ROLLBACK;
         q := 'MATCH (n:M) RETURN DISTINCT n.k AS k, '||term||' AS v';
         BEGIN
             PERFORM FROM gql.request(q) t(k gql.property_scalar,v jsonb);
@@ -2936,6 +2955,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - values not comparable',q;
         END;
+        ROLLBACK;
         q := 'MATCH (n:D) RETURN DISTINCT '||term||' AS v';
         SELECT count(*) INTO n FROM gql.request(q) AS t(v jsonb);
         ASSERT n=3, q||' produced '||n;
@@ -2990,6 +3010,7 @@ BEGIN
                     ASSERT detail='Status: error: data exception - values not comparable',q;
                     seen := seen+1;
                 END;
+                ROLLBACK;
             END LOOP;
             q := 'MATCH (n:D) RETURN DISTINCT '||prefix||term||' AS v NEXT RETURN v';
             ASSERT (SELECT count(*)=CASE WHEN prefix='' AND term NOT LIKE '%n.k%' THEN 3 ELSE 6 END
@@ -2998,7 +3019,6 @@ BEGIN
     END LOOP;
     ASSERT seen=48;
 END $distinct_frames$;
-ROLLBACK;
 
 
 -- §§14.11 GR 3–4, 22.15. Compare the complete row after both
@@ -3218,7 +3238,6 @@ BEGIN
     PERFORM gql.drop_graph('projection_adapter');
 END $json_scalar_projection$;
 
-BEGIN;
 DO $table_joins$
 DECLARE
     prefix text;
@@ -3342,6 +3361,7 @@ BEGIN
     -- Complete equal headings with different declaration orders.
     -- A parallel anonymous edge supplies a second, indistinguishable occurrence.
     PERFORM gql.request('MATCH (a:S WHERE a.k=1)-[e:E WHERE e.k=1]->(b:T) INSERT (a)-[:E]->(b)');
+    COMMIT;
     FOREACH prefix IN ARRAY ARRAY[
         'MATCH (b:T),(a:S) MATCH (a)-[:E]->(b)',
         'MATCH (b:T),(a:S) MATCH (b)<-[:E]-(a)',
@@ -3380,6 +3400,7 @@ BEGIN
         EXCEPTION WHEN SQLSTATE '22012' OR SQLSTATE '22G04' THEN
             ASSERT SQLSTATE=item.column2, item.column1;
         END;
+        ROLLBACK;
     END LOOP;
     q := 'MATCH (a:Missing) MATCH (b:S) WHERE 1/0=0 RETURN TRUE AS v';
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
@@ -3388,7 +3409,6 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH join_rows');
 END $table_joins$;
-ROLLBACK;
 
 CREATE FUNCTION pg_temp.check_record_width(integer) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_record_width' LANGUAGE C STRICT;
@@ -5786,7 +5806,6 @@ BEGIN
             first_ref AS rows_value') r(same boolean,apart boolean,chosen boolean,rows_value jsonb));
 END $table_identity$;
 
-BEGIN;
 DO $table_evaluation$
 DECLARE
     skipped gql.parameter[] := ARRAY[
@@ -5811,6 +5830,7 @@ BEGIN
     EXCEPTION WHEN division_by_zero THEN
         NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM t FROM gql.request(
             'RETURN TABLE { RETURN 1/$divisor AS a } AS t',selected) r(t jsonb);
@@ -5818,8 +5838,8 @@ BEGIN
     EXCEPTION WHEN division_by_zero THEN
         NULL;
     END;
+    ROLLBACK;
 END $table_evaluation$;
-ROLLBACK;
 
 SELECT gql.request('DROP GRAPH table_query_probe SESSION CLOSE');
 

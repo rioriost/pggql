@@ -406,7 +406,7 @@ BEGIN
 END $$;
 -- §§9.2, 16.3 and 22.4. Qualify a path in the incoming occurrence
 -- before selecting its rank. The long route wins only at cutoff 2.
-BEGIN;
+-- §4.6.2 D5. Save each graph fixture before queries that must fail.
 DO $incoming_path_rank$
 DECLARE
     vertex gql.graphid[] := ARRAY[]::gql.graphid[];
@@ -442,6 +442,7 @@ BEGIN
                          WHEN fixture_edge.directed THEN gql.pack_property_scalar(2::double precision)
                          ELSE gql.pack_property_scalar(2::numeric) END]));
     END LOOP;
+    COMMIT;
 
     FOR c IN SELECT * FROM (VALUES
         ('','', '(u:V)','(v:V)', '',false),
@@ -505,6 +506,7 @@ BEGIN
         RAISE EXCEPTION 'terminal LIMIT skipped the failing input';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 END $incoming_path_rank$;
 
 -- §19.3. Keep both numeric tags through NEXT and compare the candidate
@@ -614,6 +616,7 @@ BEGIN
     INSERT INTO incoming_rank.edges(id,source,target,label,properties)
         VALUES (edge_id,start_id,finish_id,'BoolEdge',gql.pack_property_map(
             ARRAY['k'],ARRAY[gql.pack_property_scalar(true)]));
+    COMMIT;
     ASSERT NOT EXISTS (SELECT FROM gql.request(
         'RETURN CAST(NULL AS INT) AS m NEXT '||late_path) t(hit boolean));
     ASSERT NOT EXISTS (SELECT FROM gql.request(
@@ -625,6 +628,7 @@ BEGIN
         RAISE EXCEPTION 'numeric comparison did not report the reached Boolean edge';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
 END $incoming_dynamic_rank$;
 
 -- §20.8 and §22.4. Convert each reached hop on a complete candidate
@@ -662,6 +666,7 @@ BEGIN
                 CASE WHEN e.k IS NOT NULL THEN gql.pack_property_map(ARRAY['k'],ARRAY[e.k])
                      ELSE gql.pack_property_map(ARRAY[]::text[],ARRAY[]::gql.property_scalar[]) END);
     END LOOP;
+    COMMIT;
 
     ASSERT (SELECT count(*)=2 FROM gql.request(prefix||
         'CastBoundary WHERE CAST(e.k AS INT)>=-2147483648]-{1}(b:Third) RETURN p') t(p gql.typed_path_value));
@@ -685,17 +690,20 @@ BEGIN
         RAISE EXCEPTION 'a reached hop with the wrong CAST source type completed';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('RETURN CAST(NULL AS INT) AS m NEXT '||replace(stmt,'>0','>=m')) t(hit boolean);
         RAISE EXCEPTION 'a NULL comparator skipped the reached hop CAST';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request(prefix||
             'CastOverflow WHERE CAST(e.k AS INT)>0]-{1}(b:Third) RETURN TRUE AS hit LIMIT 0') t(hit boolean);
         RAISE EXCEPTION 'a reached out-of-range hop CAST completed';
     EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
     END;
+    ROLLBACK;
 END $ranked_hop_cast$;
 
 -- §§19.4, 22.4 and 22.6. An inline child sees the candidate's local
@@ -782,6 +790,7 @@ BEGIN
         RAISE EXCEPTION 'inline EXISTS skipped the reached candidate exception';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 END $inline_candidate_exists$;
 
 \set VERBOSITY sqlstate
@@ -817,13 +826,11 @@ BEGIN
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH incoming_rank');
 END $incoming_path_diagnostics$;
-ROLLBACK;
 SET client_min_messages = error;
 \set VERBOSITY default
 
 -- §20.8 GR 4 g). An explicit signed integer conversion consumes a
 -- numeric literal in character data and preserves the literal's value.
-BEGIN;
 DO $signed_character_cast$
 DECLARE
     sample record;
@@ -875,6 +882,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT SQLSTATE=sample.state AND detail LIKE 'Status: %',stmt||' -> '||SQLSTATE||' '||detail;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT v=3 FROM gql.request(
         'RETURN CASE WHEN FALSE THEN CAST(''unused'' AS INT) ELSE CAST(''2.5'' AS INT) END AS v') t(v int4));
@@ -893,6 +901,7 @@ BEGIN
             MATCH (n:CastStart) WHERE CAST(n.s AS INT)=3 RETURN TRUE AS child_hit
         } AS hit') t(hit boolean));
     PERFORM gql.request('INSERT (:CastInvalid {s:''invalid''})');
+    COMMIT;
     ASSERT (SELECT count(*)=1 AND bool_and(hit) FROM gql.request(
         'MATCH (n:CastInvalid) WHERE
             CASE WHEN n.s = ''valid'' THEN CAST(n.s AS INT)=3 ELSE TRUE END
@@ -903,13 +912,16 @@ BEGIN
         RAISE EXCEPTION 'a reached fixed predicate accepted invalid numeric text';
     EXCEPTION WHEN SQLSTATE '22018' THEN NULL;
     END;
+    ROLLBACK;
     PERFORM gql.request($q$INSERT (:CastZero {s:'4\u00002'})$q$);
+    COMMIT;
     BEGIN
         PERFORM FROM gql.request(
             'MATCH (n:CastZero) WHERE CAST(n.s AS INT)=42 RETURN TRUE AS hit') t(hit boolean);
         RAISE EXCEPTION 'an embedded zero completed a numeric cast';
     EXCEPTION WHEN SQLSTATE '22018' THEN NULL;
     END;
+    ROLLBACK;
     stmt := 'MATCH p=ALL SHORTEST (a:CastStart)-[e:A WHERE CAST(e.k AS INT)>=42]-{1}(b:CastTarget) RETURN p';
     ASSERT (SELECT count(*)=1 FROM gql.request(stmt) t(p gql.typed_path_value)),stmt;
     stmt := 'MATCH p=ALL SHORTEST (a:CastStart)-[e:B WHERE CAST(e.k AS INT)>=42]-{1}(b:CastTarget) RETURN p';
@@ -918,18 +930,19 @@ BEGIN
         RAISE EXCEPTION 'selected an invalid character value';
     EXCEPTION WHEN SQLSTATE '22018' THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('MATCH (n:CastStart) WHERE n.s=3 RETURN TRUE AS hit') t(hit boolean);
         RAISE EXCEPTION 'an ordinary comparison converted character data to an integer';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
     PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH numeric_character');
 END $signed_character_cast$;
-ROLLBACK;
 
 -- §20.8 GR 4 g). A bounded cast of an open property rounds numeric
 -- text and preserves the existing precision check for numeric inputs.
-BEGIN;
 DO $bounded_character_cast$
 DECLARE
     q text;
@@ -939,6 +952,7 @@ BEGIN
     PERFORM gql.request($q$INSERT (:SmallInput {s:'2.5',d:2.5}), (:SmallInput {s:'-2.5',d:-2.5}),
         (:SmallLimit {s:'127.5'})$q$);
     PERFORM gql.request($q$INSERT (:WideInput {s:'32766.5'}), (:WideLimit {s:'32767.5'})$q$);
+    COMMIT;
     ASSERT (SELECT array_agg(v ORDER BY v)=ARRAY[-3,3]
         FROM gql.request('MATCH (n:SmallInput) RETURN CAST(n.s AS INT8) AS v') t(v int4));
     ASSERT (SELECT count(*)=1 AND bool_and(hit)
@@ -957,16 +971,17 @@ BEGIN
             RAISE EXCEPTION 'accepted a value outside the declared integer range';
         EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM FROM gql.request('MATCH (n:SmallInput) RETURN AVG(CAST(n.d AS INT8)) AS v GROUP BY ()') t(v numeric);
         RAISE EXCEPTION 'accepted a loss of precision in AVG';
     EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
     END;
+    ROLLBACK;
 
     PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH bounded_character');
 END $bounded_character_cast$;
-ROLLBACK;
-
 DROP EXTENSION pg_gql;
 SELECT 'scoped ranking, subpath correlation and compound aggregates checked';

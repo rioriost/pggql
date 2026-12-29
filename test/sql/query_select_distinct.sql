@@ -11,8 +11,7 @@ SET pg_gql.legacy_select_grouping = off;
 
 -- §14.12 SR 27b, §14.10 SR 4c. The last projection determines the
 -- DISTINCT key. A computed sort key must not affect the result arity.
--- Discard the fixture after the caught execution failures.
-BEGIN;
+-- §4.6.2 D5. Keep the fixture when rolling back each failed procedure.
 DO $$
 DECLARE
     q text := ' FROM gr MATCH (n)';
@@ -21,6 +20,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH gr ANY');
     PERFORM gql.request('USE gr INSERT (:S {i:2,k:1})-[:R {x:2}]->(:M {i:1,k:1})-[:R {x:1}]->(:T {i:3,k:2})');
+    COMMIT;
     FOR suffix IN VALUES ('k+1 DESC'), ('CAST(n.k AS INT)+1 DESC'),
         ('CASE k WHEN 1 THEN 4 ELSE 0 END'), ('1+1, k DESC')
     LOOP
@@ -47,6 +47,7 @@ BEGIN
         RAISE EXCEPTION 'page suppressed a sort expression error';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     FOR suffix IN VALUES ('n.i'), ('n.i+1'), ('COUNT(*)'), ('missing+1')
     LOOP
         BEGIN
@@ -180,6 +181,7 @@ BEGIN
         RAISE EXCEPTION 'empty page suppressed an error in an alias expression';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM * FROM gql.request('SELECT CAST(n.k AS INT) AS k,COUNT(*) AS c' || q ||
             ' GROUP BY k ORDER BY k+n.i DESC') AS t(k int,c bigint);
@@ -270,6 +272,7 @@ BEGIN
         RAISE EXCEPTION 'aggregate sort expression skipped before HAVING';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     -- Existing explicit extensions and the old alias-first rule.
     ASSERT ARRAY(SELECT character_position FROM gql.flag(
         'SELECT n.k AS x' || q || ' GROUP BY x ORDER BY x') WHERE feature_id='PGGQL_SELECT_GROUP_ALIAS')
@@ -445,6 +448,7 @@ BEGIN
             RAISE EXCEPTION 'accepted group skipped the correlated subquery';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
         ASSERT ARRAY(SELECT k FROM gql.request('SELECT DISTINCT CASE WHEN EXISTS {
             SELECT 1 AS p FROM gr MATCH (n:S) } THEN CAST(n.i AS INT) ELSE 9 END AS k, COUNT(*) AS c' ||
             suffix || ' GROUP BY n HAVING TRUE ORDER BY k') AS t(k jsonb,c bigint))
@@ -466,12 +470,14 @@ BEGIN
             RAISE EXCEPTION 'selected HAVING branch was skipped';
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT ARRAY(SELECT v FROM gql.request('SELECT COUNT(*) AS v' || q ||
         ' GROUP BY n HAVING CASE WHEN COUNT(*)>2 THEN EXISTS {
             SELECT 1/0 AS p FROM gr MATCH (n:S) } ELSE TRUE END') AS t(v bigint)) = ARRAY[1,1,1]::bigint[];
 
     PERFORM gql.request('USE gr INSERT (:U {i:4,k:''text''})');
+    COMMIT;
     FOR source IN VALUES ('SELECT DISTINCT n.k AS k' || q || ' LIMIT 0'),
         ('SELECT n.k AS k' || q || ' ORDER BY k LIMIT 0')
     LOOP
@@ -480,6 +486,7 @@ BEGIN
             RAISE EXCEPTION 'page suppressed an incomparable domain %', source;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     FOR source IN VALUES ('SELECT DISTINCT n.i AS i,n.k AS k' || q),
         ('SELECT DISTINCT n.i AS i,n.k AS k' || q || ' ORDER BY i,k LIMIT 0'),
@@ -490,6 +497,7 @@ BEGIN
             RAISE EXCEPTION 'incomparable later key accepted %', source;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 
     -- The first DISTINCT must validate the whole domain, including
@@ -509,6 +517,7 @@ BEGIN
             RAISE EXCEPTION 'incomparable first DISTINCT keys accepted %', source;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT NOT EXISTS (SELECT FROM gql.request('SELECT MIN(n.k) AS v' || q ||
         ' HAVING FALSE') AS t(v property_scalar));
@@ -575,7 +584,5 @@ BEGIN
     END LOOP;
 END;
 $$;
-
-ROLLBACK;
 DROP EXTENSION pg_gql;
 SELECT 'SELECT DISTINCT sort scope and typed projections checked';

@@ -848,7 +848,7 @@ $$;
 -- A counted shortest TRAIL must replan when the first layer cannot
 -- fill its quota. Check a failing budget and a successful retry in the
 -- same session. The rows must use the new projection for both layers.
-BEGIN;
+-- §4.6.2 D5. End the transaction outside each exception block before the next procedure.
 DO $stack_fallback$
 DECLARE
     q text := 'MATCH SHORTEST 2 TRAIL p = (a)-[:BATCH]->{1,2}(b)
@@ -862,12 +862,12 @@ BEGIN
     EXCEPTION WHEN program_limit_exceeded THEN
         ASSERT SQLERRM LIKE '%max_states%',SQLERRM;
     END;
+    ROLLBACK;
     ASSERT ARRAY(SELECT hops FROM gql.request(q,'{}',2,172) AS t(hops integer)
                  ORDER BY hops) = ARRAY[1,2];
     ASSERT (SELECT v=42 FROM gql.request('RETURN $saved AS v') AS t(v numeric));
     PERFORM gql.request('SESSION CLOSE');
 END $stack_fallback$;
-ROLLBACK;
 DO $$
 DECLARE
     first_edge gql.graphid;

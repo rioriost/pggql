@@ -51,7 +51,6 @@ BEGIN
 END $heading_flag_contract$;
 
 -- §24.2. Independent cross-checks of the opening obligations.
-BEGIN;
 DO $open_model_probe$
 DECLARE
     source text := 'CREATE GRAPH opening65 ANY';
@@ -293,16 +292,20 @@ BEGIN
     stmt := 'MATCH (a:Seed) WHERE a.b IS NULL
              MATCH (a:Seed) WHERE CASE WHEN a.b IS TRUE THEN 1/0=0 ELSE TRUE END RETURN TRUE AS ok';
     ASSERT pg_temp.check_heading_flags(stmt, ARRAY[1]),stmt;
+    -- Keep the opening graph for the independent empty-input control.
+    COMMIT;
     BEGIN
         PERFORM FROM gql.request(stmt) t(ok boolean);
         RAISE EXCEPTION 'the unjoinable candidate did not evaluate its condition';
     EXCEPTION WHEN SQLSTATE '22012' THEN NULL;
     END;
+    ROLLBACK;
     stmt := replace(stmt,'a.b IS NULL','UNKNOWN');
     ASSERT pg_temp.check_heading_flags(stmt, ARRAY[1]),stmt;
     ASSERT NOT EXISTS (SELECT FROM gql.request(stmt) t(ok boolean)),stmt;
 END $fixed_match_natural_join$;
 
+BEGIN;
 -- §4.3.6 D20. Both shared names identify the candidate. An anonymous
 -- parallel edge adds another occurrence without adding an output column.
 DO $optional_shared_names$
@@ -703,6 +706,11 @@ BEGIN
     END LOOP;
 END $nullable_shared_match$;
 ROLLBACK;
+DO $opening_cleanup$
+BEGIN
+    PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH opening65');
+END $opening_cleanup$;
 
 -- §24.2(1), Cor. 1. One root schema, GC04 + GG01. No automatic population.
 DO $catalog$
@@ -1058,62 +1066,67 @@ END $alias_dictionary$;
 
 -- §§5.3.2.3 and 5.3.3. PostgreSQL event triggers can run inside a
 -- single catalog action, after annotation has pinned its target.
-BEGIN;
-CREATE SCHEMA hold_site;
-CREATE SCHEMA empty_site;
-CREATE TABLE empty_site._graph (v integer);
-CREATE FUNCTION empty_site._record_adjacency() RETURNS integer LANGUAGE SQL RETURN 1;
-CREATE SCHEMA spare_schema;
-CREATE FUNCTION public.gql_swap_storage() RETURNS event_trigger LANGUAGE plpgsql AS $$
-DECLARE
-    action text := current_setting('site_probe.action',true);
+-- Recreate the event triggers and their targets in the trial transaction.
+-- Check the subtransaction rollback before discarding the entire fixture.
+CREATE FUNCTION pg_temp.prepare_catalog_action(OUT old_id oid, OUT keep_id oid)
+RETURNS record LANGUAGE plpgsql AS $prepare$
 BEGIN
-    IF action IS NULL OR action='' OR TG_TAG<>current_setting('site_probe.tag',true) THEN RETURN; END IF;
-    IF TG_TAG='CREATE TRIGGER' AND NOT EXISTS (
-        SELECT FROM pg_trigger WHERE tgrelid=to_regclass('create_site._adj_delta') AND tgname='no_truncate'
-    ) THEN RETURN; END IF;
-    PERFORM set_config('site_probe.action','',true);
-    CASE action
-    WHEN 'create' THEN
-        ALTER SCHEMA create_site RENAME TO displaced_site;
-        ALTER SCHEMA protected_site RENAME TO create_site;
-    WHEN 'swap' THEN
-        ALTER SCHEMA drop_site RENAME TO displaced_site;
-        ALTER SCHEMA protected_site RENAME TO drop_site;
-    WHEN 'double' THEN
-        PERFORM gql.execute_ddl('DROP GRAPH drop_site');
-        ALTER SCHEMA protected_site RENAME TO drop_site;
-    WHEN 'table' THEN
-        ALTER TABLE drop_site._graph SET SCHEMA hold_site;
-        ALTER TABLE empty_site._graph SET SCHEMA drop_site;
-    WHEN 'function' THEN
-        ALTER FUNCTION drop_site._record_adjacency() SET SCHEMA hold_site;
-        ALTER FUNCTION empty_site._record_adjacency() SET SCHEMA drop_site;
-    WHEN 'schema' THEN
-        ALTER SCHEMA drop_site RENAME TO displaced_site;
-        ALTER SCHEMA spare_schema RENAME TO drop_site;
-    WHEN 'unrelated' THEN
-        PERFORM gql.execute_ddl('DROP GRAPH nested_site');
-        DROP TABLE empty_site._graph;
-    WHEN 'exception' THEN
-        ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name='prior_action');
-        RAISE EXCEPTION 'trigger failure';
-    END CASE;
-END $$;
-CREATE EVENT TRIGGER gql_swap_create ON ddl_command_end
-    WHEN TAG IN ('CREATE TRIGGER') EXECUTE FUNCTION public.gql_swap_storage();
-CREATE EVENT TRIGGER gql_swap_drop ON ddl_command_start
-    WHEN TAG IN ('DROP TABLE','DROP FUNCTION','DROP SCHEMA') EXECUTE FUNCTION public.gql_swap_storage();
+    CREATE SCHEMA hold_site;
+    CREATE SCHEMA empty_site;
+    CREATE TABLE empty_site._graph (v integer);
+    CREATE FUNCTION empty_site._record_adjacency() RETURNS integer LANGUAGE SQL RETURN 1;
+    CREATE SCHEMA spare_schema;
+    CREATE FUNCTION public.gql_swap_storage() RETURNS event_trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        action text := current_setting('site_probe.action',true);
+    BEGIN
+        IF action IS NULL OR action='' OR TG_TAG<>current_setting('site_probe.tag',true) THEN RETURN; END IF;
+        IF TG_TAG='CREATE TRIGGER' AND NOT EXISTS (
+            SELECT FROM pg_trigger WHERE tgrelid=to_regclass('create_site._adj_delta') AND tgname='no_truncate'
+        ) THEN RETURN; END IF;
+        PERFORM set_config('site_probe.action','',true);
+        CASE action
+        WHEN 'create' THEN
+            ALTER SCHEMA create_site RENAME TO displaced_site;
+            ALTER SCHEMA protected_site RENAME TO create_site;
+        WHEN 'swap' THEN
+            ALTER SCHEMA drop_site RENAME TO displaced_site;
+            ALTER SCHEMA protected_site RENAME TO drop_site;
+        WHEN 'double' THEN
+            PERFORM gql.execute_ddl('DROP GRAPH drop_site');
+            ALTER SCHEMA protected_site RENAME TO drop_site;
+        WHEN 'table' THEN
+            ALTER TABLE drop_site._graph SET SCHEMA hold_site;
+            ALTER TABLE empty_site._graph SET SCHEMA drop_site;
+        WHEN 'function' THEN
+            ALTER FUNCTION drop_site._record_adjacency() SET SCHEMA hold_site;
+            ALTER FUNCTION empty_site._record_adjacency() SET SCHEMA drop_site;
+        WHEN 'schema' THEN
+            ALTER SCHEMA drop_site RENAME TO displaced_site;
+            ALTER SCHEMA spare_schema RENAME TO drop_site;
+        WHEN 'unrelated' THEN
+            PERFORM gql.execute_ddl('DROP GRAPH nested_site');
+            DROP TABLE empty_site._graph;
+        WHEN 'exception' THEN
+            ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name='prior_action');
+            RAISE EXCEPTION 'trigger failure';
+        END CASE;
+    END $$;
+    CREATE EVENT TRIGGER gql_swap_create ON ddl_command_end
+        WHEN TAG IN ('CREATE TRIGGER') EXECUTE FUNCTION public.gql_swap_storage();
+    CREATE EVENT TRIGGER gql_swap_drop ON ddl_command_start
+        WHEN TAG IN ('DROP TABLE','DROP FUNCTION','DROP SCHEMA') EXECUTE FUNCTION public.gql_swap_storage();
+    PERFORM gql.request('CREATE GRAPH protected_site ANY CREATE GRAPH drop_site ANY CREATE GRAPH nested_site ANY');
+    PERFORM gql.request('USE protected_site INSERT (:Survivor)');
+    old_id := 'drop_site._graph'::regclass;
+    keep_id := 'protected_site._graph'::regclass;
+END $prepare$;
 DO $catalog_action$
 DECLARE
     item record;
     old_id oid;
     keep_id oid;
 BEGIN
-    PERFORM gql.request('CREATE GRAPH protected_site ANY CREATE GRAPH drop_site ANY CREATE GRAPH nested_site ANY');
-    PERFORM gql.request('USE protected_site INSERT (:Survivor)');
-    old_id := 'drop_site._graph'::regclass;
-    keep_id := 'protected_site._graph'::regclass;
     FOR item IN VALUES
         ('create','CREATE TRIGGER','CREATE GRAPH create_site ANY DROP GRAPH create_site'),
         ('swap','DROP TABLE','DROP GRAPH drop_site'),
@@ -1123,6 +1136,7 @@ BEGIN
         ('function','DROP FUNCTION','DROP GRAPH drop_site'),
         ('schema','DROP SCHEMA','DROP GRAPH drop_site')
     LOOP
+        SELECT * INTO STRICT old_id,keep_id FROM pg_temp.prepare_catalog_action();
         BEGIN
             PERFORM set_config('site_probe.action',item.column1,true);
             PERFORM set_config('site_probe.tag',item.column2,true);
@@ -1134,7 +1148,9 @@ BEGIN
         ASSERT to_regnamespace('create_site') IS NULL AND to_regnamespace('displaced_site') IS NULL;
         ASSERT 'drop_site._graph'::regclass::oid=old_id AND 'protected_site._graph'::regclass::oid=keep_id;
         ASSERT (SELECT count(*)=1 FROM protected_site.nodes);
+        ROLLBACK;
     END LOOP;
+    SELECT * INTO STRICT old_id,keep_id FROM pg_temp.prepare_catalog_action();
     PERFORM set_config('site_probe.tag','DROP TABLE',true);
     BEGIN
         PERFORM set_config('site_probe.action','exception',true);
@@ -1145,6 +1161,9 @@ BEGIN
     EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM='trigger failure',SQLERRM;
     END;
     ASSERT to_regnamespace('prior_action') IS NULL AND 'drop_site._graph'::regclass::oid=old_id;
+    ROLLBACK;
+    SELECT * INTO STRICT old_id,keep_id FROM pg_temp.prepare_catalog_action();
+    PERFORM set_config('site_probe.tag','DROP TABLE',true);
     PERFORM set_config('site_probe.action','unrelated',true);
     PERFORM gql.request('DROP GRAPH drop_site');
     ASSERT to_regnamespace('drop_site') IS NULL AND to_regnamespace('nested_site') IS NULL;
@@ -1152,63 +1171,68 @@ BEGIN
     ASSERT 'protected_site._graph'::regclass::oid=keep_id;
     PERFORM gql.request('CREATE GRAPH drop_site ANY DROP GRAPH drop_site');
     ASSERT to_regnamespace('drop_site') IS NULL;
+    ROLLBACK;
 END $catalog_action$;
-ROLLBACK;
+DROP FUNCTION pg_temp.prepare_catalog_action();
 
 -- §§5.3.2.3, 5.3.3. A newly stamped metadata row can still be an
 -- older object created in the same transaction. COPY must also retain
 -- the original source across all DDL for the destination.
-BEGIN;
-CREATE FUNCTION public.gql_swap_creation() RETURNS event_trigger LANGUAGE plpgsql AS $$
-DECLARE
-    action text := current_setting('site_probe.create_action',true);
+CREATE FUNCTION pg_temp.prepare_catalog_creation(OUT safe_id oid, OUT old_id oid)
+RETURNS record LANGUAGE plpgsql AS $prepare$
 BEGIN
-    IF action IS NULL OR action='' THEN RETURN; END IF;
-    IF action='late' THEN
-        IF TG_TAG<>'ALTER TABLE' OR NOT EXISTS (
-            SELECT FROM pg_attribute WHERE attrelid=to_regclass('test_create._graph')
-                AND attname='_type_declaration'
+    CREATE FUNCTION public.gql_swap_creation() RETURNS event_trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        action text := current_setting('site_probe.create_action',true);
+    BEGIN
+        IF action IS NULL OR action='' THEN RETURN; END IF;
+        IF action='late' THEN
+            IF TG_TAG<>'ALTER TABLE' OR NOT EXISTS (
+                SELECT FROM pg_attribute WHERE attrelid=to_regclass('test_create._graph')
+                    AND attname='_type_declaration'
+            ) THEN RETURN; END IF;
+        ELSIF TG_TAG<>'CREATE TRIGGER' OR NOT EXISTS (
+            SELECT FROM pg_trigger WHERE tgrelid=to_regclass('test_create._adj_delta') AND tgname='no_truncate'
         ) THEN RETURN; END IF;
-    ELSIF TG_TAG<>'CREATE TRIGGER' OR NOT EXISTS (
-        SELECT FROM pg_trigger WHERE tgrelid=to_regclass('test_create._adj_delta') AND tgname='no_truncate'
-    ) THEN RETURN; END IF;
-    PERFORM set_config('site_probe.create_action','',true);
-    CASE action
-    WHEN 'copy' THEN
-        ALTER SCHEMA old_schema RENAME TO displaced_schema;
-        ALTER SCHEMA safe_schema RENAME TO old_schema;
-    WHEN 'relation' THEN
-        ALTER TABLE test_create._adj_delta RENAME TO saved_delta;
-        CREATE TABLE test_create._adj_delta (v integer);
-    WHEN 'nested' THEN
-        PERFORM gql._check_graph_catalog_name('test_create',true);
-        PERFORM gql.execute_ddl('CREATE GRAPH child_schema ANY DROP GRAPH child_schema');
-        BEGIN
-            PERFORM gql.execute_ddl('CREATE GRAPH child_schema ANY');
-            RAISE EXCEPTION 'cancel nested creation';
-        EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM='cancel nested creation',SQLERRM;
-        END;
-    WHEN 'early','late' THEN
-        IF action='early' THEN COMMENT ON COLUMN safe_schema._graph.generation IS NULL; END IF;
-        ALTER SCHEMA test_create RENAME TO displaced_schema;
-        ALTER SCHEMA safe_schema RENAME TO test_create;
-    END CASE;
-END $$;
-CREATE EVENT TRIGGER gql_swap_create ON ddl_command_end
-    WHEN TAG IN ('CREATE TRIGGER','ALTER TABLE') EXECUTE FUNCTION public.gql_swap_creation();
+        PERFORM set_config('site_probe.create_action','',true);
+        CASE action
+        WHEN 'copy' THEN
+            ALTER SCHEMA old_schema RENAME TO displaced_schema;
+            ALTER SCHEMA safe_schema RENAME TO old_schema;
+        WHEN 'relation' THEN
+            ALTER TABLE test_create._adj_delta RENAME TO saved_delta;
+            CREATE TABLE test_create._adj_delta (v integer);
+        WHEN 'nested' THEN
+            PERFORM gql._check_graph_catalog_name('test_create',true);
+            PERFORM gql.execute_ddl('CREATE GRAPH child_schema ANY DROP GRAPH child_schema');
+            BEGIN
+                PERFORM gql.execute_ddl('CREATE GRAPH child_schema ANY');
+                RAISE EXCEPTION 'cancel nested creation';
+            EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM='cancel nested creation',SQLERRM;
+            END;
+        WHEN 'early','late' THEN
+            IF action='early' THEN COMMENT ON COLUMN safe_schema._graph.generation IS NULL; END IF;
+            ALTER SCHEMA test_create RENAME TO displaced_schema;
+            ALTER SCHEMA safe_schema RENAME TO test_create;
+        END CASE;
+    END $$;
+    CREATE EVENT TRIGGER gql_swap_create ON ddl_command_end
+        WHEN TAG IN ('CREATE TRIGGER','ALTER TABLE') EXECUTE FUNCTION public.gql_swap_creation();
+    PERFORM gql.request('CREATE GRAPH safe_schema ANY CREATE GRAPH old_schema ANY');
+    PERFORM gql.request('USE safe_schema INSERT (:Safe)');
+    PERFORM gql.request('USE old_schema INSERT (:Old)');
+    safe_id := 'safe_schema._graph'::regclass;
+    old_id := 'old_schema._graph'::regclass;
+END $prepare$;
 DO $catalog_creation$
 DECLARE
     action text;
     safe_id oid;
     old_id oid;
 BEGIN
-    PERFORM gql.request('CREATE GRAPH safe_schema ANY CREATE GRAPH old_schema ANY');
-    PERFORM gql.request('USE safe_schema INSERT (:Safe)');
-    PERFORM gql.request('USE old_schema INSERT (:Old)');
-    safe_id := 'safe_schema._graph'::regclass;
-    old_id := 'old_schema._graph'::regclass;
     FOREACH action IN ARRAY ARRAY['early','late','relation','copy']
     LOOP
+        SELECT * INTO STRICT safe_id,old_id FROM pg_temp.prepare_catalog_creation();
         BEGIN
             PERFORM set_config('site_probe.create_action',action,true);
             CASE action
@@ -1224,7 +1248,9 @@ BEGIN
         ASSERT to_regnamespace('test_create') IS NULL AND to_regnamespace('displaced_schema') IS NULL;
         ASSERT 'safe_schema._graph'::regclass::oid=safe_id AND 'old_schema._graph'::regclass::oid=old_id;
         ASSERT (SELECT count(*)=1 FROM safe_schema.nodes);
+        ROLLBACK;
     END LOOP;
+    SELECT * INTO STRICT safe_id,old_id FROM pg_temp.prepare_catalog_creation();
     PERFORM set_config('site_probe.create_action','nested',true);
     PERFORM gql.execute_ddl('CREATE GRAPH test_create ANY AS COPY OF old_schema');
     ASSERT to_regnamespace('child_schema') IS NULL;
@@ -1232,8 +1258,9 @@ BEGIN
     ASSERT current_setting('site_probe.create_action')='';
     PERFORM gql.request('DROP GRAPH test_create');
     PERFORM gql.request('SESSION CLOSE');
+    ROLLBACK;
 END $catalog_creation$;
-ROLLBACK;
+DROP FUNCTION pg_temp.prepare_catalog_creation();
 
 -- §§4.3.1, 4.3.3, 4.4.4, 5.3.3, 11.2. Compare references inside GQL.
 -- Equal SQL renderings of independent referents must not collapse them.
@@ -1502,7 +1529,7 @@ END $table_identity$;
 -- §§4.8.1–2, 14.4, 14.11, 19.4. Amendment fixes the outer row,
 -- the child starts with its own unit table, and RETURN preserves the
 -- fixed names. Only EXISTS shorthands invent a private result name.
-CREATE FUNCTION pg_temp.check_child_sites() RETURNS boolean
+CREATE FUNCTION pg_temp.check_child_sites() RETURNS text[]
 AS '$libdir/pg_gql', 'pg_gql_test_child_sites' LANGUAGE C;
 
 -- Commit the shared fixture before testing failing requests.
@@ -1513,13 +1540,20 @@ BEGIN
     PERFORM gql.request('INSERT (:N {v:1}),(:N {v:2})');
 END $child_sites_setup$;
 
-BEGIN;
 DO $child_sites$
 DECLARE
     q text;
     detail text;
 BEGIN
-    ASSERT pg_temp.check_child_sites();
+    DECLARE
+        probes text[] := pg_temp.check_child_sites();
+    BEGIN
+        ASSERT cardinality(probes)=15;
+        FOREACH q IN ARRAY probes LOOP
+            EXECUTE q;
+            ROLLBACK;
+        END LOOP;
+    END;
     FOREACH q IN ARRAY ARRAY[
         'MATCH (n:N) RETURN EXISTS { MATCH (n) RETURN TRUE AS n } AS v',
         'MATCH (n:N) RETURN EXISTS { MATCH (m) RETURN n } AS v',
@@ -1617,7 +1651,6 @@ BEGIN
         'MATCH (n:N) RETURN EXISTS { MATCH (n) RETURN TRUE AS n } AS v',
         ARRAY[]::gql.parameter[]) t(v boolean));
 END $child_sites$;
-ROLLBACK;
 
 -- §§4.8.2 L2.1–L2.2. Each grandchild sees the fixed caller and
 -- the current child row. Reusing local names in a sibling preserves
@@ -1790,7 +1823,7 @@ ROLLBACK;
 
 -- §§4.8.2 and 16.13. A NULL-filled caller still invokes its child.
 -- Sorting preserves the caller and the preceding MATCH candidates.
-BEGIN;
+-- §4.6.2 D5. End the transaction outside each exception block before the next procedure.
 DO $child_null_input$
 DECLARE
     item record;
@@ -1823,6 +1856,7 @@ BEGIN
         RAISE EXCEPTION 'skipped MATCH qualification for a present NULL row';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 END $child_null_input$;
 
 -- LIMIT can suppress downstream qualification. It still observes
@@ -1848,9 +1882,9 @@ BEGIN
             RAISE EXCEPTION 'skipped reachable qualification in %', body;
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $child_page_qualification$;
-ROLLBACK;
 
 -- §§4.8.2 and 14.6. Each leading FILTER reads its caller's row
 -- before the local MATCH runs. The leading stage has no columns.
@@ -1946,7 +1980,6 @@ BEGIN
     END;
 END $child_next_rows$;
 
-BEGIN;
 DO $child_next_diagnostics$
 DECLARE
     q text;
@@ -1962,6 +1995,7 @@ BEGIN
             RAISE EXCEPTION 'skipped a completed NEXT producer in %', q;
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     q := 'EXISTS { RETURN TRUE AS x NEXT RETURN x AS y LIMIT $page_count NEXT RETURN y AS r } AS hit';
     ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (n:Missing) RETURN ' || q, params) t(hit boolean));
@@ -1970,8 +2004,8 @@ BEGIN
         RAISE EXCEPTION 'skipped a reached NEXT producer page diagnostic';
     EXCEPTION WHEN SQLSTATE '22G02' THEN NULL;
     END;
+    ROLLBACK;
 END $child_next_diagnostics$;
-ROLLBACK;
 
 -- Optional grouped controls. In the 1.0.0 SELECT mode, an alias
 -- inside a grouped EXISTS may still shadow the grouping name.
@@ -2239,7 +2273,6 @@ END $captured_comparison_context$;
 
 -- Keep open and approximate operands outside the exact declaration proof.
 -- Ordered replay must still raise the first reached arithmetic error.
-BEGIN;
 DO $literal_suffix_context$
 DECLARE
     maximum constant gql.property_scalar := gql.pack_exact_scalar(repeat('9',131072)::numeric);
@@ -2286,6 +2319,7 @@ BEGIN
                 ASSERT SQLSTATE = item.status AND detail = 'Status: error: data exception - ' ||
                     CASE item.status WHEN '22003' THEN 'numeric value out of range' ELSE 'division by zero' END,q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $literal_suffix_context$;
@@ -2359,9 +2393,10 @@ BEGIN
             ASSERT SQLSTATE = diagnostic.status AND detail = 'Status: error: data exception - ' ||
                 CASE diagnostic.status WHEN '22003' THEN 'numeric value out of range' ELSE 'division by zero' END,q;
         END;
+        ROLLBACK;
+        PERFORM set_config('client_min_messages','warning',true);
     END LOOP;
 END $replayed_float_context$;
-ROLLBACK;
 
 -- §20.21 SR 2. The signs retain the material declaration of COUNT
 -- while a null operand or padded element supplies the value zero.
@@ -3490,7 +3525,6 @@ END $parameter_annotation_branch$;
 
 -- §§5.3.1, 20.7 SR1(b), and 24.3. The implicit NULLIF comparison
 -- is evaluated only when its branch is reached.
-BEGIN;
 DO $nullif_implicit_comparison$
 DECLARE
     q text;
@@ -3530,6 +3564,7 @@ BEGIN
                 ASSERT detail = 'Status: error: data exception - values not comparable',trial.statement;
             END IF;
         END;
+        ROLLBACK;
     END LOOP;
 END $nullif_implicit_comparison$;
 
@@ -3588,6 +3623,7 @@ BEGIN
                 WHEN '22012' THEN 'Status: error: data exception - division by zero'
                 ELSE 'Status: error: syntax error or access rule violation' END,q;
         END;
+        ROLLBACK;
         ASSERT observed=CASE WHEN t.site IS NOT NULL THEN '42000'
             WHEN t.label='N' THEN t.present ELSE t.absent END,q||' returned '||observed;
         n:=n+1;
@@ -3647,6 +3683,7 @@ BEGIN
                 ASSERT detail='Status: error: data exception - values not comparable',q;
                 rejected:=rejected+1;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
     ASSERT accepted=120 AND rejected=24;
@@ -3698,6 +3735,7 @@ BEGIN
                 RAISE EXCEPTION 'missed integer overflow in %', q;
             EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
         FOREACH expr IN ARRAY ARRAY[
             'NULLIF(x.v,0)', 'COALESCE(x.v,x.v)', 'CASE WHEN TRUE THEN x.v END',
@@ -3719,6 +3757,7 @@ BEGIN
         RAISE EXCEPTION 'unsigned ABS lost its domain';
     EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
     END;
+    ROLLBACK;
     -- An unselected overflow cannot poison the widened output.
     ASSERT (SELECT ok FROM gql.request(
         'LET x TYPED RECORD {v INT8}={v:-128} RETURN CASE WHEN TRUE THEN x.v ELSE ABS(x.v) END AS v
@@ -3729,7 +3768,6 @@ BEGIN
     q := 'RETURN ' || repeat('ABS(',28) || 'CAST(-127 AS INT8)' || repeat(')',28) || '=127 AS ok';
     ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)),q;
 END $factor_domains$;
-ROLLBACK;
 
 -- §§16.3, 22.6 and 22.13. Keep both complete operands separate
 -- from the child record used to evaluate the local candidate.
@@ -3882,7 +3920,6 @@ END $pattern_boundaries$;
 
 -- A present row with a null binding still evaluates local conditions
 -- before joining. An empty table contributes no comparisons at all.
-BEGIN;
 DO $pattern_candidate_order$
 DECLARE
     stmt text;
@@ -3902,6 +3939,7 @@ BEGIN
             RAISE EXCEPTION 'suppressed a reached local comparison in %',stmt;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
         ASSERT NOT EXISTS (SELECT FROM gql.request(substr(stmt,length('OPTIONAL ')+1)) t(b boolean)),stmt;
     END LOOP;
     FOR stmt IN VALUES
@@ -3915,7 +3953,6 @@ BEGIN
         END;
     END LOOP;
 END $pattern_candidate_order$;
-ROLLBACK;
 
 -- §§4.8.1–2. Check the boundaries before, between and after the
 -- simple statements of a child with one inherited field.
@@ -4286,7 +4323,6 @@ END $computed_choice_sites$;
 -- A selected product needs one fractional digit beyond the input
 -- scale for 1/2 and 1000 for 1/3. Compare and subtract it within
 -- GQL before requesting a numeric, even for an unrepresentable result.
-BEGIN;
 DO $fractional_sites$
 DECLARE
     s int;
@@ -4345,6 +4381,7 @@ BEGIN
                                AND detail='Status: error: data exception - numeric value out of range',q;
                         rejected := rejected+1;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
         END LOOP;
@@ -4352,7 +4389,6 @@ BEGIN
     END LOOP;
     ASSERT delivered=360 AND rejected=240,(delivered,rejected);
 END $fractional_sites$;
-ROLLBACK;
 
 -- A wide choice under arithmetic in a unit reduction must reach the
 -- comparison before any conversion to the public SQL numeric carrier.
@@ -4397,7 +4433,6 @@ END $wide_choice_aggregates$;
 -- §§19.5 GR 2–3 and 20.21 GR 5. A null predicate consumes the
 -- aggregate's GQL value, even when its last significant digit falls
 -- beyond the precision of the SQL numeric carrier.
-BEGIN;
 DO $wide_unit_null_tests$
 DECLARE
     args gql.parameter[];
@@ -4462,12 +4497,12 @@ BEGIN
                         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                         ASSERT src.n>0 AND item.expr='1/0' AND detail='Status: error: data exception - division by zero',q;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
         END LOOP;
     END LOOP;
 END $wide_unit_null_tests$;
-ROLLBACK;
 
 -- §20.20 GR 1-3. Boolean grouping can place the consuming predicate
 -- below a logical operator, a truth test or another comparison.
@@ -4520,7 +4555,6 @@ BEGIN
     END LOOP;
 END $wide_unit_boolean$;
 
-BEGIN;
 -- §§4.16.5.1 D8–9 and 20.21 SR 2. The input frame can cross NEXT
 -- either before or after CAST. Inspect the target before evaluating it.
 DO $projected_integer_casts$
@@ -4536,6 +4570,7 @@ DECLARE
     ns int := 0;
 BEGIN
     PERFORM gql.request('INSERT (:ProjectedInt {i:-7,s:''-23'',z:0,b:TRUE,bad:''x'',wide:9007199254740993})');
+    COMMIT;
     FOREACH base IN ARRAY ARRAY['INT','INT64'] LOOP
       FOR arg IN SELECT * FROM (VALUES ('i',-7,NULL),('s',-23,NULL),('z',0,NULL),('absent',NULL,NULL),
             ('b',NULL,'22G03'),('bad',NULL,'22018'),
@@ -4561,6 +4596,9 @@ BEGIN
               EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '22018' OR SQLSTATE '22003' THEN
                 ASSERT SQLSTATE IS NOT DISTINCT FROM arg.err,q;
               END;
+              IF arg.err IS NOT NULL THEN
+                  ROLLBACK;
+              END IF;
               ns := ns+1;
             END LOOP;
         END LOOP;
@@ -4594,6 +4632,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('INSERT (:RefInt {x:-2,s:''-23'',f:7e0,b:TRUE,bad:''x'',wide:9007199254740993})
         -[:RefIntArc {x:5,s:''31'',f:1e0,b:FALSE,bad:''q'',wide:9007199254740993}]->(:RefIntEnd)');
+    COMMIT;
     SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'RefInt'=ANY(labels);
     SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='RefIntArc';
     args := ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter];
@@ -4643,6 +4682,9 @@ BEGIN
               EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '22018' OR SQLSTATE '22003' THEN
                 ASSERT SQLSTATE IS NOT DISTINCT FROM err,q;
               END;
+              IF err IS NOT NULL THEN
+                  ROLLBACK;
+              END IF;
               total := total+1;
             END LOOP;
           END LOOP;
@@ -4772,6 +4814,9 @@ BEGIN
             EXCEPTION WHEN division_by_zero THEN
                 ASSERT item.wanted,q;
             END;
+            IF item.wanted THEN
+                ROLLBACK;
+            END IF;
         END LOOP;
     END LOOP;
     -- A computed sort expression (GQ14) must still read the actual
@@ -4785,7 +4830,8 @@ BEGIN
         ASSERT hit,q;
     END LOOP;
 END $wide_exists_projection$;
-ROLLBACK;
+DELETE FROM ctx25.edges WHERE label='RefIntArc';
+DELETE FROM ctx25.nodes WHERE 'ProjectedInt'=ANY(labels) OR 'RefInt'=ANY(labels) OR 'RefIntEnd'=ANY(labels);
 DROP FUNCTION pg_temp.numeric_site(text,text,boolean,integer,gql.parameter[]);
 
 CREATE FUNCTION pg_temp.signed_factor(text,text,boolean,boolean,integer) RETURNS boolean
@@ -5365,7 +5411,6 @@ END $shared_exists_slice_headings$;
 -- §§4.8.2, 19.4 and 20.24. A closed aggregate inside each EXISTS
 -- uses a fresh unit table, independently of the caller's cardinality.
 -- Compare both the unfused aggregate and its direct unit-row value.
-BEGIN;
 DO $shared_exists_unit_slices$
 DECLARE
     sample record;
@@ -5419,11 +5464,11 @@ BEGIN
                 EXCEPTION WHEN division_by_zero THEN
                     ASSERT sample.raises AND route.nrows>0,original;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
 END $shared_exists_unit_slices$;
-ROLLBACK;
 
 -- §§20.9, 20.21, 20.24 and 21.2 SR 67. Two STRING results can
 -- conceal different declarations on the way to the slice length.
@@ -5550,7 +5595,6 @@ ROLLBACK;
 -- A closed numeric length need not have scale zero. The ordinary
 -- two-arm plan and every shared occurrence should agree on STRING
 -- even when the value or the evaluation path changes.
-BEGIN;
 DO $shared_slice_choices$
 DECLARE
     op text;
@@ -5594,12 +5638,12 @@ BEGIN
                     EXCEPTION WHEN SQLSTATE '22011' OR SQLSTATE '22012' THEN
                         ASSERT SQLSTATE=failure,ctl;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
         END LOOP;
     END LOOP;
 END $shared_slice_choices$;
-ROLLBACK;
 
 -- §14.11 SR 11. Each closed scalar item is typed at its own
 -- occurrence when an adjacent item is supplied by the working record.
@@ -6541,7 +6585,7 @@ ROLLBACK;
 
 -- §20.24 SR 1 and GR 1 c. The length can be known to produce
 -- a number even though CHAR_LENGTH itself has a nullable declaration.
-BEGIN;
+-- The SliceRow fixture spans independent transaction failures. Remove it after the final replay.
 CREATE FUNCTION pg_temp.slice_key(text,text,text) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_key_declaration' LANGUAGE C STRICT;
 CREATE FUNCTION pg_temp.slice_key(text,text,text,boolean) RETURNS boolean
@@ -6939,6 +6983,8 @@ BEGIN
                                 AND detail='Status: error: data exception - substring error',item.tag||' '||q;
                             length_errors := length_errors+1;
                         END;
+                        ROLLBACK;
+                        PERFORM set_config('client_min_messages','error',true);
                     END LOOP;
                 END LOOP;
             END LOOP;
@@ -7316,6 +7362,7 @@ BEGIN
                     ASSERT places=17383 AND wanted>0 AND SQLERRM='double precision out of range'
                         AND detail='Status: error: data exception - numeric value out of range',q;
                 END;
+                ROLLBACK;
             END LOOP;
             q := prefix||'RETURN CASE 1 WHEN 1 THEN '||p||' ELSE 0 END AS v';
             ASSERT pg_temp.bound_choice(q,args,format('DECIMAL(%s,%s)',131072+places,places),true),q;
@@ -7328,6 +7375,7 @@ BEGIN
                 ASSERT places>16000 AND wanted>0 AND SQLERRM='GQL exact arithmetic exceeds the supported result precision'
                     AND detail='Status: error: data exception - numeric value out of range',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $wide_choice_conversion$;
@@ -7411,6 +7459,7 @@ BEGIN
                            AND detail='Status: error: data exception - numeric value out of range',q;
                         range_errors := range_errors+1;
                     END;
+                    ROLLBACK;
                     n := n+1;
                 END LOOP;
             END LOOP;
@@ -7471,6 +7520,7 @@ BEGIN
                                AND detail='Status: error: data exception - numeric value out of range',q||suffix;
                             errors := errors+1;
                         END;
+                        ROLLBACK;
                         n := n+1;
                     END LOOP;
                 END LOOP;
@@ -7566,6 +7616,8 @@ BEGIN
                     ASSERT wanted>0 AND SQLERRM='GQL exact arithmetic exceeds the supported result precision'
                         AND detail='Status: error: data exception - numeric value out of range',q;
                 END;
+                ROLLBACK;
+                PERFORM set_config('client_min_messages','error',true);
                 destinations := destinations+1;
 
                 -- The second operand is evaluated when a row reaches NULLIF.
@@ -7578,6 +7630,8 @@ BEGIN
                     GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                     ASSERT wanted>0 AND detail='Status: error: data exception - division by zero',q;
                 END;
+                ROLLBACK;
+                PERFORM set_config('client_min_messages','error',true);
                 divisions := divisions+1;
             END LOOP;
         END LOOP;
@@ -7662,6 +7716,8 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT wanted>0 AND w LIKE '%$x%' AND detail='Status: error: data exception - numeric value out of range',q;
             END;
+            ROLLBACK;
+            PERFORM set_config('client_min_messages','error',true);
             q := prefix||'RETURN MIN(NULLIF('||w||',0))/0>0 AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
             BEGIN
@@ -7671,6 +7727,8 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT wanted>0 AND detail='Status: error: data exception - division by zero',q;
             END;
+            ROLLBACK;
+            PERFORM set_config('client_min_messages','error',true);
             n := n+2;
         END LOOP;
     END LOOP;
@@ -7692,7 +7750,6 @@ END $unit_math$;
 
 -- §§19.4 and 20.9. Evaluate the child projection on each reached
 -- binding. Its value does not decide whether the result is empty.
-SAVEPOINT nested_reductions;
 DO $nested_reductions$
 DECLARE
     tiny constant gql.parameter[] := ARRAY[ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
@@ -7708,8 +7765,9 @@ DECLARE
     detail text;
     n int := 0;
 BEGIN
-    PERFORM set_config('client_min_messages','error',true);
     PERFORM gql.request('INSERT (:WideParent)-[:WideLink]->(:WideParent)');
+    COMMIT;
+    PERFORM set_config('client_min_messages','error',true);
     FOREACH w IN ARRAY ARRAY['($x*(1/2))','((1/3)'||repeat('*(1/3)',16)||')'] LOOP
         args := CASE WHEN w LIKE '%$x%' THEN tiny ELSE ARRAY[]::gql.parameter[] END;
         FOREACH fn IN ARRAY ARRAY['MIN','MAX','SUM'] LOOP
@@ -7753,6 +7811,8 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT detail='Status: error: data exception - division by zero',q;
             END;
+            ROLLBACK;
+            PERFORM set_config('client_min_messages','error',true);
             q := 'RETURN EXISTS { MATCH (:SliceEmpty) RETURN '||a||'/0>0 AS z } AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
             ASSERT (SELECT count(*)=1 AND bool_and(v IS FALSE) FROM gql.request(q,args) t(v boolean)),q;
@@ -7762,7 +7822,8 @@ BEGIN
     PERFORM set_config('client_min_messages',saved_level,true);
     ASSERT n=132,n;
 END $nested_reductions$;
-ROLLBACK TO nested_reductions;
+DELETE FROM ctx25.edges WHERE label='WideLink';
+DELETE FROM ctx25.nodes WHERE 'WideParent'=ANY(labels);
 
 -- §§20.7, 20.9 and 20.21. Half the smallest positive SQL numeric
 -- survives inside a comparison. The aggregate still sees one value per row.
@@ -7818,6 +7879,8 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT p AND detail='Status: error: data exception - numeric value out of range',q;
             END;
+            ROLLBACK;
+            PERFORM set_config('client_min_messages','error',true);
             q := format('RETURN %s(%s*(CASE WHEN $p THEN 1 ELSE 1/0 END))+1-1>0 AS v',fn,w);
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
             BEGIN
@@ -7827,6 +7890,8 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT NOT p AND detail='Status: error: data exception - division by zero',q;
             END;
+            ROLLBACK;
+            PERFORM set_config('client_min_messages','error',true);
             n := n+2;
         END LOOP;
     END LOOP;
@@ -7890,6 +7955,7 @@ BEGIN
                     GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                     ASSERT wanted>0 AND detail='Status: error: data exception - division by zero',q;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -7959,6 +8025,7 @@ BEGIN
                     AND SQLERRM='value out of range: '||item.result
                     AND detail='Status: error: data exception - numeric value out of range',q;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $wide_mixed_arithmetic$;
@@ -8037,6 +8104,7 @@ BEGIN
                     ASSERT wanted>0 AND item.result='underflow' AND SQLERRM='value out of range: underflow'
                         AND detail='Status: error: data exception - numeric value out of range',q;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -8263,6 +8331,9 @@ END $packed_comparands$;
 -- §20.7 SR 1, 5 and §22.19 SR 4 n, 5. The type of the parameter
 -- does not depend on the row. The other arm may be null-extended.
 -- Test the expression site and result column before checking identity.
+CREATE FUNCTION pg_temp.extremum_domain(text,integer,gql.property_scalar,gql.parameter[],boolean)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_union_component' LANGUAGE C;
+BEGIN;
 SAVEPOINT mixed_reference_choice;
 DO $mixed_reference_choice$
 DECLARE
@@ -9125,8 +9196,6 @@ RELEASE dynamic_scale;
 SAVEPOINT numeric_extrema;
 CREATE FUNCTION pg_temp.numeric_keywords() RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_numeric_keywords' LANGUAGE C;
-CREATE FUNCTION pg_temp.extremum_domain(text,integer,gql.property_scalar,gql.parameter[],boolean)
-RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_union_component' LANGUAGE C;
 DO $numeric_extrema$
 DECLARE
     args constant gql.parameter[] := ARRAY[
@@ -9819,7 +9888,12 @@ END $wide_reference_bound$;
 -- §§4.14.4.3 L1.6 and 20.21 GR 1, 4-6. A significant digit beyond
 -- SQL numeric's scale can still be used by a predicate. Distinguish
 -- a real binary64 underflow from a premature exact conversion.
-SAVEPOINT wide_open_inputs;
+DROP FUNCTION pg_temp.signed_union_limit(text,integer,gql.property_scalar,gql.parameter[],boolean,integer,integer);
+ROLLBACK TO numeric_extrema;
+RELEASE numeric_extrema;
+ROLLBACK;
+
+-- Keep the graph references valid across independent arithmetic errors.
 CREATE FUNCTION pg_temp.check_wide_open(q text,args gql.parameter[],wanted boolean[],err text)
 RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE
@@ -9861,6 +9935,7 @@ DECLARE
     declarations int := 0;
 BEGIN
     PERFORM gql.request('INSERT (:OpenFactor {x:1,f:1e0,b:TRUE})-[:OpenFactorArc {x:1,f:1e0,b:TRUE}]->(:OpenEnd)');
+    COMMIT;
     SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'OpenFactor'=ANY(labels);
     SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='OpenFactorArc';
     FOREACH places IN ARRAY ARRAY[16382,16383,-16383] LOOP
@@ -9896,6 +9971,9 @@ BEGIN
                             err := '22003';
                         END IF;
                         ASSERT pg_temp.check_wide_open(q,args,wanted,err),q;
+                        IF err IS NOT NULL THEN
+                            ROLLBACK;
+                        END IF;
                         total := total+1;
                     END LOOP;
                 END LOOP;
@@ -9968,6 +10046,9 @@ BEGIN
                         wanted := false;
                     END IF;
                     ASSERT pg_temp.check_wide_open(q,args,ARRAY[wanted],err),q;
+                    IF err IS NOT NULL THEN
+                        ROLLBACK;
+                    END IF;
                     total := total+1;
                 END LOOP;
             END LOOP;
@@ -10037,6 +10118,9 @@ BEGIN
                         END IF;
                     END IF;
                     ASSERT pg_temp.check_wide_open(q,args,wanted,err),q;
+                    IF err IS NOT NULL THEN
+                        ROLLBACK;
+                    END IF;
                     total := total+1;
                 END LOOP;
             END LOOP;
@@ -10092,9 +10176,13 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
                 ASSERT prefix='' AND SQLSTATE=item.status AND detail='Status: error: data exception - '||item.message,q;
             END;
+            ROLLBACK;
         END LOOP;
         q := prefix||'RETURN COALESCE('||term||'+0e0,1)>0 AS v';
         ASSERT pg_temp.check_wide_open(q,args,wanted,CASE WHEN prefix='' THEN '22003' END),q;
+        IF prefix='' THEN
+            ROLLBACK;
+        END IF;
         args[2] := ROW('s',gql.pack_exact_scalar(2.0::numeric))::gql.parameter;
         q := prefix||'RETURN CASE COALESCE(($s*($n.f/2)),0) WHEN = 1 THEN TRUE ELSE FALSE END AS v';
         ASSERT pg_temp.check_wide_open(q,args,wanted,NULL),q;
@@ -10174,6 +10262,10 @@ BEGIN
                         FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
                             q := prefix||'RETURN '||fn||'('||quant||replace(item.expr,'@',term)||')>0 AS v';
                             ASSERT pg_temp.check_wide_open(q,args,wanted,err),q;
+                            IF err IS NOT NULL THEN
+                                ROLLBACK;
+                                PERFORM set_config('client_min_messages','error',true);
+                            END IF;
                             total := total+1;
                         END LOOP;
                     END LOOP;
@@ -10226,6 +10318,10 @@ BEGIN
             ASSERT pg_temp.check_wide_open(q,args,
                 CASE WHEN prefix='' THEN ARRAY[item.answer] ELSE ARRAY[]::boolean[] END,
                 CASE WHEN prefix='' THEN item.err END),q;
+            IF prefix='' AND item.err IS NOT NULL THEN
+                ROLLBACK;
+                PERFORM set_config('client_min_messages','error',true);
+            END IF;
             total := total+1;
         END LOOP;
         -- A FLOAT operation fixes the input type even for SUM and AVG.
@@ -10244,6 +10340,10 @@ BEGIN
                     ASSERT pg_temp.check_wide_open(q,args,
                         CASE WHEN prefix='' THEN ARRAY[item.answer] ELSE ARRAY[]::boolean[] END,
                         CASE WHEN prefix='' THEN item.err END),q;
+                    IF prefix='' AND item.err IS NOT NULL THEN
+                        ROLLBACK;
+                        PERFORM set_config('client_min_messages','error',true);
+                    END IF;
                     total := total+1;
                 END LOOP;
             END LOOP;
@@ -10282,20 +10382,25 @@ BEGIN
     END LOOP;
     ASSERT pg_temp.check_wide_open('RETURN '||term||'=$n.m AS v',args,ARRAY[NULL::boolean],NULL);
     ASSERT pg_temp.check_wide_open('RETURN '||term||'+0e0>0 AS v',args,NULL,'22003');
+    ROLLBACK;
     ASSERT pg_temp.check_wide_open('RETURN '||term||'/1e0>0 AS v',args,NULL,'22003');
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('RETURN '||term||'/0e0=0 AS v',args) t(v boolean);
         RAISE EXCEPTION 'missed zero divisor';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
     BEGIN
         PERFORM FROM gql.request('RETURN '||term||'=$n.b AS v',args) t(v boolean);
         RAISE EXCEPTION 'accepted a Boolean peer';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
     args[2] := ROW('s',gql.pack_null_parameter('numeric',16383))::gql.parameter;
     ASSERT pg_temp.check_wide_open('RETURN ($n.b/2*$s) IS NULL AS v',args,ARRAY[true],NULL);
     ASSERT pg_temp.check_wide_open('RETURN (($n.b/2)*$s) IS NULL AS v',args,NULL,'22G03');
+    ROLLBACK;
     FOREACH bad IN ARRAY ARRAY[decode('4757','hex'),decode('4757010000000000ff','hex')] LOOP
         BEGIN
             PERFORM gql._wide_number_compare(bad,gql._wide_exact_from_numeric(1));
@@ -10310,8 +10415,15 @@ BEGIN
         ASSERT SQLERRM='invalid GQL arithmetic operator';
     END;
 END $wide_open_depth$;
-ROLLBACK TO wide_open_inputs;
-DROP FUNCTION pg_temp.signed_union_limit(text,integer,gql.property_scalar,gql.parameter[],boolean,integer,integer);
+DROP FUNCTION pg_temp.check_wide_open(text,gql.parameter[],boolean[],text);
+DELETE FROM ctx25.edges WHERE label='OpenFactorArc';
+DELETE FROM ctx25.nodes WHERE 'OpenFactor'=ANY(labels) OR 'OpenEnd'=ANY(labels);
+
+-- The earlier RefScale rows were rolled back with the numeric extrema.
+BEGIN;
+DO $$ BEGIN
+    PERFORM gql.request('INSERT (:RefScale {x:-2,f:-2e0})-[:RefScaleArc {x:5,f:5e0}]->(:RefEnd)');
+END $$;
 
 -- §§20.1, 20.2, 20.9 and 20.21. An ungrouped MIN or MAX reads its
 -- argument from the unit aggregate row. The enclosing sign preserves
@@ -10925,8 +11037,8 @@ BEGIN
     END LOOP;
     ASSERT total=72;
 END $choice_scale_limits$;
-ROLLBACK TO numeric_extrema;
-RELEASE numeric_extrema;
+ROLLBACK;
+DROP FUNCTION pg_temp.extremum_domain(text,integer,gql.property_scalar,gql.parameter[],boolean);
 
 -- §§20.7 SR 1, 5, 20.21 SR 2–3 and 21.2 SR 67. Check every
 -- intervening sign and ABS, not just the endpoints. The comparison
@@ -11274,6 +11386,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - division by zero',q;
         END;
+        ROLLBACK;
         q := 'RETURN 1*(1/1)'||repeat('*1',n)||'*';
         pos := length(q)+1;
         e := 'CAST(NULL AS DECIMAL(6,3))';
@@ -12446,6 +12559,7 @@ BEGIN
         RAISE EXCEPTION 'lost a reached division by zero';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 END $exists_numeric_inputs$;
 
 -- §20.7 SR 2 (Cor.1). Compare the same operands before and after
@@ -12743,7 +12857,14 @@ BEGIN
         END LOOP;
     END LOOP;
 END $recursive_choice_inputs$;
-ROLLBACK;
+DELETE FROM ctx25.nodes WHERE 'SliceRow'=ANY(labels);
+DROP FUNCTION pg_temp.slice_key(text,text,text), pg_temp.slice_key(text,text,text,boolean);
+DROP FUNCTION pg_temp.check_slice_context(), pg_temp.bound_choice(text,gql.parameter[],text,boolean);
+DROP FUNCTION pg_temp.choice_factor(text,gql.parameter[],boolean,text,text,text,text,integer);
+DROP FUNCTION pg_temp.signed_nullif(text,gql.parameter[],boolean,integer,text,text,text,boolean);
+DROP FUNCTION pg_temp.dyadic_replay(text,boolean), pg_temp.dyadic_replay(text,boolean,text);
+DROP FUNCTION pg_temp.check_numeric_sites(), pg_temp.numeric_comparison(text,text,text,integer);
+DROP FUNCTION pg_temp.extremum_comparison(text,text), pg_temp.extremum_comparison(text,text,gql.parameter[]);
 
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
@@ -13727,14 +13848,14 @@ ROLLBACK;
 -- §16.7 SR12 and §16.4 GR7–9. Form the fixed candidate before
 -- testing element conditions. pggql short-circuits a false conjunct
 -- in written order and requires TRUE before testing the graph WHERE.
-BEGIN;
 DO $element_conditions$
 DECLARE
     trial record;
     q text;
     fail constant text := 'EXISTS { RETURN COUNT(1/0) AS w }';
+    fixture constant text := 'INSERT (:GuardSrc {b:TRUE})-[:GuardEdge {b:TRUE}]->(:GuardDst)';
 BEGIN
-    PERFORM gql.request('INSERT (:GuardSrc {b:TRUE})-[:GuardEdge {b:TRUE}]->(:GuardDst)');
+    PERFORM gql.request(fixture);
     FOR trial IN SELECT * FROM (VALUES
         ('FALSE',fail,'TRUE','',0),
         (fail,'FALSE','TRUE','',-1),
@@ -13752,11 +13873,15 @@ BEGIN
         EXCEPTION WHEN division_by_zero THEN
             ASSERT trial.expected=-1,q;
         END;
+        IF trial.expected=-1 THEN
+            ROLLBACK;
+            PERFORM gql.request(fixture);
+        END IF;
     END LOOP;
     q := format('MATCH (n:GuardSrc WHERE %s),(n:GuardDst) RETURN TRUE AS v',fail);
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
+    ROLLBACK;
 END $element_conditions$;
-ROLLBACK;
 
 -- §§4.8.2, 14.4, 14.9 and 16.16–17. ORDER BY receives the whole
 -- input even when each occurrence has an empty heading. The next
@@ -13871,7 +13996,6 @@ END $wrapped_count_signs$;
 -- amended record and a unit table, even when its plan is shared.
 CREATE FUNCTION pg_temp.fixed_match_packing(text,text) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_fixed_match_packing' LANGUAGE C STRICT;
-BEGIN;
 CREATE FUNCTION pg_temp.scalar_probe_sites(text,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_scalar_probe_sites' LANGUAGE C STRICT;
 DO $correlated_probe_sites$
@@ -13900,6 +14024,7 @@ BEGIN
        (:Caller {word:''yes'',enabled:FALSE})');
     PERFORM gql.request('INSERT (:Candidate {word:''yes''}),(:Candidate {word:''no''}),(:Witness {word:''yes''})');
     PERFORM gql.request('INSERT (:Replica),(:Replica)');
+    COMMIT;
     -- §§4.15.4 D16, D24. Each anonymous Witness adds one physical
     -- slot but changes neither the three caller fields nor their bag.
     FOREACH width IN ARRAY ARRAY[5,129] LOOP
@@ -13925,6 +14050,7 @@ BEGIN
                             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                             ASSERT detail='Status: error: data exception - division by zero',q;
                         END;
+                        ROLLBACK;
                     END IF;
                 END IF;
                 FOREACH nested IN ARRAY ARRAY[false,true] LOOP
@@ -13965,6 +14091,7 @@ BEGIN
         END LOOP;
     END LOOP;
 END $correlated_probe_sites$;
+BEGIN;
 -- The reached pair emits two warnings. The primary status is repeated
 -- as a notice. Empty input and a skipped branch report only their status.
 SET client_min_messages = notice;
@@ -13999,6 +14126,10 @@ SET client_min_messages = error;
 -- SESSION SET survives transaction rollback.
 SELECT gql.request('SESSION SET GRAPH ctx25');
 ROLLBACK;
+DROP FUNCTION pg_temp.scalar_probe_sites(text,boolean);
+DO $$ BEGIN
+    PERFORM gql.request('DROP GRAPH cx');
+END $$;
 
 -- §14.3 SR 3-6. Nested specifications carry the same fixed record
 -- and unit table through each wrapper, including empty MATCH results.
@@ -14036,15 +14167,15 @@ END $linear_sites$;
 -- §19.4 GR 1. A child with a successful witness must still finish
 -- its predicates. Exercise both possible failing values so the
 -- test does not depend on the physical scan order of the two nodes.
-BEGIN;
 DO $existential_completion$
 DECLARE
     q text;
     template text;
     bad int;
     positions integer[];
+    fixture constant text := 'INSERT (:S),(:T {w:1}),(:T {w:TRUE})';
 BEGIN
-    PERFORM gql.request('INSERT (:S),(:T {w:1}),(:T {w:TRUE})');
+    PERFORM gql.request(fixture);
     FOREACH template IN ARRAY ARRAY[
         'MATCH (m:N) WHERE @ RETURN DISTINCT TRUE AS b',
         'RETURN EXISTS { (m:N) WHERE @ } AS b',
@@ -14076,6 +14207,8 @@ BEGIN
                 RAISE EXCEPTION 'EXISTS skipped a failed candidate in %',q;
             EXCEPTION WHEN division_by_zero THEN NULL;
             END;
+            ROLLBACK;
+            PERFORM gql.request(fixture);
         END LOOP;
     END LOOP;
     q := 'RETURN EXISTS { MATCH (m:T) WHERE m.w=1 RETURN DISTINCT FALSE AS k } AS b';
@@ -14085,6 +14218,8 @@ BEGIN
         RAISE EXCEPTION 'EXISTS skipped a non-comparable value';
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
+    PERFORM gql.request(fixture);
     -- A false or missing value in a surviving row is still a witness.
     -- An empty input and an unselected branch must not reach an error.
     FOR q IN VALUES
@@ -14102,12 +14237,11 @@ BEGIN
         ASSERT pg_temp.check_heading_flags(q,positions),q;
         ASSERT (SELECT b FROM gql.request(q) t(b boolean)),q;
     END LOOP;
+    ROLLBACK;
 END $existential_completion$;
-ROLLBACK;
 
 -- §4.7.6. A caught error in an inner execution must leave no current
 -- dispatch in the next request. Exercise inline and outlined children.
-BEGIN;
 DO $current_frame$
 DECLARE
     depth int;
@@ -14127,6 +14261,7 @@ BEGIN
             EXCEPTION WHEN division_by_zero THEN
                 ASSERT arg<=2,q;
             END;
+            ROLLBACK;
             ASSERT (SELECT b FROM gql.request('RETURN EXISTS { RETURN TRUE AS hit } AS b')
                     t(b boolean)),q;
         END LOOP;
@@ -14153,8 +14288,8 @@ BEGIN
         RAISE EXCEPTION 'terminal LIMIT 0 bypassed child completion';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    ROLLBACK;
 END $existential_pages$;
-ROLLBACK;
 
 -- §4.8.2. Each reached occurrence eliminates NULL exactly once on its
 -- own unit table. One warning on each row makes accidental sharing and
@@ -14652,7 +14787,8 @@ ROLLBACK;
 
 -- §§4.15.4 D23 and 22.12 GR 2. Compare the values of corresponding
 -- fields even when another field already distinguishes the rows.
-BEGIN;
+-- The following fixtures use separate labels in ctx25. Keep the rows
+-- across failed reads until child_dispatch drops the shared graph.
 CREATE FUNCTION pg_temp.check_distinct_field_domains(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_distinct_field_domains' LANGUAGE C STRICT;
 DO $distinct_field_values$
@@ -14672,6 +14808,7 @@ BEGIN
     PERFORM gql.request('INSERT (:D23ProbeNulls {mark:TRUE,active:FALSE,v:TRUE}),
         (:D23ProbeNulls {mark:TRUE,active:FALSE,v:''yes''}),(:D23ProbeNulls {mark:FALSE,active:TRUE,v:''yes''}),
         (:D23ProbeNulls {mark:FALSE,active:FALSE})');
+    COMMIT;
 
     FOREACH projection IN ARRAY ARRAY['TRUE','n.mark IS TRUE'] LOOP
         q := 'MATCH (n:D23ProbeMixed) RETURN DISTINCT '||projection||' AS mark,'||value_expr;
@@ -14682,6 +14819,7 @@ BEGIN
             RAISE EXCEPTION 'accepted incomparable corresponding values in %',q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 
     FOR item IN VALUES
@@ -14709,12 +14847,11 @@ BEGIN
         ),q;
     END LOOP;
 END $distinct_field_values$;
-ROLLBACK;
+DROP FUNCTION pg_temp.check_distinct_field_domains(text,text,boolean);
 
 -- §§14.11 GR 3–4 and 19.4 GR 1. Complete the projected rows before
 -- DISTINCT compares their values, even when EXISTS needs only cardinality.
 \echo projections complete before a DISTINCT comparison failure
-BEGIN;
 DO $distinct_projection_completion$
 DECLARE
     q text;
@@ -14722,6 +14859,7 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH distinct_completion ANY');
     PERFORM gql.request('SESSION SET GRAPH distinct_completion');
     PERFORM gql.request('INSERT (:N {a:1,k:1}),(:N {a:"x",k:2}),(:N {a:2,k:3}),(:N {a:1,k:4})');
+    COMMIT;
     FOR q IN VALUES
         ('RETURN EXISTS { MATCH (n:N) RETURN DISTINCT n.a AS a,
             CASE WHEN n.k=3 THEN 1/0 ELSE 1 END AS b } AS v'),
@@ -14734,6 +14872,7 @@ BEGIN
             RAISE EXCEPTION 'DISTINCT bypassed a failing projection in %',q;
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     q := 'RETURN EXISTS { MATCH (n:N) RETURN DISTINCT n.a AS a,
         EXISTS { RETURN COUNT(NULL) AS c } AS b } AS v';
@@ -14743,6 +14882,7 @@ BEGIN
         RAISE EXCEPTION 'DISTINCT accepted incompatible domains in %',q;
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
+    ROLLBACK;
     ASSERT (SELECT NOT v FROM gql.request(replace(q,'(n:N)','(n:Missing)')) AS t(v boolean)),q;
     q := 'RETURN EXISTS { MATCH (n:N) RETURN DISTINCT n.missing AS a, TRUE AS b } AS v';
     ASSERT pg_temp.check_heading_flags(q,ARRAY[strpos(q,'MATCH ')]),q;
@@ -14750,11 +14890,9 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH ctx25');
     PERFORM gql.request('DROP GRAPH distinct_completion');
 END $distinct_projection_completion$;
-ROLLBACK;
 
 -- §§14.10 GR1 and 14.11 GR3. RETURN completes before a terminal
 -- key is compared. GA04 and computed GQ14 keys are diagnostic controls.
-BEGIN;
 DO $terminal_projection_completion$
 DECLARE
     quantifier text;
@@ -14768,6 +14906,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('INSERT (:TerminalOrder {k:1,x:1}),(:TerminalOrder {k:2}),
                                 (:TerminalOrder {k:3,x:TRUE}),(:TerminalOrder {k:4,x:"x"})');
+    COMMIT;
     FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
     FOREACH keys IN ARRAY ARRAY['z','z,a','a,z','z DESC,z ASC,a','a,z DESC,z ASC',
                                 'COALESCE(z,NULL),a','COALESCE(a,NULL),z'] LOOP
@@ -14796,16 +14935,15 @@ BEGIN
                 ASSERT state='22G04' AND detail='Status: error: data exception - values not comparable',q;
             END IF;
         END;
+        ROLLBACK;
     END LOOP;
     END LOOP;
     END LOOP;
     END LOOP;
     ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
 END $terminal_projection_completion$;
-ROLLBACK;
 
 -- §19.4 GR 1 a). A nonempty child still evaluates each projected value.
-BEGIN;
 DO $existential_string_projection$
 DECLARE
     queries constant text[] := ARRAY[
@@ -14829,12 +14967,14 @@ BEGIN
     END LOOP;
 
     PERFORM gql.request('INSERT (:ExistsProjection182 {s:TRUE})');
+    COMMIT;
     FOREACH q IN ARRAY queries LOOP
         BEGIN
             PERFORM FROM gql.request(q) t(hit boolean);
             RAISE EXCEPTION 'EXISTS accepted a non-string operand in %',q;
         EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 
     PERFORM gql.request('INSERT (:ExistsMinWarning)');
@@ -14857,6 +14997,7 @@ BEGIN
         GET STACKED DIAGNOSTICS code = RETURNED_SQLSTATE, detail = PG_EXCEPTION_DETAIL;
         ASSERT code = '22G03' AND detail = 'Status: error: data exception - invalid value type';
     END;
+    ROLLBACK;
     q := 'MATCH (:SiblingOrderMissing)
           MATCH (n:ExistsProjection182) WHERE UPPER(n.s) = ''FOX'' RETURN TRUE AS hit';
     ASSERT pg_temp.check_heading_flags(q, ARRAY[strpos(q,'MATCH (n:ExistsProjection182)')]),q;
@@ -14892,6 +15033,9 @@ BEGIN
             ASSERT detail = 'Status: error: data exception - invalid value type',q;
         END;
         ASSERT result IS NOT DISTINCT FROM trial.column3,q;
+        IF trial.column3='22G03' THEN
+            ROLLBACK;
+        END IF;
     END LOOP;
 END $nested_rule_order$;
 
@@ -14906,6 +15050,7 @@ DECLARE
     detail text;
 BEGIN
     PERFORM gql.request('INSERT (:NullifStored194 {active:TRUE,word:''fox''}),(:NullifGuard194)');
+    COMMIT;
     FOR trial IN SELECT * FROM (VALUES
         ('NullifGuard194','NULLIF(n.active IS TRUE,UPPER(n.word)) IS TRUE','00000'),
         ('NullifMissing194','NULLIF(n.active IS TRUE,UPPER(n.word)) IS TRUE','22G04'),
@@ -14929,6 +15074,9 @@ BEGIN
             ASSERT detail = 'Status: error: data exception - values not comparable',q;
         END;
         ASSERT code = trial.expected,q;
+        IF code='22G04' THEN
+            ROLLBACK;
+        END IF;
     END LOOP;
 END $nullif_stored_operands$;
 
@@ -14948,6 +15096,7 @@ DECLARE
     word gql.property_scalar;
 BEGIN
     PERFORM gql.request('INSERT (:RuleTransferString {s:''fox''})');
+    COMMIT;
     SELECT ARRAY(SELECT feature_id||'@'||character_position
                  FROM gql.flag('OPTIONAL '||unmatched||count_result)) INTO flags;
     ASSERT flags = ARRAY['GA04@10'], 'COUNT flags: '||flags::text;
@@ -14971,6 +15120,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - substring error',q;
         END;
+        ROLLBACK;
     END LOOP;
 END $rule_transfer$;
 
@@ -15002,9 +15152,11 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = 'Status: error: data exception - invalid value type',q;
     END;
+    ROLLBACK;
 END $general_rule_order$;
 
 -- A unit aggregate eliminating NULL produces a row and a warning.
+BEGIN;
 SET LOCAL client_min_messages = notice;
 \echo EXISTS keeps the null-elimination warning from its STRING aggregate
 SELECT hit FROM gql.request('RETURN EXISTS { MATCH (n:ExistsMinWarning)
@@ -15313,7 +15465,6 @@ SELECT gql.request('SESSION SET GRAPH minimum');
 
 -- §5.3.2.4. Containing and contained restrictions apply together.
 -- A prohibited construct must fail even if its parent runs zero times.
-BEGIN;
 DO $static_order$
 DECLARE
     enclosing text;
@@ -15405,9 +15556,9 @@ BEGIN
             RAISE EXCEPTION 'missed reached child error %',expr;
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $static_order$;
-ROLLBACK;
 
 CREATE FUNCTION pg_temp.status_count() RETURNS integer
 AS '$libdir/pg_gql', 'pg_gql_test_status_count' LANGUAGE C;
@@ -15521,7 +15672,6 @@ BEGIN
 END $request_term_limit$;
 
 -- §4.9.2 D5 and §23.1 D9. The bound applies to published GQL rows.
-BEGIN;
 DO $request_row_limit$
 DECLARE
     q text;
@@ -15532,6 +15682,7 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH row_bound ANY');
     PERFORM gql.request('SESSION SET GRAPH row_bound');
     PERFORM gql.request('INSERT (:Two)-[:Arc]->(:Dest),(:Two)-[:Arc]->(:Dest)');
+    COMMIT;
     FOREACH q IN ARRAY ARRAY[
         'MATCH (:Two) RETURN TRUE AS v',
         'MATCH (:Two)-[:Arc]->(:Dest) RETURN TRUE AS v'
@@ -15553,6 +15704,7 @@ BEGIN
             ASSERT detail='Status: error: program limit exceeded',q;
             ASSERT hint='Narrow the MATCH/WHERE clauses or explicitly raise the row bound.',q;
         END;
+        ROLLBACK;
     END LOOP;
     BEGIN
         PERFORM v FROM gql.request(q,p_max_rows=>0) t(v boolean);
@@ -15574,8 +15726,9 @@ BEGIN
             ASSERT detail='' AND split_part(marker,E'\n',1)<>'GQL request exception '||SQLSTATE,q;
         END;
     END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH minimum');
+    PERFORM gql.request('DROP GRAPH row_bound');
 END $request_row_limit$;
-ROLLBACK;
 
 -- §4.7.3 step 4. Language errors use one status even when the SQL
 -- entry points historically distinguish several parser conditions.
@@ -15775,7 +15928,6 @@ END $shift_sign$;
 
 -- §20.8 GR4 q and §23.1. An explicit conversion must not change
 -- the input domain of a predicate or of a store assignment.
-BEGIN;
 DO $cast_diagnostics$
 DECLARE
     q text;
@@ -15784,6 +15936,7 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH cast_checks ANY');
     PERFORM gql.request('SESSION SET GRAPH cast_checks');
     PERFORM gql.request($q$INSERT (:N {s:' True ',f:'FaLse',b:TRUE,u:'UNKNOWN',bad:'t'})$q$);
+    COMMIT;
     ASSERT (SELECT a AND NOT b AND c IS NULL AND d='TRUE' AND e='FALSE'
             FROM gql.request($q$MATCH (n:N) RETURN CAST(n.s AS BOOLEAN) AS a,
                 CAST(n.f AS BOOLEAN) AS b, CAST(n.u AS BOOLEAN) AS c,
@@ -15809,6 +15962,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: ' || pg_temp.status_description(SQLSTATE), q;
         END;
+        ROLLBACK;
     END LOOP;
     FOREACH q IN ARRAY ARRAY[
         'MATCH (n:N) RETURN n.s AND TRUE AS v',
@@ -15823,10 +15977,11 @@ BEGIN
             ASSERT SQLSTATE = CASE WHEN q LIKE '%n.s=n.b%' THEN '22G04' ELSE '22G03' END
                 AND detail = 'Status: ' || pg_temp.status_description(SQLSTATE), q;
         END;
+        ROLLBACK;
     END LOOP;
     PERFORM gql.request('SESSION SET GRAPH minimum');
+    PERFORM gql.request('DROP GRAPH cast_checks');
 END $cast_diagnostics$;
-ROLLBACK;
 
 -- Later tests share these rows. Commit the fixture separately from
 -- the deliberately failing requests below.
@@ -15852,7 +16007,6 @@ BEGIN
     INSERT INTO minimum.edges(id, source, target, label, directed) VALUES (e, a, b, 'U', false);
 END $values_setup$;
 
-BEGIN;
 DO $values$
 DECLARE
     keys text[] := ARRAY['s','b','i','f','d','wide','nothing_here'];
@@ -16143,11 +16297,13 @@ BEGIN
             ASSERT SQLSTATE = item.state AND detail = 'Status: ' || pg_temp.status_description(item.state),
                 item.q || ' -> ' || SQLSTATE || ' ' || SQLERRM || ' ' || detail;
         END;
+        IF item.state LIKE '22%' THEN
+            ROLLBACK;
+        END IF;
     END LOOP;
     ASSERT (SELECT ok FROM gql.request('MATCH (p:L) RETURN p.b AND $p = 7 AS ok',
             ARRAY[ROW('p', gql.pack_property_scalar(7))::gql.parameter]) AS t(ok boolean));
 END $values$;
-ROLLBACK;
 
 -- §§5.3.2.6 D1–D2 and 20.24 SR 3. Preserve the written TRIM syntax
 -- for feature detection while applying the same defaults to graph values.
@@ -16213,7 +16369,6 @@ ROLLBACK;
 -- §19.4. The shorthand, its explicit expansion and a query projecting
 -- false or null have the same test of non-emptiness. A private result name
 -- keeps the output disjoint from the fixed outer bindings.
-BEGIN;
 DO $existential_scope$
 DECLARE
     q text;
@@ -16294,9 +16449,9 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - division by zero',q;
         END;
+        ROLLBACK;
     END LOOP;
 END $existential_scope$;
-ROLLBACK;
 
 -- §19.5 and §20.2. Test the syntax boundary in both parsers.
 -- Every input row here binds exactly one node/edge pair.
@@ -16352,7 +16507,6 @@ END $null_primaries$;
 
 -- §19.4. Cross the EXISTS batch threshold with a live outer binding.
 -- The nullable endpoint must not turn into an unconstrained pattern.
-BEGIN;
 DO $existential_batches$
 DECLARE
     prefix constant text := 'MATCH (n:M) OPTIONAL MATCH (n)-[e:E]->(m) RETURN CASE ';
@@ -16388,6 +16542,7 @@ BEGIN
             RAISE EXCEPTION 'suppressed late child error in %',probe;
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 END $existential_batches$;
 
@@ -16451,6 +16606,7 @@ BEGIN
                     ASSERT SQLSTATE=CASE WHEN term LIKE '%.%' THEN '22G04' ELSE '42000' END,
                            q||' raised '||SQLSTATE;
                 END;
+                ROLLBACK;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -16490,6 +16646,7 @@ BEGIN
                         ASSERT detail = 'Status: error: data exception - values not comparable',term;
                         caught := caught + 1;
                     END;
+                    ROLLBACK;
                 END LOOP;
             END LOOP;
         END LOOP;
@@ -16501,7 +16658,6 @@ BEGIN
         ASSERT (SELECT hit FROM gql.request(q) AS t(hit boolean)),term;
     END LOOP;
 END $comparison_status$;
-ROLLBACK;
 
 -- §19.3 GR 2. Observe typed NULL separately from a false comparison.
 BEGIN;
@@ -16654,12 +16810,24 @@ BEGIN
     ASSERT cases=384;
 END $reference_distinct_parameters$;
 
+-- Reuse the IDs in the same transaction as their reservation. Keep
+-- only the old identities for the independent stale-reference probes.
+CREATE TEMP TABLE prior_pair AS
+    SELECT gql.pack_node_reference('ref_distinct_a','1') AS n,
+           gql.pack_edge_reference('ref_distinct_a','3') AS e;
+DELETE FROM ref_distinct_a.edges;
+DELETE FROM ref_distinct_a.nodes;
+INSERT INTO ref_distinct_a.nodes(id,labels) VALUES ('1',ARRAY['Pair']),('2',ARRAY['Pair']);
+INSERT INTO ref_distinct_a.edges(id,source,target,label)
+    VALUES ('3','1','2','Link'),('4','1','2','Link');
+COMMIT;
+
 -- §4.4.4. Copying the old identity is valid. Looking up the deleted
 -- referent must fail, even with a replacement at the same local ID.
 DO $reference_distinct_incarnations$
 DECLARE
-    old_node gql.property_scalar := gql.pack_node_reference('ref_distinct_a','1');
-    old_edge gql.property_scalar := gql.pack_edge_reference('ref_distinct_a','3');
+    old_node gql.property_scalar;
+    old_edge gql.property_scalar;
     probe record;
     item record;
     args gql.parameter[];
@@ -16668,11 +16836,7 @@ DECLARE
     result boolean;
     detail text;
 BEGIN
-    DELETE FROM ref_distinct_a.edges;
-    DELETE FROM ref_distinct_a.nodes;
-    INSERT INTO ref_distinct_a.nodes(id,labels) VALUES ('1',ARRAY['Pair']),('2',ARRAY['Pair']);
-    INSERT INTO ref_distinct_a.edges(id,source,target,label)
-        VALUES ('3','1','2','Link'),('4','1','2','Link');
+    SELECT n,e INTO STRICT old_node,old_edge FROM pg_temp.prior_pair;
     FOR probe IN SELECT * FROM (VALUES
         ('gql.node_reference'::regtype,'(n:Pair)','n',old_node,
          gql.pack_node_reference('ref_distinct_a','1')::gql.property_scalar,
@@ -16701,6 +16865,7 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail='Status: error: data exception - reference value, referent deleted',detail;
         END;
+        ROLLBACK;
 
         -- A named MATCH is a GA04 control. Change only one reference
         -- column across rows. Local IDs alone cannot identify its values.
@@ -16722,8 +16887,10 @@ BEGIN
         END LOOP;
     END LOOP;
 END $reference_distinct_incarnations$;
+DROP TABLE pg_temp.prior_pair;
 
 -- §20.9 GR 5. The implicit singleton group is evaluated once per row.
+BEGIN;
 SET LOCAL client_min_messages = warning;
 \set VERBOSITY sqlstate
 \echo COUNT of reference parameters eliminates NULL only on reached rows
@@ -16754,6 +16921,9 @@ BEGIN
 END $reference_distinct_counts$;
 \set VERBOSITY default
 ROLLBACK;
+DO $$ BEGIN
+    PERFORM gql.request('DROP GRAPH ref_distinct_a DROP GRAPH ref_distinct_b');
+END $$;
 
 
 -- A single wide child takes the buffered read route, unlike repeated
@@ -16820,7 +16990,6 @@ BEGIN
 END $grouping_operands$;
 
 -- §20.21 GR 4 and GR 6 remain mandatory when GA01 is disabled.
-BEGIN;
 DO $finite_results$
 DECLARE
     item record;
@@ -16840,11 +17009,11 @@ BEGIN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT SQLSTATE=item.code AND detail LIKE 'Status: error: data exception - %',q;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT EXISTS (SELECT FROM gql.flag('RETURN INFINITY AS v') WHERE feature_id='GA01');
     ASSERT EXISTS (SELECT FROM gql.flag('RETURN NAN AS v') WHERE feature_id='GA01');
 END $finite_results$;
-ROLLBACK;
 
 -- §4.9.3 and §23.1. Observe notices in addition to row counts. A
 -- populated result with an aggregate warning retains its warning status.
@@ -17414,6 +17583,7 @@ BEGIN
         END LOOP;
     END LOOP;
 END $open_numeric_partition$;
+ROLLBACK;
 
 -- §§20.7 SR 1 d, 5 and 22.18 SR 7–9. The outer choice sees
 -- each child's normalized declaration, before flattening its own union.
@@ -17610,6 +17780,7 @@ BEGIN
                         RAISE EXCEPTION 'did not evaluate selected comparator in %',q;
                     EXCEPTION WHEN division_by_zero THEN NULL;
                     END;
+                    ROLLBACK;
                 END IF;
             END LOOP;
         END LOOP;
@@ -17814,6 +17985,8 @@ BEGIN
             ASSERT observed=CASE WHEN sample.domain=quotient THEN ARRAY['GV65'] ELSE ARRAY['GV65','GV67'] END,q;
         END LOOP;
     END LOOP;
+    PERFORM gql.request('DROP GRAPH arith_closed DROP GRAPH nested_props');
+    PERFORM gql.drop_graph('nested_legacy');
 END $open_null_arithmetic$;
 
 -- In the character fixtures only these written subexpressions combine
@@ -17995,6 +18168,7 @@ BEGIN
     -- §§20.9 and 21.2 SR 67. A reduction can supply the type even
     -- when there is no row or no material value to reduce.
     PERFORM gql.request('SESSION SET GRAPH comparison_null_open');
+    COMMIT;
     FOR fixture IN SELECT * FROM (VALUES
         ('','COUNT(1)','INT64',1),
         ('','SUM(17)','DECIMAL(131072,0)',1),
@@ -18117,6 +18291,7 @@ BEGIN
         RAISE EXCEPTION 'numeric property accepted as a character operand';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    ROLLBACK;
 
     -- §20.24. The length affects the value while the string source
     -- determines the comparison domain.
@@ -18174,6 +18349,7 @@ BEGIN
         RAISE EXCEPTION 'numeric property accepted as a character source';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    ROLLBACK;
     -- A closed result choice can supply a general STRING operand
     -- to character functions and concatenation. Observe NULL's type.
     FOR fixture IN SELECT * FROM (VALUES
@@ -18231,6 +18407,7 @@ BEGIN
         RAISE EXCEPTION 'numeric choice accepted as a character source';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    ROLLBACK;
     q := $q$MATCH (n:Probe) RETURN (NULL) = COALESCE(n.amount,'other')||'!' AS v$q$;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
     BEGIN
@@ -18238,6 +18415,7 @@ BEGIN
         RAISE EXCEPTION 'numeric choice accepted as a concatenation operand';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    ROLLBACK;
     q := $q$MATCH (n:Probe) RETURN COALESCE(n.word,'other')||'!' < (NULL) AS v$q$;
     ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open',pg_temp.word_choice_flags(q)),q;
@@ -18260,6 +18438,7 @@ BEGIN
         RAISE EXCEPTION 'negative character length accepted';
     EXCEPTION WHEN SQLSTATE '22011' THEN NULL;
     END;
+    ROLLBACK;
 
     -- A unit extremum keeps the operand declaration for comparison
     -- NULLs even when no operand row supplies a material value.
@@ -18593,9 +18772,11 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                 ASSERT detail = 'Status: error: data exception - numeric value out of range',detail;
             END;
+            ROLLBACK;
         END IF;
     END LOOP;
 END $parameter_nullif_factors$;
+BEGIN;
 
 -- The parameter reference retains its PVT whether it supplies an
 -- operand directly or the comparison of a simple CASE selector.
@@ -18775,10 +18956,13 @@ BEGIN
     END LOOP;
 END $property_sort_keys$;
 ROLLBACK;
+DROP FUNCTION pg_temp.check_parameter_comparison_null_site(text,text,text,integer,gql.parameter[]);
+DO $$ BEGIN
+    PERFORM gql.request('DROP GRAPH comparison_null_open DROP GRAPH comparison_null_closed');
+END $$;
 
 -- §21.2 SR 67. A local singleton retains its reference declaration in
 -- comparison contexts even when the evaluator uses a graph-local ID.
-BEGIN;
 DO $reference_null_sites$
 DECLARE
     fixture record;
@@ -18980,6 +19164,7 @@ DECLARE
     checked integer := 0;
 BEGIN
     PERFORM gql.request('SESSION SET GRAPH reference_null_open');
+    COMMIT;
     FOR item IN SELECT * FROM (VALUES
         ('upper',gql.pack_exact_scalar(high),'$x'),
         ('lower',gql.pack_exact_scalar(-high),'$x'),
@@ -19043,6 +19228,9 @@ BEGIN
                             THEN 'Status: error: data exception - string data, right truncation'
                             ELSE 'Status: error: data exception - numeric value out of range' END,test;
                     END;
+                    IF expected IS NOT NULL THEN
+                        ROLLBACK;
+                    END IF;
                     checked := checked+1;
                 END LOOP;
             END LOOP;
@@ -19050,8 +19238,8 @@ BEGIN
     END LOOP;
     ASSERT checked=540,checked;
     PERFORM gql.request('SESSION SET GRAPH minimum');
+    PERFORM gql.request('DROP GRAPH reference_null_open');
 END $unit_ranges$;
-ROLLBACK;
 
 -- §21.2 SR 67 and §4.17.4.3. A SQL NULL alone cannot distinguish an
 -- inferred material type from a nullable type or identify a reference.
@@ -19418,7 +19606,6 @@ BEGIN
 END $null_factors$;
 \set VERBOSITY default
 SET client_min_messages = error;
-BEGIN;
 DO $null_factor_errors$
 DECLARE
     pre text;
@@ -19435,10 +19622,10 @@ BEGIN
                 RAISE EXCEPTION 'missed division by zero %',q;
             EXCEPTION WHEN SQLSTATE '22012' THEN NULL;
             END;
+            ROLLBACK;
         END LOOP;
     END LOOP;
 END $null_factor_errors$;
-ROLLBACK;
 
 DROP FUNCTION pg_temp.null_site(text,text,boolean);
 
@@ -20019,7 +20206,6 @@ ROLLBACK;
 -- comparability and value preservation. Independent empty-heading MATCH
 -- controls use typed parameters for the comparable minimum cases. Numeric
 -- ranks distinguish exact 0.1 and 2^53+1 from nearby binary64 values.
-BEGIN;
 DO $scalar_comparison_matrix$
 DECLARE
     probe record;
@@ -20060,6 +20246,7 @@ BEGIN
         THEN gql.pack_property_map(ARRAY[]::text[],ARRAY[]::gql.property_scalar[])
         ELSE gql.pack_property_map(ARRAY['p'], ARRAY[image]) END
     FROM ranked JOIN sample_comparands USING (key);
+    COMMIT;
 
     FOR probe IN
         SELECT l.key AS left_key,r.key AS right_key,l.domain AS left_domain,r.domain AS right_domain,
@@ -20123,14 +20310,17 @@ BEGIN
             END IF;
             ASSERT actual IS NOT DISTINCT FROM expected,q;
             minimum_checked := minimum_checked+1;
+        ELSE
+            ROLLBACK;
         END IF;
         checked := checked+1;
     END LOOP;
     ASSERT checked = 1372 AND incompatible = 560;
     ASSERT minimum_checked = 812;
+    DROP TABLE sample_comparands;
+    PERFORM gql.request('DROP GRAPH mandatory_comparison');
     PERFORM gql.request('SESSION CLOSE');
 END $scalar_comparison_matrix$;
-ROLLBACK;
 
 -- §§20.4 and 22.1. The same parameter type and value follow the name
 -- into every candidate occurrence and into a nested fixed read.
@@ -21431,7 +21621,6 @@ ROLLBACK;
 
 -- §5.3.4 D2. Check the arguments supplied at each invocation, including
 -- requests that must fail before, or only during, child evaluation.
-BEGIN;
 CREATE FUNCTION pg_temp.check_invocation(q text, graph_name text, args gql.parameter[],
                                          want boolean, expected_state text) RETURNS boolean
 LANGUAGE plpgsql AS $check$
@@ -21482,6 +21671,7 @@ BEGIN
     PERFORM gql.request('SESSION SET VALUE $first103 = TRUE SESSION SET VALUE $second103 = FALSE');
     FOREACH g IN ARRAY ARRAY['pos103','neg103','empty103'] LOOP
         PERFORM gql.request('SESSION SET GRAPH '||g);
+        COMMIT;
         FOREACH depth IN ARRAY ARRAY[0,520] LOOP
             FOR sample IN SELECT * FROM (VALUES
                 ('saved','both',true,false),
@@ -21513,12 +21703,16 @@ BEGIN
                     WHEN g='empty103' OR (g='pos103' AND sample.pos_ok) OR (g='neg103' AND sample.neg_ok)
                     THEN '00000' ELSE '22012' END;
                 ASSERT pg_temp.check_invocation(q,g,args,g<>'empty103',code),q;
+                IF code='22012' THEN
+                    ROLLBACK;
+                END IF;
             END LOOP;
         END LOOP;
     END LOOP;
     PERFORM gql.request('SESSION RESET PARAMETER $first103');
     PERFORM gql.request('SESSION RESET PARAMETER $second103');
     PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH pos103 DROP GRAPH neg103 DROP GRAPH empty103');
 END $invocation_sites$;
 
 -- §§16.3, 16.4 and 22.6. NULL in the expectation table means that no
@@ -21544,6 +21738,7 @@ BEGIN
         (:A {p:FALSE})-[:M {p:TRUE}]->(:B {p:TRUE}),(:D),(:D)');
     FOREACH g IN ARRAY ARRAY['one103','two103'] LOOP
         PERFORM gql.request('SESSION SET GRAPH '||g);
+        COMMIT;
         FOR sample IN SELECT * FROM (VALUES
             ('(a:A)-[e:L]->(b:B)','a.p IS TRUE',true,NULL),
             ('(b:B)<-[e:L]-(a:A)','a.p IS TRUE',true,NULL),
@@ -21571,13 +21766,18 @@ BEGIN
                     ASSERT pg_temp.check_invocation(q,g,args,ok,
                         CASE WHEN mode='aggregate' AND observed_path IS NOT NULL AND NOT ok
                              THEN '22012' ELSE '00000' END),q;
+                    IF mode='aggregate' AND observed_path IS NOT NULL AND NOT ok THEN
+                        ROLLBACK;
+                    END IF;
                 END LOOP;
             END LOOP;
         END LOOP;
     END LOOP;
     PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH one103 DROP GRAPH two103');
+    PERFORM gql.request('SESSION CLOSE');
 END $invocation_patterns$;
-ROLLBACK;
+DROP FUNCTION pg_temp.check_invocation(text,text,gql.parameter[],boolean,text);
 
 -- §5.3.4 D2. A packed path product seeks by its preceding node slot.
 -- The following match consumes that product and preserves all earlier slots.
@@ -21735,6 +21935,7 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $join_fixed_fields$;
+ROLLBACK;
 
 -- §§4.15.4 D16, 5.3.2.6 D1. Keep the incoming names distinct from
 -- those added by a child. An explicit YIELD is a GQ19 control only.
@@ -21755,6 +21956,7 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH child_records ANY');
     PERFORM gql.request('SESSION SET GRAPH child_records');
     PERFORM gql.request('INSERT (a:A {p:TRUE})-[:L {p:TRUE}]->(b:B {p:FALSE}),(:D),(:D)');
+    COMMIT;
     FOREACH seed IN ARRAY ARRAY['A','Missing'] LOOP
         FOR edge IN VALUES ('(a)-[e:L]->(b)',true),('(b)<-[e:L]-(a)',true),('(a)<-[e:L]-(b)',false) LOOP
             -- The two duplicate witnesses must not obscure a wrong
@@ -21775,6 +21977,9 @@ BEGIN
                 EXCEPTION WHEN division_by_zero THEN
                     ASSERT seed='A' AND edge.column2 AND field<>'',q;
                 END;
+                IF seed='A' AND edge.column2 AND field<>'' THEN
+                    ROLLBACK;
+                END IF;
             END LOOP;
         END LOOP;
         FOREACH policy IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
@@ -21804,8 +22009,10 @@ BEGIN
         END LOOP;
     END LOOP;
     PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH child_records');
+    PERFORM gql.request('SESSION CLOSE');
 END $nested_record_inputs$;
-ROLLBACK;
+DROP FUNCTION pg_temp.check_nested_yield(text);
 
 -- §4.3.6 D20/D24: equal complete headings at the join under test.
 -- The named seed and the nullable preparation are fixture setup, not

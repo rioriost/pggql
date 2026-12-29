@@ -23,7 +23,8 @@ END $$;
 
 -- GG02 / GD01. Closed JSONB declarations are store destinations. The
 -- native GG01 property domain and SQL CHECK constraints are separate.
-BEGIN;
+-- §4.6.2 D5. Preserve the initial rows across rollbacks, but inspect
+-- failed assignments before ending their transactions.
 DO $closed_numeric_writes$
 DECLARE
     q text;
@@ -70,6 +71,7 @@ BEGIN
     SELECT properties INTO STRICT e FROM prices.edges;
     ASSERT (a->>'f')::float8=rounded AND a->>'d'='0.25';
     ASSERT (e->>'f')::float8=rounded AND e->>'d'='1.20';
+    COMMIT;
     -- The GQL type of g is FLOAT. Its JSON spelling 0.1 cannot be used
     -- as the exact source for DECIMAL(4,2). A failure in a later element
     -- must leave all earlier edits, inserts and reserved IDs untouched.
@@ -96,6 +98,7 @@ BEGIN
         ASSERT (SELECT properties::text=a::text FROM prices.nodes WHERE labels=ARRAY['A']),q;
         ASSERT (SELECT properties::text=b::text FROM prices.nodes WHERE labels=ARRAY['B']),q;
         ASSERT (SELECT properties::text=e::text FROM prices.edges),q;
+        ROLLBACK;
     END LOOP;
     FOREACH q IN ARRAY ARRAY[
         'MATCH (a:A)-[e:R]->{1,1}(b:B) SET a.d=e.d',
@@ -126,12 +129,10 @@ BEGIN
     PERFORM gql.request('SESSION CLOSE');
     PERFORM gql.request('DROP GRAPH prices');
 END $closed_numeric_writes$;
-ROLLBACK;
 
 -- Reload the stored declaration for named and copied shapes. Strict
 -- store bounds are checked against the unrounded decimal, not the
 -- nearest finite endpoint. SQL loading retains the existing CHECK API.
-BEGIN;
 DO $closed_store_bounds$
 DECLARE
     min32 numeric := power(5::numeric,149)*1e-149::numeric;
@@ -152,6 +153,7 @@ BEGIN
     END LOOP;
     PERFORM gql.request('USE copied_prices INSERT (:C {f:0,d:3})');
     ASSERT (SELECT properties->>'d'='3.000' FROM copied_prices.nodes);
+    COMMIT;
     FOREACH x IN ARRAY ARRAY[min32-1e-150::numeric,-min32+1e-150::numeric,max32+1,-max32-1] LOOP
         args := ARRAY[ROW('x',gql.pack_exact_scalar(x))::gql.parameter];
         FOREACH q IN ARRAY ARRAY['USE copied_prices MATCH (n:C) SET n.d=4,n.f=$x',
@@ -161,6 +163,9 @@ BEGIN
                 RAISE EXCEPTION 'rounded out-of-range decimal into FLOAT32: %',x;
             EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
             END;
+            ASSERT (SELECT count(*)=4 FROM named_prices.nodes);
+            ASSERT (SELECT properties->>'d'='3.000' AND properties->>'f'='0' FROM copied_prices.nodes);
+            ROLLBACK;
         END LOOP;
     END LOOP;
     ASSERT (SELECT count(*)=4 AND bool_and(properties->>'d'='1.000') FROM named_prices.nodes);
@@ -172,7 +177,6 @@ BEGIN
     END;
     PERFORM gql.request('DROP GRAPH copied_prices DROP GRAPH named_prices DROP GRAPH TYPE price_type');
 END $closed_store_bounds$;
-ROLLBACK;
 
 -- §20.9. Force one group containing both rows. Ordering of the list is
 -- immaterial. Testing LIST<A|B> is different from testing LIST<A>|LIST<B>.
@@ -230,7 +234,6 @@ END $$;
 ROLLBACK;
 
 -- §22.10. Static rejection also applies before matching zero rows.
-BEGIN;
 DO $$
 DECLARE
     q text;
@@ -267,6 +270,7 @@ BEGIN
         RAISE EXCEPTION 'NULL assigned to non-null LET';
     EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
     END;
+    ROLLBACK;
     FOREACH q IN ARRAY ARRAY[
         'USE flow_closed MATCH (n:Person) LET k TYPED NODE LABEL City = n RETURN k IS TYPED NODE',
         'LET x TYPED TABLE {a STRING} = TABLE { RETURN 1 AS a } RETURN x IS TYPED TABLE'
@@ -276,6 +280,7 @@ BEGIN
             RAISE EXCEPTION 'invalid constrained reference assignment succeeded: %', q;
         EXCEPTION WHEN SQLSTATE '22G0W' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     ASSERT (SELECT v FROM gql.request('LET x TYPED FLOAT|BOOL = CASE WHEN TRUE THEN 1 ELSE FALSE END
         RETURN x IS TYPED FLOAT AS v') AS t(v boolean));
@@ -287,6 +292,7 @@ BEGIN
         RAISE EXCEPTION 'all destinations were out of range';
     EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
     END;
+    ROLLBACK;
     PERFORM gql.request($q$USE flow_old MATCH (n:X) SET n.v = CASE WHEN n.i=1 THEN 1 ELSE 'x' END,
         n.lst=[CASE WHEN TRUE THEN 1 ELSE FALSE END], n.a=CASE WHEN TRUE THEN [1] ELSE [2.00] END$q$);
     ASSERT (SELECT count(*) = 2 AND bool_and(properties->'v' =
@@ -294,8 +300,8 @@ BEGIN
         AND properties->>'a'='[1.00]' AND properties->>'lst'='[1]') FROM flow_old.nodes);
     PERFORM gql.request('USE flow_old INSERT (:Z {v:COALESCE(1,FALSE,2.00)})');
     ASSERT (SELECT properties->>'v'='1' FROM flow_old.nodes WHERE labels=ARRAY['Z']);
+    ROLLBACK;
 END $$;
-ROLLBACK;
 
 -- §4.13. Test the actual referent, not just its base type or graph declaration.
 DO $reference_shapes$
@@ -468,7 +474,6 @@ BEGIN
 END $projected_references$;
 
 -- Read an edge through its SQL reference, change direction, and retest.
-BEGIN;
 DO $edge_shapes$
 DECLARE
     args gql.parameter[];
@@ -506,6 +511,7 @@ BEGIN
         RAISE EXCEPTION 'stale edge passed a constrained reference predicate';
     EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
     END;
+    ROLLBACK;
     PERFORM gql.request('USE flow_map INSERT ()-[:Blank]->(:Q)');
     ASSERT (SELECT v FROM gql.request('USE flow_map MATCH ()-[e:Blank]->()
         RETURN e IS TYPED ()-[:Blank]->(:Q) AS v') AS t(v boolean));
@@ -540,8 +546,8 @@ BEGIN
         WHERE feature_id='GG26');
     ASSERT (SELECT v FROM gql.query('flow_closed','MATCH (n:Person) RETURN
         n IS TYPED NODE LABEL Person {i INT, s STRING} AS v') AS t(v boolean));
+    ROLLBACK;
 END $edge_shapes$;
-ROLLBACK;
 
 -- Keep the selected temporal family across a NEXT binding table.
 DO $selection$
@@ -612,7 +618,6 @@ BEGIN
 END $selection$;
 
 -- Preserve the source displacement and apply the session displacement for projected assignment.
-BEGIN;
 DO $projected_zone$
 DECLARE q text;
         item record;
@@ -643,6 +648,7 @@ BEGIN
         EXCEPTION WHEN SQLSTATE '22G03' THEN
             NULL;
         END;
+        ROLLBACK;
     END LOOP;
 
     q := $q$USE flow_closed MATCH (n:Person)
@@ -690,6 +696,7 @@ BEGIN
         EXCEPTION WHEN SQLSTATE '22G03' THEN
             NULL;
         END;
+        ROLLBACK;
     END LOOP;
 
     choice := 'CASE WHEN n.i=1 THEN NULL WHEN n.i=2 THEN DATE ''2026-12-19'' ELSE ''2026-12-19'' END';
@@ -707,6 +714,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22004' THEN
         NULL;
     END;
+    ROLLBACK;
 
     choice := 'CASE WHEN n.i=1 THEN ZONED DATETIME ''2026-12-19T23:45:00+03:30''
         ELSE ''2026-12-19T23:45:00+03:30'' END';
@@ -746,6 +754,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22G03' THEN
         NULL;
     END;
+    ROLLBACK;
 
     q := format(base, '2') || ' NEXT LET k TYPED DATE = d RETURN k AS v';
     BEGIN
@@ -754,6 +763,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22G03' THEN
         NULL;
     END;
+    ROLLBACK;
 
     q := null_base || ' NEXT LET k TYPED DATE = d RETURN k IS TYPED DATE AS ok,
         k IS TYPED DATE NOT NULL AS required_value, k AS visible';
@@ -767,8 +777,8 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22004' THEN
         NULL;
     END;
+    ROLLBACK;
 END $projected_date_assignment$;
-ROLLBACK;
 
 -- §22.20 SR 5(m,u-w). Every pair alone is orderable. All permutations
 -- (including duplicate members) must give the same diagnostic for the triple.

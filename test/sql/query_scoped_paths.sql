@@ -10,14 +10,14 @@ SET search_path = pg_catalog, gql;
 SET pg_gql.legacy_select_grouping = off;
 SET TIME ZONE 'America/Los_Angeles';
 
--- Discard the fixture after the caught execution failures.
-BEGIN;
+-- §4.6.2 D5. Keep the fixture when rolling back each failed procedure.
 DO $$
 DECLARE
     q text;
 BEGIN
     PERFORM gql.request('CREATE GRAPH gr ANY');
     PERFORM gql.request('USE gr INSERT (:S {i:1})-[:R {x:1}]->(:M {i:2})-[:R {x:2}]->(:T {i:3})');
+    COMMIT;
 
     -- §14.4 and §16.3. Qualify before extending individual input rows.
     ASSERT (SELECT array_agg(v ORDER BY v) = ARRAY['[1]'::jsonb,'[1,2]'::jsonb]
@@ -129,6 +129,7 @@ BEGIN
             RAISE EXCEPTION 'state limit was lost in %',q;
         EXCEPTION WHEN SQLSTATE '54000' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
 
     -- Selection precedes the clause filter. The longer path cannot replace the shortest.
@@ -186,6 +187,7 @@ BEGIN
             RAISE EXCEPTION 'accepted invalid displacement %',bad;
         EXCEPTION WHEN SQLSTATE '22007' THEN NULL;
         END;
+        ROLLBACK;
     END LOOP;
     -- §19.3 and §22.11. Equal instants may carry different offsets.
     -- The later instant here sorts earlier if compared as local text.
@@ -233,7 +235,5 @@ BEGIN
     PERFORM gql.request('SESSION RESET TIME ZONE');
     PERFORM gql.request('DROP GRAPH gr');
 END $$;
-
-ROLLBACK;
 DROP EXTENSION pg_gql;
 SELECT 'scoped typed paths and temporal displacements checked';

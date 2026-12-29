@@ -149,7 +149,6 @@ SELECT id, ARRAY['X'], gql.pack_property_map(ARRAY['i','d','f','s','b','m','z','
     gql.pack_property_scalar(2.00::numeric), gql.pack_property_scalar(9007199254740993::bigint),
     gql.pack_property_scalar(0.1::float8)]) FROM n;
 
-BEGIN;
 DO $$
 DECLARE
     expr text;
@@ -226,9 +225,9 @@ BEGIN
             ASSERT SQLSTATE = item.state AND detail LIKE 'Status: error: %',
                 item.q || ' -> ' || SQLSTATE || ' ' || SQLERRM;
         END;
+        ROLLBACK;
     END LOOP;
 END $$;
-ROLLBACK;
 
 -- §22.18–19. Check scale independently of numeric equality, even in
 -- unselected branches with runtime errors and in nested expressions.
@@ -487,7 +486,6 @@ BEGIN
     ASSERT r.a='[0.1]'::jsonb AND r.b=r.a AND r.c=r.a AND r.d=r.a;
 END $numeric_components$;
 
-BEGIN;
 DO $record_sites$
 DECLARE
     q text;
@@ -515,9 +513,9 @@ BEGIN
         EXCEPTION WHEN OTHERS THEN
             ASSERT SQLSTATE=item.code, item.value||' raised '||SQLSTATE;
         END;
+        ROLLBACK;
     END LOOP;
 END $record_sites$;
-ROLLBACK;
 
 SET TIME ZONE 'America/Los_Angeles';
 SELECT gql.request('SESSION SET TIME ZONE ''+09:30''');
