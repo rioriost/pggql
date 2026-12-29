@@ -1998,9 +1998,19 @@ stale_graph(const char *dsn, PGconn *conn)
 
 			PQclear(execute(reader, "ROLLBACK TO prior"));
 			res = session_request(reader, &session, read_true);
+			state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && state &&
+				  strcmp(state, "25P02") == 0 && PQtransactionStatus(reader) == PQTRANS_INERROR &&
+				  strcmp(PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY),
+						 "cannot start a GQL procedure after a failed GQL procedure") == 0,
+				  "a procedure started after a failed DROP");
+			PQclear(res);
+			expect_session_status(&session, NULL, NULL);
+			PQclear(execute(reader, "ROLLBACK AND CHAIN"));
+			res = session_request(reader, &session, read_true);
 			check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
 				  strcmp(PQgetvalue(res, 0, 0), "t") == 0 &&
-				  PQtransactionStatus(reader) == PQTRANS_INTRANS, "savepoint recovery failed");
+				  PQtransactionStatus(reader) == PQTRANS_INTRANS, "outer rollback recovery failed");
 			PQclear(res);
 			expect_session_status(&session, "00000", "note: successful completion");
 			PQclear(execute(reader, "ROLLBACK"));

@@ -364,6 +364,23 @@ subtest 'Failed catalog owner releases a competing creator' => sub {
     $observer->quit;
 };
 
+# A failed execution bars a new procedure even after host recovery.
+# Check this separately from the outcome of COMMIT or PREPARE.
+sub recovery_probe
+{
+    return q{
+        DO $$ BEGIN
+            PERFORM v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+            ASSERT FOUND;
+            PERFORM set_config('probe.follow','00000',true);
+        EXCEPTION WHEN SQLSTATE '25P02' THEN
+            ASSERT SQLERRM = 'cannot start a GQL procedure after a failed GQL procedure';
+            PERFORM set_config('probe.follow',SQLSTATE,true);
+        END $$;
+        SELECT current_setting('probe.follow');
+    };
+}
+
 # The catalog name lock is taken before the first catalog write.
 # Compare a deadlock there with a cycle entirely in host SQL.
 sub deadlock_recovery
@@ -424,10 +441,10 @@ sub deadlock_recovery
         END \$\$;
         SELECT current_setting('cycle.diagnostic');
     };
-    my ($trace) = $a->query($recover . qq{
+    my ($trace) = $a->query($recover . recovery_probe() . qq{
         SELECT pg_current_xact_id() = '$xid'::xid8, '$name._graph'::regclass::oid = $oid;
     });
-    is($trace, "40P01 deadlock detected\nt|t", "$label recovered in original XID");
+    is($trace, "40P01 deadlock detected\n00000\nt|t", "$label recovered in original XID");
     is($observer->query_safe($wait), 't', "$label peer still waiting");
     my $prepare = $action eq 'PREPARE';
     my $finish = $prepare ? "PREPARE TRANSACTION '$name'" : 'COMMIT';
@@ -501,8 +518,9 @@ sub stale_recovery
         END \$\$;
         SELECT current_setting('probe.stale');
     };
-    my ($trace) = $a->query($query . "SELECT pg_current_xact_id()='$xid'::xid8;");
-    is($trace, "40001\nt", "$key recovered");
+    my $next = $op eq 'read' ? '00000' : '25P02';
+    my ($trace) = $a->query($query . recovery_probe() . "SELECT pg_current_xact_id()='$xid'::xid8;");
+    is($trace, "40001\n$next\nt", "$key recovered");
     my $finish = $action eq 'COMMIT' ? 'COMMIT' : "PREPARE TRANSACTION '$key'";
     my ($end) = $a->query(qq{
         \\set ON_ERROR_STOP off

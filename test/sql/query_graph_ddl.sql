@@ -953,7 +953,6 @@ ROLLBACK;
 
 -- §4.8.2. Exercise re-entry from an executing request and the cleanup
 -- of the root context on both normal completion and an exception.
-BEGIN;
 CREATE TEMP SEQUENCE gql_request_probes;
 CREATE FUNCTION public.gql_probe_request_stack() RETURNS event_trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -983,6 +982,7 @@ BEGIN
     ASSERT NOT FOUND;
     ASSERT (SELECT is_called AND last_value = 1 FROM pg_temp.gql_request_probes);
     ASSERT (SELECT v = 7 FROM gql.request('RETURN $saved AS v') AS q(v numeric));
+    COMMIT;
     BEGIN
         PERFORM gql.request('CREATE GRAPH stack_failed ANY');
         RAISE EXCEPTION 'the second request did not abort';
@@ -991,13 +991,150 @@ BEGIN
     END;
     ASSERT (SELECT last_value = 2 FROM pg_temp.gql_request_probes);
     ASSERT to_regnamespace('stack_failed') IS NULL;
+    BEGIN
+        PERFORM v FROM gql.request('RETURN $saved + 1 AS v') AS q(v numeric);
+        RAISE EXCEPTION 'continued after catalog failure';
+    EXCEPTION WHEN SQLSTATE '25P02' THEN
+        ASSERT SQLERRM='cannot start a GQL procedure after a failed GQL procedure';
+    END;
+    ROLLBACK;
     ASSERT (SELECT v = 8 FROM gql.request('RETURN $saved + 1 AS v') AS q(v numeric));
     PERFORM gql.request('CREATE GRAPH stack_last ANY');
     ASSERT (SELECT last_value = 3 FROM pg_temp.gql_request_probes);
     ASSERT (SELECT count(*) = 2 FROM gql.graphs WHERE graph_name IN ('stack_first','stack_last'));
     PERFORM gql.request('SESSION CLOSE');
 END $request_stack$;
+DROP EVENT TRIGGER gql_probe_request_stack;
+DROP FUNCTION public.gql_probe_request_stack();
+DROP SEQUENCE pg_temp.gql_request_probes;
+DO $$ BEGIN PERFORM gql.request('DROP GRAPH stack_first DROP GRAPH stack_last'); END $$;
+
+-- §4.6.2 D5. A caught execution error survives savepoint recovery.
+-- The four conditional catalog paths can finish without changing data.
+SET client_min_messages = error;
+DO $failure_setup$
+BEGIN
+    PERFORM gql.request('CREATE GRAPH d5_anchor ANY');
+    PERFORM gql.request('CREATE GRAPH TYPE d5_shape { (:Tag) }');
+END $failure_setup$;
+CREATE FUNCTION public.gql_fail_start() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF current_setting('d5.failure',true) IN ('40001','40P01') THEN
+        RAISE EXCEPTION 'catalog failure' USING ERRCODE=current_setting('d5.failure');
+    END IF;
+END $$;
+CREATE EVENT TRIGGER gql_fail_start ON ddl_command_start WHEN TAG IN ('CREATE SCHEMA')
+    EXECUTE FUNCTION public.gql_fail_start();
+DO $failed_procedure$
+DECLARE
+    cause text;
+    code text;
+    q text;
+    blocked boolean;
+    xid xid8;
+    attempts integer := 0;
+BEGIN
+    FOREACH cause IN ARRAY ARRAY['22012','40001','40P01','validation','host','ok'] LOOP
+        blocked := cause IN ('22012','40001','40P01');
+        FOREACH q IN ARRAY ARRAY[
+            'CREATE GRAPH IF NOT EXISTS d5_anchor ANY',
+            'DROP GRAPH IF EXISTS d5_absent',
+            'CREATE GRAPH TYPE IF NOT EXISTS d5_shape { (:Tag) }',
+            'DROP GRAPH TYPE IF EXISTS d5_absent_type',
+            'CREATE GRAPH d5_after ANY',
+            'RETURN TRUE AS v'
+        ] LOOP
+            xid := pg_current_xact_id();
+            code := '00000';
+            BEGIN
+                CASE cause
+                    WHEN '22012' THEN PERFORM FROM gql.request('RETURN 1/0 AS v') t(v numeric);
+                    WHEN 'validation' THEN PERFORM FROM gql.request('RETURN missing AS v') t(v boolean);
+                    WHEN 'host' THEN PERFORM 1/0;
+                    WHEN 'ok' THEN ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
+                    ELSE
+                        PERFORM set_config('d5.failure',cause,true);
+                        PERFORM gql.request('CREATE GRAPH d5_lost ANY');
+                END CASE;
+            EXCEPTION WHEN OTHERS THEN
+                code := SQLSTATE;
+                IF cause IN ('40001','40P01') THEN
+                    ASSERT SQLERRM='catalog failure',SQLERRM;
+                END IF;
+            END;
+            ASSERT code=CASE cause WHEN 'ok' THEN '00000' WHEN 'validation' THEN '42000'
+                                WHEN 'host' THEN '22012' ELSE cause END,code;
+            ASSERT to_regnamespace('d5_lost') IS NULL;
+            BEGIN
+                IF q LIKE 'RETURN %' THEN
+                    ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+                ELSE
+                    PERFORM gql.request(q);
+                END IF;
+                ASSERT NOT blocked,q;
+            EXCEPTION WHEN SQLSTATE '25P02' THEN
+                ASSERT blocked AND SQLERRM='cannot start a GQL procedure after a failed GQL procedure',q;
+            END;
+            ASSERT (to_regnamespace('d5_after') IS NOT NULL)=(NOT blocked AND q='CREATE GRAPH d5_after ANY'),q;
+            ASSERT pg_current_xact_id()=xid;
+            ROLLBACK;
+            ASSERT pg_current_xact_id()<>xid AND to_regnamespace('d5_after') IS NULL;
+            ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
+            attempts := attempts+1;
+        END LOOP;
+    END LOOP;
+    ASSERT attempts=36;
+END $failed_procedure$;
+DROP EVENT TRIGGER gql_fail_start;
+DROP FUNCTION public.gql_fail_start();
+
+-- Name resolution and the EXECUTE privilege check still precede
+-- execution. A rejected procedure must not run its SESSION CLOSE.
+BEGIN;
+REVOKE EXECUTE ON FUNCTION gql.execute_ddl(text) FROM PUBLIC;
+DO $failed_entry$
+BEGIN
+    BEGIN
+        PERFORM FROM gql.request('RETURN 1/0 AS v') t(v numeric);
+        RAISE EXCEPTION 'missing arithmetic error';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    SET LOCAL ROLE gql_ddl_owner;
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH IF NOT EXISTS d5_anchor ANY');
+        RAISE EXCEPTION 'ignored EXECUTE';
+    EXCEPTION WHEN insufficient_privilege THEN
+        ASSERT SQLERRM LIKE '%execute_ddl%',SQLERRM;
+    END;
+    RESET ROLE;
+    BEGIN
+        PERFORM gql.request('DROP GRAPH d5_missing');
+        RAISE EXCEPTION 'missing graph accepted';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM LIKE '%d5_missing%',SQLERRM;
+    END;
+    PERFORM gql.request('SESSION SET VALUE $keep = 7');
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH IF NOT EXISTS d5_anchor ANY SESSION CLOSE');
+        RAISE EXCEPTION 'catalog procedure started';
+    EXCEPTION WHEN SQLSTATE '25P02' THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql.request('RETURN TRUE AS v SESSION CLOSE');
+        RAISE EXCEPTION 'query started';
+    EXCEPTION WHEN SQLSTATE '25P02' THEN NULL;
+    END;
+    PERFORM gql.execute_ddl('CREATE GRAPH IF NOT EXISTS d5_anchor ANY');
+    ASSERT NOT EXISTS (SELECT FROM gql.query('d5_anchor','MATCH (n) RETURN n') t(n gql.typed_node_value));
+END $failed_entry$;
 ROLLBACK;
+DO $failure_cleanup$
+BEGIN
+    ASSERT (SELECT v=7 FROM gql.request('RETURN $keep AS v') t(v numeric));
+    PERFORM gql.request('DROP GRAPH d5_anchor DROP GRAPH TYPE d5_shape SESSION CLOSE');
+END $failure_cleanup$;
+SET client_min_messages = warning;
+
 -- §§4.7.6 and 4.8.2. Compare the fused path with the same two
 -- predicates evaluated independently. The two children reuse m and
 -- the grandchildren reuse k. None may shadow the surrounding n.

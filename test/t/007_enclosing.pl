@@ -107,16 +107,26 @@ sub exercise
                EXISTS (SELECT FROM host_log WHERE id = '$inside'),
                EXISTS (SELECT FROM host_log WHERE id = '$after');
     };
-    my $kept = 't|f|t|t|f|t';
+    my $kept = 't|f|f|t|f|t';
     my $empty = 'f|f|f|f|f|f';
     my $restore = $form eq 'savepoint' ? qq{
         ROLLBACK TO inner_sp;
         RELEASE inner_sp;
         INSERT INTO host_log VALUES ('$after');
     } : '';
+    my $later = qq{
+        DO \$\$ BEGIN
+            BEGIN
+                PERFORM gql.request('CREATE GRAPH $after ANY');
+                RAISE EXCEPTION 'procedure succeeded after rollback was requested';
+            EXCEPTION WHEN SQLSTATE '25P02' THEN
+                ASSERT SQLERRM='cannot start a GQL procedure after a failed GQL procedure', SQLERRM;
+            END;
+        END \$\$;
+    };
     my $resume = $recover ? qq{
         $restore
-        SELECT gql.request('CREATE GRAPH $after ANY');
+        $later
         SELECT pg_current_xact_id() = :'xid'::xid8;
         $view
     } : '';

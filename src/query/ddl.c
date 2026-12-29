@@ -1811,6 +1811,8 @@ execute_graph_type_ddl(const GqlGraphDdl *ddl, const char *source, const char *q
 			if (OidIsValid(oid))
 			{
 				ReleaseSysCache(fetch_graph_type(oid, qualified));
+				if (request)
+					gql_check_procedure_start();
 				ereport(NOTICE,
 						(errcode(ERRCODE_DUPLICATE_OBJECT),
 						 errmsg("GQL graph type %s already exists, skipping", qualified)));
@@ -1854,6 +1856,8 @@ execute_graph_type_ddl(const GqlGraphDdl *ddl, const char *source, const char *q
 
 		if (!HeapTupleIsValid(tuple))
 		{
+			if (request)
+				gql_check_procedure_start();
 			ereport(NOTICE,
 					(errcode(ERRCODE_UNDEFINED_OBJECT),
 					 errmsg("GQL graph type %s does not exist, skipping", qualified)));
@@ -1891,6 +1895,8 @@ skip_existing_graph_create(const char *name, const char *graph, bool request)
 		return false;
 	check_graph_identity(graph, nsp);
 	check_storage_graph_name(name, graph, nsp);
+	if (request)
+		gql_check_procedure_start();
 	ereport(NOTICE,
 			(errcode(ERRCODE_DUPLICATE_SCHEMA),
 			 errmsg("GQL graph \"%s\" already exists, skipping", name)));
@@ -2594,7 +2600,10 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 			if (ddl->kind == GQL_DROP_GRAPH && !OidIsValid(graph_to_drop))
 			{
 				if (request)
+				{
+					gql_check_procedure_start();
 					gql_record_request_warning(GQL_STATUS_MISSING_GRAPH);
+				}
 				ereport(WARNING,
 						(errcode(GQL_STATUS_MISSING_GRAPH),
 						 errmsg("GQL graph \"%s\" does not exist, skipping", ddl->name),

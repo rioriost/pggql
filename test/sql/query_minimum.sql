@@ -15845,7 +15845,6 @@ ROLLBACK;
 -- §§4.6.4 and 4.7.3. An exception block is a host subtransaction.
 -- Recover twice, including rethrow from an inner handler. The original
 -- graph and the outer transaction survive, but neither inner graph does.
-BEGIN;
 DO $host_recovery$
 DECLARE
     original oid := 'minimum._graph'::regclass;
@@ -15867,13 +15866,22 @@ BEGIN
             ASSERT detail = 'Status: ' || pg_temp.status_description('22012'),detail;
             ASSERT 'minimum._graph'::regclass::oid = original;
             ASSERT to_regnamespace('inner_lost') IS NULL AND to_regnamespace('middle_lost') IS NOT NULL;
-            ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
+            BEGIN
+                PERFORM v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+                RAISE EXCEPTION 'continued a failed procedure';
+            EXCEPTION WHEN SQLSTATE '25P02' THEN
+                ASSERT SQLERRM = 'cannot start a GQL procedure after a failed GQL procedure',SQLERRM;
+            END;
             RAISE;
         END;
     EXCEPTION WHEN division_by_zero THEN
         ASSERT to_regnamespace('middle_lost') IS NULL AND to_regnamespace('outer_saved') IS NOT NULL;
         ASSERT pg_current_xact_id() = outer_xid;
     END;
+    ROLLBACK;
+    ASSERT pg_current_xact_id() <> outer_xid AND to_regnamespace('outer_saved') IS NULL;
+    ASSERT 'minimum._graph'::regclass::oid = original;
+    ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
     -- Validation, narrow bounded casts, arithmetic and substring errors
     -- must all return the status and its matching description.
     FOR item IN SELECT * FROM (VALUES
@@ -15890,6 +15898,7 @@ BEGIN
         ('RETURN CASE WHEN TRUE THEN 1 ELSE $absent END AS v','numeric','42000')
     ) AS failures(source,carrier,state)
     LOOP
+        outer_xid := pg_current_xact_id();
         BEGIN
             PERFORM gql.request('CREATE GRAPH inner_lost ANY');
             EXECUTE format('SELECT v FROM gql.request($1) AS t(v %s)',item.carrier) USING item.source;
@@ -15900,11 +15909,23 @@ BEGIN
                 item.source || ' -> ' || SQLSTATE || ' ' || SQLERRM || ' ' || detail;
         END;
         ASSERT to_regnamespace('inner_lost') IS NULL AND pg_current_xact_id() = outer_xid;
+        IF item.state='42000' THEN
+            ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
+        ELSE
+            BEGIN
+                PERFORM v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+                RAISE EXCEPTION 'continued a failed procedure';
+            EXCEPTION WHEN SQLSTATE '25P02' THEN
+                ASSERT SQLERRM = 'cannot start a GQL procedure after a failed GQL procedure',SQLERRM;
+            END;
+        END IF;
+        ROLLBACK;
+        ASSERT pg_current_xact_id() <> outer_xid;
         ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
     END LOOP;
+    PERFORM gql.request('CREATE GRAPH outer_saved ANY');
     PERFORM gql.request('DROP GRAPH outer_saved');
 END $host_recovery$;
-ROLLBACK;
 
 DO $shift_sign$
 DECLARE
@@ -20114,7 +20135,6 @@ ROLLBACK;
 
 -- §§4.7.7 and 4.10.2.4. Leave writes enabled to catch even successful
 -- reads that accidentally change the catalog, storage or session.
-BEGIN;
 CREATE FUNCTION pg_temp.read_image() RETURNS text[] LANGUAGE plpgsql AS $image$
 DECLARE
     g record;
@@ -20159,6 +20179,7 @@ BEGIN
     -- Nested effects are visible after the compound operation, and a
     -- failed suffix must not publish its earlier session or catalog edits.
     ASSERT (SELECT count(*)=2 FROM read_a.nodes) AND (SELECT count(*)=2 FROM read_b.nodes);
+    COMMIT;
     image := pg_temp.read_image();
     BEGIN
         PERFORM gql.request('SESSION SET GRAPH read_b SESSION SET VALUE $n = 12 ' ||
@@ -20203,6 +20224,19 @@ BEGIN
         ELSE
             ASSERT (SELECT count(*) = 1 AND bool_and(ok) FROM gql.request(q) AS t(ok boolean)),q;
         END IF;
+        IF q LIKE '%1/0%' THEN
+            ASSERT image = pg_temp.read_image() AND pg_current_xact_id()=xid,q;
+            ASSERT gql.session_time_zone_displacement() = '+09:30';
+            BEGIN
+                PERFORM v FROM gql.request('RETURN TRUE AS v') r(v boolean);
+                RAISE EXCEPTION 'executed after read failure';
+            EXCEPTION WHEN SQLSTATE '25P02' THEN
+                ASSERT SQLERRM='cannot start a GQL procedure after a failed GQL procedure';
+            END;
+            ROLLBACK;
+            ASSERT pg_current_xact_id()<>xid;
+            xid := pg_current_xact_id();
+        END IF;
         ASSERT (SELECT g = '"read_a"' AND h = '"read_b"' AND n = 7 AND a = '[{"v":3}]'
                 FROM gql.request('RETURN CURRENT_GRAPH AS g, GRAPH $other AS h, $n AS n, TABLE $t AS a')
                 AS t(g jsonb,h jsonb,n numeric,a jsonb)),q;
@@ -20210,8 +20244,9 @@ BEGIN
         ASSERT image = pg_temp.read_image(),q;
     END LOOP;
     PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.request('DROP GRAPH read_a DROP GRAPH read_b');
 END $read_effects$;
-ROLLBACK;
+DROP FUNCTION pg_temp.read_image();
 
 -- §§19.3 and 24.2. The named open-property extension checks runtime
 -- comparability and value preservation. Independent empty-heading MATCH

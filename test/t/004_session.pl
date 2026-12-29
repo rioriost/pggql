@@ -208,7 +208,15 @@ my ($sp_rc, $sp_out, $sp_err) = $node->psql('postgres', $owner . q{
     \set ON_ERROR_STOP on
     SELECT pg_current_xact_id() = :'outer_xid'::xid8, 'retained._graph'::regclass::oid = :old_id,
            to_regnamespace('sp_lost') IS NULL, to_regnamespace('sp_keep') IS NOT NULL;
-    SELECT gql.request('CREATE GRAPH sp_recovered ANY');
+    DO $$ BEGIN
+        BEGIN
+            PERFORM gql.request('CREATE GRAPH sp_recovered ANY');
+            RAISE EXCEPTION 'procedure succeeded after rollback was requested';
+        EXCEPTION WHEN SQLSTATE '25P02' THEN
+            ASSERT SQLERRM='cannot start a GQL procedure after a failed GQL procedure', SQLERRM;
+        END;
+        ASSERT to_regnamespace('sp_recovered') IS NULL;
+    END $$;
     RELEASE SAVEPOINT enclosing;
     \set ON_ERROR_STOP off
     COMMIT;
@@ -1557,7 +1565,12 @@ END $$;
 \echo :SQLSTATE
 DO $$ BEGIN
     PERFORM caught_failure();
-    PERFORM gql.request('USE determined INSERT (:Later)');
+    BEGIN
+        PERFORM gql.request('USE determined INSERT (:Later)');
+        RAISE EXCEPTION 'procedure succeeded after rollback was requested';
+    EXCEPTION WHEN SQLSTATE '25P02' THEN
+        ASSERT SQLERRM='cannot start a GQL procedure after a failed GQL procedure', SQLERRM;
+    END;
 END $$;
 \echo :SQLSTATE
 DO $$ BEGIN

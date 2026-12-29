@@ -1024,7 +1024,22 @@ gql_executor_start(QueryDesc *query_desc, int eflags)
  * Program determination, SESSION commands and SQL result checks do not
  * execute a procedure. Savepoint recovery must not reset a failed vote. */
 static bool in_procedure;
-static bool failed_procedure;
+static bool commit_veto;
+static bool failed_execution;
+
+/* A conflict during program determination can veto commit without
+ * failing a procedure. Only execution failure closes the transaction
+ * to further procedures. Check even conditional DDL before it reports
+ * that no change is needed, without marking a skipped operation active. */
+void
+gql_check_procedure_start(void)
+{
+	if (failed_execution)
+		ereport(ERROR,
+				(errcode(ERRCODE_IN_FAILED_SQL_TRANSACTION),
+				 errmsg("cannot start a GQL procedure after a failed GQL procedure"),
+				 errhint("Roll back the enclosing transaction.")));
+}
 
 void
 gql_begin_procedure_execution(void)
@@ -1032,6 +1047,7 @@ gql_begin_procedure_execution(void)
 	if (current_request && !current_request->host_sql)
 	{
 		observe_simple_portal();
+		gql_check_procedure_start();
 		ran_procedure = true;
 		in_procedure = true;
 	}
@@ -1044,7 +1060,7 @@ gql_transaction_end(XactEvent event, void *arg)
 	/* The host transaction may still have effects even when a handler
 	 * undid all GQL writes. Every termination path must honor the same
 	 * failed vote, including implicit and SPI commits (§4.6.4). */
-	if (failed_procedure &&
+	if (commit_veto &&
 		(event == XACT_EVENT_PRE_PREPARE || event == XACT_EVENT_PRE_COMMIT))
 		ereport(ERROR,
 				(errcode(ERRCODE_TRANSACTION_ROLLBACK),
@@ -1056,7 +1072,8 @@ gql_transaction_end(XactEvent event, void *arg)
 		ran_procedure = false;
 		continued_procedure = in_procedure_utility(procedure_portal);
 		saw_procedure_snapshot = false;
-		failed_procedure = false;
+		failed_execution = false;
+		commit_veto = false;
 	}
 }
 
@@ -7677,10 +7694,12 @@ pg_gql_request(PG_FUNCTION_ARGS)
 		/* A stale graph snapshot or deadlock on a catalog name can
 		 * require transaction rollback before procedure execution.
 		 * Savepoint recovery must not turn either into a commit. */
+		if (in_procedure)
+			failed_execution = true;
 		if (in_procedure ||
 			geterrcode() == ERRCODE_T_R_SERIALIZATION_FAILURE ||
 			geterrcode() == ERRCODE_T_R_DEADLOCK_DETECTED)
-			failed_procedure = true;
+			commit_veto = true;
 		in_procedure = false;
 		current_request = NULL;
 		PG_RE_THROW();
