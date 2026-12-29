@@ -1308,6 +1308,13 @@ RETURN で各出現を独立した対照式と照合する。COALESCE の材料�
 空入力でも 42000 となる。任意機能 GF01 の ABS は別集計。
 [ordered_null_extrema・factor_primary_sites・nonnumeric_factors](../test/sql/query_minimum.sql)
 
+§19.3 SR2 の比較可能性だけからは両辺の型の一致を要求できない。ここでは比較相手が
+独立した宣言を持つとき、直接の NULL に使う文脈型を単位 MIN・MAX の引数にも使う。
+`$r.v/2` のように正確数の尺度と近似数を含む全候補が決まれば、一つの閉じた和型になる。
+NEXT で受け取った列でも同じ宣言を参照する。`$r.v+1` の正確成分の尺度は上限だけが
+分かる。尺度が未確定の場合や単純 CASE の比較相手の宣言が異なる場合は、符号から
+尺度 0 を補わない。[closed_union_extrema の回帰](../test/sql/query_minimum.sql)
+
 開放グラフの固定 MATCH が束縛する単一のノード・辺参照では、比較をグラフ内 ID に
 変換する時点で参照の宣言型を保持する。裸の NULL には §21.2 SR67 a に従い、
 対応する NULL 許容参照型を付ける。明示した `GRAPH_ID` は参照型の根拠にしない。

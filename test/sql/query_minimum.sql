@@ -12203,6 +12203,74 @@ BEGIN
     END LOOP;
     ASSERT total=150,total;
 END $case_extremum_parameters$;
+
+-- §§20.9 SR 8 c), 20.21 SR 2 and 21.2 SR 67. A fixed numeric
+-- union supplies one declaration. Neither an upper bound nor a
+-- disagreement between WHEN operands fixes the primary's scale.
+BEGIN;
+DO $closed_union_extrema$
+DECLARE
+    args gql.parameter[];
+    item record;
+    prefix text;
+    peer text;
+    body text;
+    q text;
+    n int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:FixedPeer {v:1})');
+    args := ARRAY[ROW('r',gql.pack_node_reference('ctx25',
+                  (SELECT id FROM ctx25.nodes WHERE 'FixedPeer'=ANY(labels))))::gql.parameter,
+                  ROW('p',gql.pack_exact_scalar(2.0000))::gql.parameter,
+                  ROW('s',gql.pack_null_parameter('numeric',16383))::gql.parameter];
+    FOR item IN SELECT * FROM (VALUES
+        ('$r.v/2','DECIMAL(132072,1000) | FLOAT64'),
+        ('$p*($r.v/2)','DECIMAL(132076,1004) | FLOAT64'),
+        ('COALESCE($r.v/2,1)','DECIMAL(131072,0) | DECIMAL(132072,1000) | FLOAT64'),
+        ('NULLIF($r.v/2,0)','DECIMAL(132072,1000) | FLOAT64'),
+        ('$r.v/2e0','FLOAT64'),
+        ('1/2','DECIMAL(132072,1000)'),
+        ('$r.v+$s','DECIMAL(147455,16383) | FLOAT64'),
+        ('$r.v+1',''),
+        ('CASE WHEN TRUE THEN $r.v/2 ELSE $r.v+1 END',''),
+        ('$r.v','')
+    ) AS t(expr,domain) LOOP
+        FOREACH prefix IN ARRAY ARRAY['','RETURN '||item.expr||' AS x NEXT '] LOOP
+            peer := CASE WHEN prefix='' THEN item.expr ELSE 'x' END;
+            FOREACH body IN ARRAY ARRAY['MIN(NULL) = #','# = MAX((NULL))',
+                                         '-MAX((NULL)) >= #','# = +MIN(NULL)'] LOOP
+                q := prefix||'RETURN '||replace(body,'#',peer)||' AS v';
+                ASSERT pg_temp.extremum_comparison(q,item.domain,args),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25') WHERE feature_id='GA04'),q;
+                ASSERT (SELECT count(*)=1 AND count(v)=0 FROM gql.request(q,args) t(v boolean)),q;
+                n := n+1;
+            END LOOP;
+            FOREACH body IN ARRAY ARRAY['# WHEN = -MIN(NULL)',
+                                         'MAX((NULL)) WHEN = # THEN TRUE WHEN = #'] LOOP
+                -- A CASE operand must be a non-parenthesized primary.
+                CONTINUE WHEN prefix='' AND body LIKE '#%' AND
+                    item.expr NOT LIKE 'NULLIF%' AND item.expr NOT LIKE 'COALESCE%';
+                q := prefix||'RETURN CASE '||replace(body,'#',peer)||' THEN TRUE ELSE FALSE END AS v';
+                ASSERT pg_temp.case_extrema(q,item.domain,1,0,args),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25') WHERE feature_id='GA04'),q;
+                ASSERT (SELECT count(*)=1 AND bool_and(v IS FALSE) FROM gql.request(q,args) t(v boolean)),q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    FOREACH body IN ARRAY ARRAY['$r.v/2 THEN TRUE WHEN = COALESCE($r.v/2,1)',
+                                 'COALESCE($r.v/2,1) THEN TRUE WHEN = $r.v/2',
+                                 '$r.v+$s THEN TRUE WHEN = $r.v+1',
+                                 '$r.v+1 THEN TRUE WHEN = $r.v+$s'] LOOP
+        q := 'RETURN CASE MIN(NULL) WHEN = '||body||' THEN TRUE ELSE FALSE END AS v';
+        ASSERT pg_temp.case_extrema(q,'',1,0,args),q;
+        ASSERT (SELECT count(*)=1 AND bool_and(v IS FALSE) FROM gql.request(q,args) t(v boolean)),q;
+        n := n+1;
+    END LOOP;
+    ASSERT n=116,n;
+END $closed_union_extrema$;
+ROLLBACK;
+
 DROP FUNCTION pg_temp.case_extrema(text,text,integer,integer,gql.parameter[]);
 
 -- §§20.7 SR 2 (Cor.1), 20.21 SR 2 and 21.2 SR 67. An untyped

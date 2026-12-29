@@ -16481,12 +16481,19 @@ check_extremum_operand(GqlScalarExpr *operand, const GqlValueType *row, const ch
 	/* A missing or conflicting peer supplies no declaration. */
 	if (!*expected)
 	{
+		const GqlValueType *primary = gql_scalar_site_type(operand);
+
 		VERIFY(!input->compound->value.comparison_null_type);
+		VERIFY(primary && primary->family == GQL_TYPED_NULL && primary->nullable);
+		for (; factor != operand; factor = factor->left)
+			check_factor_type(factor, primary);
 		return true;
 	}
 	VERIFY(check_comparison_null_operand(input->compound, NULL, expected));
 	context = input->compound->value.comparison_null_type;
-	VERIFY(context && (gql_is_numeric_family(context->family) || context->family == GQL_TYPED_STRING));
+	VERIFY(context && (gql_is_numeric_family(context->family) || context->family == GQL_TYPED_STRING ||
+					   (context->family == GQL_TYPED_ANY && !context->open && context->members &&
+						!context->deferred_exact_scale)));
 	arg = gql_projection_site_type(input, row, false);
 	result = gql_projection_site_type(aggregate, row, true);
 	VERIFY(arg && arg->nullable && !gql_type_precedence(arg, context));
