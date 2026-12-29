@@ -1,3 +1,72 @@
+<a id="p1-null960"></a>
+## P1　入れ子の入力整列と上限の診断（2026-12-29 JST）
+
+`codex/p1-plan-470e17a` で `3633a8f` から継続。ローカル main は `470e17a`。
+検証候補 `538b56e572a91ee8b7fb45f01ca623618e7695a8`（tree `7e43ec2735ff3c2642113f025121ecf2ca8c6f47`）。
+**P1 は未達**。[計画](docs/p1_plan_ja.md)と[部分 118 件](.local-work/p0/p1-null960/538b56e/open.csv)。
+[整数 CAST](HANDOFF.md#p1-null870)の宣言尺度 0 の回帰を含む。§4.16.5.1 D8 は合格、
+D9 と §20.21 SR2 全体は部分を維持した。
+
+### §4.9.2 D5、§4.7.3 L1.4 と §23.1 D9
+
+- §14.3 SR5、§14.9 GR5、§16.17 の入力整列に、実装の分割単位である 64 段の規格上の制約はない。
+  通常の固定読取りでは、短い親の中にある EXISTS の子も独立に分割できる。
+  SELECT（GQ01）の内側で分割できないとき、[計画処理](src/query/plan.c)の
+  plan_nested_initial_limit と plan_nested_fixed が MATCH 前後で上限を報告する。
+  この 2 経路で gql.request の 54000 に状態の説明と要求の識別情報を付けた。
+  直接 SQL と gql.flag の診断は維持した。任意機能の修正による必須規則の加点はない。
+- [SQL 回帰](test/sql/query_minimum.sql)で 4 形式 × 64・65 段 × 4 種のキーを照合した。
+  512 項の上限内と超過、未選択でも拒否する未定義名と、評価した場合だけ失敗する除算を区別。
+  除算の実行失敗後に限り次の手続きを 25P02 で拒否する。
+  [クライアント](test/client.c)で先頭キーの警告と後続の例外の発生順、失敗後の診断の保持も確認した。
+- [修正前後の比較](.local-work/p0/p1-null954/compare.log)は各版 2,000 件中 24 件が変化。
+  すべて GQ01 で 65・128 段の上限に達した例だった。[候補の各構成](.local-work/p0/p1-null955/compare.log)
+  で 2,000 件を再現し、集約位置の 1,400 件も一致。42803 の 22 件は GQ15 と拡張の組合せ。
+  [比較式など 1,440 件](.local-work/p0/p1-null963/compare.log)では開放プロパティの 22G03・22G04 が各 6 件。
+  42804 の 15 件は SQL で併合型の列を boolean と指定した対照だった。
+
+### 補助調査（規則の合格には算入しない）
+
+- [診断の分類](.local-work/p0/p1-null962/README.md)でクラス 54 の直接報告は 34 → 32 箇所。
+  [束縛と引数の計測](.local-work/p0/p1-null959/check.log)は両版 116 件が配布用と一致した。
+  観測用コードの宣言不足により独立した検査サーバーで接続喪失があったため初期の 956～958 は除外。
+  ヘッダーを追加して再ビルドし、長時間の辺の反復例 1 件は未検証とした。
+- 別ビルドで AVG の件数を最大値に設定すると GROUP BY () の 8 例で 22003 に説明と要求の印が欠けた。
+  実データからの到達、必須範囲の集約で同じ遷移が生じるかは未確定。ホスト SQL の 6 例と区別する。
+  §4.9.2 D5 は部分のまま。§23.1 D9 の判定は維持する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-null960/538b56e/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 704 ファイル、規格索引、Unicode と PG19 の入力、静的検査 48 件を確認。
+初回の[一括起動](.local-work/p0/p1-null960/538b56e/launcher-note.txt)は作業ディレクトリの誤りで
+静的検査が規格 PDF を参照できず終了値 1。各環境の検証は完走していた。
+同じ入力で静的検査をリポジトリ直下からやり直し、索引一致と全件合格を確認した。
+各構成で対象 SQL 23、単独クライアント TAP 10、[追加の TAP 003・004](.local-work/p0/p1-null960/extras.log)
+138 件と、全 SQL 48、分離 23、全 TAP 8 ファイル 427 件、構成別 Unicode 試験が通過。
+skip・TODO なし。[配布モジュールと追加検査](.local-work/p0/p1-null960/538b56e/verify-aux.log)も照合。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU 76・78）と Unicode 同期（Trixie） | 1,208 / 1,326 | 118 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,204 / 1,326 | 118 | 4 | 6 / 12 |
+
+[従来の 1,325 件](.local-work/p0/p1-null960/538b56e/compare.log)では 4 構成とも合格 1,207。
+追加は §23.1 D9。共有 ICU 72 の未検証は Unicode 版、UTS #10、UAX #15、UAX #31。
+台帳 3,651 行のうち[変更 2 行](.local-work/p0/p1-null960/538b56e/bookworm/delta.json)は根拠・試験の更新で判定は不変。
+[807 方向](.local-work/p0/p1-null960/538b56e/routes.log)の要審査は 630 件。
+amd64、Dockerfile、Lean と Frama-C の全工程は今回未検証。タグ・公開・リモート更新なし。
+
+- 入力アーカイブ SHA-256　`8765009093674a8e1ea8f38756b6646af1c910c36a6cbc1c8b08693de7a2cac2`
+- 実行指紋　`8540cd51ef29c2730bf06fe544633afec51ce3d4fac967f0c038f008165df09a`
+- 審査指紋　`95bdefe8696f0bfb3e83a31df05315c1355b7b66313078c8ebc39290e26376f2`
+- 対象 4 構成の台帳 SHA-256　`0b749ec7e5e2edcf3b39fccd8999bc61c293099d7d58368e306288fb3af66d64`
+- [保管一覧](.local-work/p0/p1-null960/evidence.sha256) 292 件の SHA-256　`e6968ff0c770e5d5ba6c27c4e818f66d193b325bf2a01022febae2e74819c0f3`
+
+[展開した 704 ファイルと生成物 9 点](.local-work/p0/p1-null960/538b56e/cleanup.json) 431,082,906 バイトを削除。
+[予備試験のアーカイブと複製](.local-work/p0/p1-null954/removed.json) 124,094,580 バイトも削除。
+リポジトリ直下で `bash .local-work/p0/p1-null960/finish.sh` を再実行すると保管分と Git 入力を照合できる。
+
 <a id="p1-null950"></a>
 ## P1　実行失敗後の手続きの開始を拒否（2026-12-29 JST）
 
