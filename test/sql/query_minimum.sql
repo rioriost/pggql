@@ -9724,55 +9724,6 @@ BEGIN
     ASSERT n=22,n;
 END $shared_term_scales$;
 
-SAVEPOINT shared_term_rounding;
--- §20.21 SR 1 b). Multiplication by one retains the extra digit.
--- Division by one rounds at scale 1000. Reach the last operator.
-DO $shared_term_rounding$
-DECLARE
-    prefix text;
-    suffix text;
-    q text;
-    a text;
-    b text;
-    label text;
-    n int := 0;
-BEGIN
-    PERFORM gql.request('INSERT (:TermSmall)-[:SumArc]->(:SumLeaf),
-                                (:TermAbsent)-[:SumArc]->(:SumLeaf),
-                                (:TermBad {x:''bad''})-[:SumArc]->(:SumLeaf)');
-    UPDATE ctx25.nodes SET properties=gql.pack_property_map(ARRAY['x'],
-        ARRAY[gql.pack_exact_scalar(15e-1001::numeric)]) WHERE 'TermSmall'=ANY(labels);
-    ASSERT FOUND;
-    FOREACH label IN ARRAY ARRAY['SumExact','SumFloat','TermSmall','TermAbsent','TermBad'] LOOP
-        prefix := 'WHEN EXISTS { MATCH (n:'||label||') WHERE (1+n.x';
-        suffix := CASE WHEN label='TermSmall' THEN '1.0000' ELSE '2.0000' END||
-                  repeat('+1',124)||') = '||
-                  CASE WHEN label='TermSmall' THEN '125.'||repeat('0',999)||'2' ELSE '126' END||
-                  ' OPTIONAL MATCH (n)-[e:SumArc]->(leaf) RETURN TRUE AS ok } THEN ';
-        a := prefix||'*'||suffix||'1 ';
-        b := prefix||'/'||suffix||'2 ';
-        q := 'RETURN CASE '||repeat(a,179)||b||'ELSE 3 END AS v';
-        ASSERT pg_temp.shared_term_sites(q,'RETURN CASE '||a||b||'ELSE 3 END AS v',
-                                         true,false,true),label;
-        IF label='TermBad' THEN
-            ASSERT (SELECT v=4 FROM gql.request('RETURN CASE WHEN TRUE THEN 4 '||
-                    repeat(a,179)||b||'ELSE 3 END AS v') t(v numeric)),label;
-            BEGIN
-                PERFORM FROM gql.request(q) t(v numeric);
-                ASSERT false,label;
-            EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
-            END;
-        ELSE
-            ASSERT (SELECT v=CASE WHEN label='TermAbsent' THEN 3 ELSE 2 END
-                    FROM gql.request(q) t(v numeric)),label;
-        END IF;
-        n := n+1;
-    END LOOP;
-    ASSERT n=5,n;
-END $shared_term_rounding$;
-ROLLBACK TO shared_term_rounding;
-DROP FUNCTION pg_temp.shared_term_sites(text,text,boolean,boolean,boolean);
-
 -- IV011 and §20.21 SR 1 b). Compare the declared exact component
 -- with the independently selected scale of a material property.
 DO $open_scale_limits$
@@ -10071,6 +10022,53 @@ END $wide_reference_bound$;
 -- SQL numeric's scale can still be used by a predicate. Distinguish
 -- a real binary64 underflow from a premature exact conversion.
 DROP FUNCTION pg_temp.signed_union_limit(text,integer,gql.property_scalar,gql.parameter[],boolean,integer,integer);
+-- A reached 22G03 marks the GQL transaction as failed even after
+-- a SQL subtransaction rolls back. Run it last before ROLLBACK.
+-- §20.21 SR 1 b). Multiplication by one retains the extra digit.
+-- Division by one rounds at scale 1000. Reach the last operator.
+DO $shared_term_rounding$
+DECLARE
+    prefix text;
+    suffix text;
+    q text;
+    a text;
+    b text;
+    label text;
+    n int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:TermSmall)-[:SumArc]->(:SumLeaf),
+                                (:TermAbsent)-[:SumArc]->(:SumLeaf),
+                                (:TermBad {x:''bad''})-[:SumArc]->(:SumLeaf)');
+    UPDATE ctx25.nodes SET properties=gql.pack_property_map(ARRAY['x'],
+        ARRAY[gql.pack_exact_scalar(15e-1001::numeric)]) WHERE 'TermSmall'=ANY(labels);
+    ASSERT FOUND;
+    FOREACH label IN ARRAY ARRAY['SumExact','SumFloat','TermSmall','TermAbsent','TermBad'] LOOP
+        prefix := 'WHEN EXISTS { MATCH (n:'||label||') WHERE (1+n.x';
+        suffix := CASE WHEN label='TermSmall' THEN '1.0000' ELSE '2.0000' END||
+                  repeat('+1',124)||') = '||
+                  CASE WHEN label='TermSmall' THEN '125.'||repeat('0',999)||'2' ELSE '126' END||
+                  ' OPTIONAL MATCH (n)-[e:SumArc]->(leaf) RETURN TRUE AS ok } THEN ';
+        a := prefix||'*'||suffix||'1 ';
+        b := prefix||'/'||suffix||'2 ';
+        q := 'RETURN CASE '||repeat(a,179)||b||'ELSE 3 END AS v';
+        ASSERT pg_temp.shared_term_sites(q,'RETURN CASE '||a||b||'ELSE 3 END AS v',
+                                         true,false,true),label;
+        IF label='TermBad' THEN
+            ASSERT (SELECT v=4 FROM gql.request('RETURN CASE WHEN TRUE THEN 4 '||
+                    repeat(a,179)||b||'ELSE 3 END AS v') t(v numeric)),label;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v numeric);
+                ASSERT false,label;
+            EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+            END;
+        ELSE
+            ASSERT (SELECT v=CASE WHEN label='TermAbsent' THEN 3 ELSE 2 END
+                    FROM gql.request(q) t(v numeric)),label;
+        END IF;
+        n := n+1;
+    END LOOP;
+    ASSERT n=5,n;
+END $shared_term_rounding$;
 ROLLBACK TO numeric_extrema;
 RELEASE numeric_extrema;
 ROLLBACK;
