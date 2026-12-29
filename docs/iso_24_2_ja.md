@@ -1287,7 +1287,7 @@ SR1 と GR1 の関係は未解決のため、SR1 は部分判定を維持する�
 §20.21 SR2 に従い、引数から集約結果、数値一次式まで宣言型を引き継ぐ。
 開放ノード・辺の参照パラメーターに対する加算・除算は、正確数と近似数の候補と
 正確数の尺度上限を保持する。型付き NULL も同じ宣言で扱う。
-[slice_extrema](../test/sql/query_minimum.sql) は単独の RETURN と EXISTS 内の
+[bound_slice_extrema](../test/sql/query_minimum.sql) は単独の RETURN と EXISTS 内の
 RETURN で各出現を独立した対照式と照合する。COALESCE の材料値による長さの保証は
 最終 STRING に反映し、引数自体の宣言は変えない。一般の集約と NEXT 後の保証は別に扱う。
 

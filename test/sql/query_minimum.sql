@@ -11121,7 +11121,7 @@ ROLLBACK;
 CREATE FUNCTION pg_temp.slice_extrema(text,text,gql.parameter[],integer,boolean)
 RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_slice_extrema' LANGUAGE C STRICT;
 BEGIN;
-DO $slice_extrema$
+DO $bound_slice_extrema$
 DECLARE
     owner gql.property_scalar;
     args gql.parameter[];
@@ -11180,7 +11180,7 @@ BEGIN
         END LOOP;
     END LOOP;
     ASSERT n=96,n;
-END $slice_extrema$;
+END $bound_slice_extrema$;
 ROLLBACK;
 DROP FUNCTION pg_temp.slice_extrema(text,text,gql.parameter[],integer,boolean);
 
