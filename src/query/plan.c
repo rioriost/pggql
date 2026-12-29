@@ -6238,14 +6238,6 @@ expression_descriptor(const GqlScalarExpr *expr)
 			GqlValueType *column = primary->reference->kind == GQL_EXPR_PROPERTY ?
 				expression_descriptor(primary) : source_column_descriptor(primary->reference);
 
-			if (!column && primary->reference->unit_extremum &&
-				primary->reference->operand->kind == GQL_EXPR_COMPOUND)
-			{
-				const GqlScalarExpr *arg = primary->reference->operand->compound;
-
-				if (arg->kind == GQL_SCALAR_LITERAL && arg->value.comparison_null_type)
-					column = arg->value.comparison_null_type;
-			}
 			if (column && gql_is_numeric_family(column->family))
 				return column;
 		}
@@ -6353,6 +6345,18 @@ expression_descriptor(const GqlScalarExpr *expr)
 			gql_value_type(GQL_TYPED_NULL, true) : expression_descriptor(expr->left);
 		return nullif_result_descriptor(expr, type);
 	}
+	/* §§20.9 SR 8 c), 20.21 SR 2 and 21.2 SR 67. The comparison
+	 * types the literal and the extremum alike. Resolve the primary
+	 * itself, even if no sign surrounds it. JSONB carries the NULL
+	 * but does not identify the peer's declaration. */
+	if (expr->request_semantics && expr->kind == GQL_SCALAR_REFERENCE &&
+		expr->reference->unit_extremum && expr->reference->operand->kind == GQL_EXPR_COMPOUND)
+	{
+		const GqlScalarExpr *arg = expr->reference->operand->compound;
+
+		if (arg->kind == GQL_SCALAR_LITERAL && arg->value.comparison_null_type)
+			return arg->value.comparison_null_type;
+	}
 	/* §§20.9 SR 8 c) and 20.21 SR 2. A unit extremum retains its
 	 * operand's declaration as a primary. The property carrier may
 	 * hold only numeric alternatives, with their own scale bounds. */
@@ -6398,7 +6402,8 @@ expression_descriptor(const GqlScalarExpr *expr)
 	 * erase even the exact scales established by sibling arms. */
 	if (scalar_is_open_value(expr))
 	{
-		if (expr->request_semantics && scalar_is_arithmetic(expr))
+		/* §20.22 SR 4. ABS retains the same alternatives as a sign. */
+		if (expr->request_semantics && (scalar_is_arithmetic(expr) || sign_or_abs(expr)))
 			return gql_open_arithmetic_type(expr);
 		return gql_value_type(GQL_TYPED_ANY, true);
 	}

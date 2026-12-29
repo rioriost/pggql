@@ -11855,6 +11855,131 @@ END $extremum_typed_peers$;
 
 CREATE FUNCTION pg_temp.extremum_comparison(text,text,gql.parameter[]) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_extremum_comparison' LANGUAGE C STRICT;
+-- §§20.9 SR 8 c), 20.21 SR 2 and 21.2 SR 67. Both comparisons
+-- return NULL. Check the actual primary at both independent sites.
+CREATE FUNCTION pg_temp.extremum_comparison(text,text,gql.parameter[],integer) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_extremum_comparison' LANGUAGE C STRICT;
+DO $ordered_null_extrema$
+DECLARE
+    args gql.parameter[];
+    q text;
+    input record;
+    peer record;
+    extreme text;
+    predicate text;
+    n int := 0;
+BEGIN
+    args := ARRAY[ROW('num',gql.pack_exact_scalar(1.000))::gql.parameter,
+                  ROW('empty',gql.pack_null_parameter('numeric',4))::gql.parameter];
+    FOR input IN SELECT * FROM (VALUES ('',1,1),('MATCH (:SliceRow) ',2,2),
+              ('MATCH (:SliceEmpty) ',2,0)) t(prefix,page,rows) LOOP
+        FOR peer IN SELECT * FROM (VALUES
+            ('1/2','DECIMAL(132072,1000)'),('1e0','FLOAT64'),('$num','DECIMAL(131075,3)'),
+            ('$empty','DECIMAL(131076,4)'),('CHARACTER_LENGTH(SESSION_USER)','INT32'),
+            ('''abc''','STRING')) t(expr,decl) LOOP
+            FOREACH extreme IN ARRAY ARRAY['MIN(NULL)','MAX((NULL))','-MIN((NULL))','+MAX(NULL)'] LOOP
+                CONTINUE WHEN peer.decl='STRING' AND left(extreme,1) IN ('+','-');
+                predicate := extreme||' = '||peer.expr;
+                q := input.prefix||'ORDER BY '||predicate||' RETURN '||peer.expr||' = '||extreme||' AS v';
+                ASSERT pg_temp.extremum_comparison(q,peer.decl,args,input.page),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=input.rows AND count(v)=0 FROM gql.request(q,args) t(v boolean)),q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=66,n;
+END $ordered_null_extrema$;
+DROP FUNCTION pg_temp.extremum_comparison(text,text,gql.parameter[],integer);
+
+-- §§20.2, 20.21 SR 2–3. The keys and the projection have different
+-- signs on the same primary. ABS is a separate GF01 control.
+CREATE FUNCTION pg_temp.factor_primary(text,gql.parameter[],integer,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_factor_primary' LANGUAGE C STRICT;
+BEGIN;
+DO $factor_primary_sites$
+DECLARE
+    args gql.parameter[];
+    q text;
+    form text;
+    input record;
+    pair record;
+    flags text[];
+    checked int := 0;
+    extra int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:FactorOwner {v:1})');
+    args := ARRAY[ROW('r',gql.pack_node_reference('ctx25',
+                        (SELECT id FROM ctx25.nodes WHERE 'FactorOwner'=ANY(labels))))::gql.parameter,
+                  ROW('num',gql.pack_exact_scalar(1.000))::gql.parameter,
+                  ROW('empty',gql.pack_null_parameter('numeric',4))::gql.parameter];
+    FOR input IN SELECT * FROM (VALUES ('',true),('MATCH (:SliceRow) ',false),
+                                              ('MATCH (:SliceEmpty) ',false)) t(prefix,initial) LOOP
+        FOREACH form IN ARRAY ARRAY['2','5e0','$num','($empty)','(1/2)','(1+NULL)',
+            'CHAR_LENGTH(SESSION_USER)','CHARACTER_LENGTH(NULLIF(''ab'',''ab''))',
+            'COALESCE($num,2)','NULLIF($num,1)','CASE 1 WHEN 1 THEN $empty ELSE $num END',
+            'CASE WHEN TRUE THEN $num ELSE 2 END','($r.v+1)','($r.v/1)','($r.v*$num)',
+            'COALESCE($r.v+1,1)','NULLIF($r.v+1,NULL)','CASE WHEN TRUE THEN $r.v+1 END',
+            'COUNT(*)','SUM($num)','AVG($num)','MIN($num)','MAX($empty)',
+            'MIN($r.v+1)','MAX($r.v/1)','ABS($r.v+1)','ABS($r.v/1)',
+            'ABS($r.v*$num)','ABS(COALESCE($r.v+1,1))'] LOOP
+            FOR pair IN SELECT * FROM (VALUES ('+#','-#',1),('-#','+#',1),
+                    ('+(-#)','-(+#)',2),('-(+#)','+(-#)',2)) t(key,projection,depth) LOOP
+                -- §20.1 SR 7 applies inside the additional parentheses.
+                CONTINUE WHEN pair.depth=2 AND form ~ '^(COUNT|SUM|AVG|MIN|MAX)';
+                q := input.prefix||'ORDER BY '||replace(pair.key,'#',form)||
+                     ' RETURN '||replace(pair.projection,'#',form)||' AS v,'||form||' AS u';
+                ASSERT pg_temp.factor_primary(q,args,pair.depth,input.initial),q;
+                flags := ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'));
+                IF form LIKE 'ABS(%' THEN
+                    ASSERT flags=ARRAY['GF01','GF01','GF01'],q;
+                    extra := extra+1;
+                ELSE
+                    ASSERT cardinality(flags)=0,q;
+                    checked := checked+1;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT checked=258 AND extra=48;
+END $factor_primary_sites$;
+ROLLBACK;
+DROP FUNCTION pg_temp.factor_primary(text,gql.parameter[],integer,boolean);
+
+-- §20.21 SR 3. A sign cannot turn a string, Boolean or element
+-- reference into a numeric primary. Empty input is checked too.
+DO $nonnumeric_factors$
+DECLARE
+    args gql.parameter[] := ARRAY[ROW('str',gql.pack_null_parameter('text'))::gql.parameter,
+                                  ROW('truth',gql.pack_null_parameter('bool'))::gql.parameter];
+    prefix text;
+    term text;
+    q text;
+    expected text;
+    n int := 0;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) ',
+                                  'MATCH (n:SliceRow) ','MATCH (n:SliceEmpty) '] LOOP
+        FOREACH term IN ARRAY ARRAY['+SESSION_USER','-(SESSION_USER)','+$str','-($truth)',
+                                    '+TRUE','-''abc''','+NULL','-(NULL)','-n','+n'] LOOP
+            CONTINUE WHEN (term IN ('-n','+n')) <> (prefix LIKE 'MATCH (n:%');
+            expected := CASE WHEN term IN ('-n','+n') THEN 'GQL numeric operand cannot be an element reference'
+                             ELSE 'GQL arithmetic requires numeric operands' END;
+            FOREACH q IN ARRAY ARRAY[prefix||'RETURN '||term||' AS v',
+                         prefix||'ORDER BY '||term||' RETURN 1 AS v'] LOOP
+                BEGIN
+                    PERFORM FROM gql.request(q,args) t(v numeric);
+                    RAISE EXCEPTION 'accepted nonnumeric factor in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    ASSERT SQLERRM=expected,q;
+                END;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=56,n;
+END $nonnumeric_factors$;
+
 -- §§20.9 SR 6 and 8 c), 20.21 SR 2 and 21.2 SR 67. Both material
 -- and typed NULL parameters supply a declaration. A sign preserves
 -- INT32 while addition to an exact literal gives a general decimal.

@@ -1299,6 +1299,15 @@ RETURN で各出現を独立した対照式と照合する。COALESCE の材料�
 あれば、未選択でも格納値だけの上限を適用しない。
 [stored_choice_bounds の回帰](../test/sql/query_minimum.sql)
 
+§20.21 SR2 は因子と直下の一次式の宣言型を同じにする。SR3 の数値型要求だけでは
+裸の NULL の宣言型は決まらない。単位行の `-MIN(NULL) = 1` では、§21.2 SR67(a) で
+比較から得た NULL 許容の型を §20.9 SR8(c) に従って MIN 自体にも引き継ぐ。
+入力整列と RETURN の両方で、引数・集約・集約参照・符号を別々に確認する。
+§4.8.1 の入力継承と、括弧内の値式や動的な型補正後の候補を区別する。
+符号だけでは数値にできない SESSION_USER、文字列や真理値の型付き NULL、要素参照は
+空入力でも 42000 となる。任意機能 GF01 の ABS は別集計。
+[ordered_null_extrema・factor_primary_sites・nonnumeric_factors](../test/sql/query_minimum.sql)
+
 開放グラフの固定 MATCH が束縛する単一のノード・辺参照では、比較をグラフ内 ID に
 変換する時点で参照の宣言型を保持する。裸の NULL には §21.2 SR67 a に従い、
 対応する NULL 許容参照型を付ける。明示した `GRAPH_ID` は参照型の根拠にしない。

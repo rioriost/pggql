@@ -11745,6 +11745,19 @@ numeric_child(GqlStatementTypes *parent, GqlStatementTypes *child)
 
 static GqlValueType *test_scalar_property_domain(const char *name);
 
+/* §20.21 SR 2. Inspect the scalar where it occurs. Constructing a
+ * projection can add type information unavailable to its parent. */
+static void
+check_factor_type(const GqlScalarExpr *factor, const GqlValueType *peer)
+{
+	const GqlValueType *actual = gql_scalar_site_type(factor);
+
+	VERIFY(actual && peer && !gql_type_precedence(actual, peer));
+	VERIFY(actual->nullable == peer->nullable);
+	VERIFY(actual->deferred_exact_scale == peer->deferred_exact_scale);
+	VERIFY(actual->deferred_scale_limit == peer->deferred_scale_limit);
+}
+
 static GqlValueType *
 numeric_site_type(GqlScalarExpr *scalar, const char *expected, bool nullable)
 {
@@ -12093,6 +12106,9 @@ check_signed_null_operand(GqlScalarExpr *operand, const char *expected)
 	while (operand && (operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT))
 	{
 		VERIFY(operand->left && !operand->right && !operand->arithmetic_steps);
+		/* With conflicting peers this checks inheritance only.
+		 * An unresolved marker cannot establish SR 3. */
+		check_factor_type(operand, gql_scalar_site_type(operand->left));
 		if (*expected)
 			numeric_site_type(operand, expected, true);
 		operand = operand->left;
@@ -16158,6 +16174,7 @@ check_signed_scale(const GqlQuery *query, const GqlValueType *field, int64 limit
 		VERIFY(actual && !gql_type_precedence(field, actual));
 		VERIFY(actual->deferred_exact_scale == field->deferred_exact_scale);
 		VERIFY(actual->deferred_scale_limit == limit);
+		check_factor_type(scalar, actual);
 		if (sign)
 			scalar = scalar->left;
 	}
@@ -16237,6 +16254,70 @@ pg_gql_test_slice_extrema(PG_FUNCTION_ARGS)
 
 		VERIFY(probe->exists_run_member == (index != 0));
 		check_slice_extremum(probe->exists_match, gql_closed_field_type(row, alias), alias, nullable);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §§20.21 SR 2–3 and 4.8.1. The unsigned projection and each
+ * actual sign and primary must agree, including in an input key.
+ * Reject an agreement on a nonnumeric or unresolved marker. */
+PG_FUNCTION_INFO_V1(pg_gql_test_factor_primary);
+
+Datum
+pg_gql_test_factor_primary(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	ArrayType  *args = PG_GETARG_ARRAYTYPE_P(1);
+	int			depth = PG_GETARG_INT32(2);
+	bool		initial = PG_GETARG_BOOL(3);
+	const GqlQuery *query;
+	const GqlValueType *row;
+	const GqlValueType *peer;
+	const GqlOrderKey *key;
+	GqlNumericDescriptor number;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, args);
+	VERIFY(list_length(query->projections) == 2);
+	VERIFY(list_length(query->initial_page.order_by) == (initial ? 1 : 0));
+	VERIFY(list_length(query->input_page.order_by) == (initial ? 0 : 1));
+	key = linitial(initial ? query->initial_page.order_by : query->input_page.order_by);
+	VERIFY(key && key->sites && gql_unit_child_input(&key->sites->key));
+	row = checked_return_row(query);
+	peer = gql_closed_field_type(row, "u");
+	VERIFY(peer && !peer->open);
+	if (peer->family == GQL_TYPED_ANY)
+	{
+		ListCell   *cell;
+
+		VERIFY(peer->members);
+		foreach(cell, peer->members)
+			VERIFY(gql_numeric_descriptor(lfirst(cell), &number));
+	}
+	else
+		VERIFY(gql_numeric_descriptor(peer, &number));
+	for (int i = 0; i < 2; i++)
+	{
+		const GqlExpr *item = i ? key->expr : linitial(query->projections);
+		const GqlValueType *type = i ? gql_projection_site_type(item, key->sites->key.record, true) :
+			gql_closed_field_type(row, "v");
+		const GqlScalarExpr *factor;
+
+		VERIFY(item && item->kind == GQL_EXPR_COMPOUND && item->compound);
+		factor = item->compound;
+		check_factor_type(factor, type);
+		for (int j = 0; j <= depth; j++)
+		{
+			bool		sign;
+
+			VERIFY(factor);
+			sign = factor->left && !factor->right && !factor->arithmetic_steps &&
+				(factor->kind == GQL_SCALAR_ADD || factor->kind == GQL_SCALAR_SUBTRACT);
+			VERIFY(sign == (j < depth));
+			check_factor_type(factor, peer);
+			factor = factor->left;
+		}
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
@@ -16410,11 +16491,13 @@ check_extremum_operand(GqlScalarExpr *operand, const GqlValueType *row, const ch
 	result = gql_projection_site_type(aggregate, row, true);
 	VERIFY(arg && arg->nullable && !gql_type_precedence(arg, context));
 	VERIFY(result && result->nullable && !gql_type_precedence(result, context));
+	check_factor_type(operand, context);
 	for (; factor != operand; factor = factor->left)
 	{
 		const GqlValueType *signed_type = numeric_site_type(factor, expected, true);
 
 		VERIFY(!gql_type_precedence(signed_type, context));
+		check_factor_type(factor, context);
 	}
 	return true;
 }
@@ -16427,22 +16510,32 @@ pg_gql_test_extremum_comparison(PG_FUNCTION_ARGS)
 	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	const char *expected = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	const GqlQuery *query;
-	const GqlExpr *item;
-	const GqlScalarExpr *test;
-	const GqlValueType *row;
-	int			checked = 0;
+	int			page = PG_NARGS() == 4 ? PG_GETARG_INT32(3) : 0;
+	List	   *keys;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
-	query = comparison_site_query("ctx25", source, PG_NARGS() == 3 ? PG_GETARG_ARRAYTYPE_P(2) : NULL);
+	query = comparison_site_query("ctx25", source, PG_NARGS() >= 3 ? PG_GETARG_ARRAYTYPE_P(2) : NULL);
 	VERIFY(list_length(query->projections) == 1);
-	item = linitial(query->projections);
-	VERIFY(item->kind == GQL_EXPR_COMPOUND && item->compound);
-	test = item->compound;
-	VERIFY(test->kind == GQL_SCALAR_COMPARE && test->left && test->right);
-	row = query->sites->return_row.record;
-	checked += check_extremum_operand(test->left, row, expected);
-	checked += check_extremum_operand(test->right, row, expected);
-	VERIFY(checked == 1);
+	VERIFY(list_length(query->initial_page.order_by) == (page == 1 ? 1 : 0));
+	VERIFY(list_length(query->input_page.order_by) == (page == 2 ? 1 : 0));
+	keys = page == 1 ? query->initial_page.order_by : query->input_page.order_by;
+	for (int i = 0; i <= list_length(keys); i++)
+	{
+		const GqlOrderKey *key = i ? linitial(keys) : NULL;
+		const GqlExpr *item = key ? key->expr : linitial(query->projections);
+		const GqlScalarExpr *test;
+		const GqlValueType *row;
+		int			checked = 0;
+
+		VERIFY(!key || (key->sites && gql_unit_child_input(&key->sites->key)));
+		row = key ? key->sites->key.record : query->sites->return_row.record;
+		VERIFY(item && item->kind == GQL_EXPR_COMPOUND && item->compound);
+		test = item->compound;
+		VERIFY(test->kind == GQL_SCALAR_COMPARE && test->left && test->right);
+		checked += check_extremum_operand(test->left, row, expected);
+		checked += check_extremum_operand(test->right, row, expected);
+		VERIFY(checked == 1);
+	}
 	checked_result_field(query, "v", GQL_TYPED_BOOL, true, -1);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
