@@ -13968,10 +13968,22 @@ check_empty_heading_values(const char *source, const GqlQuery *query,
 	}
 }
 
+/* Keep the generated request and its expected reachability together.
+ * The SQL caller can end the transaction after each execution error. */
+static void
+queue_child_division(const char *source, bool reached)
+{
+	Oid			types[] = {TEXTOID, BOOLOID};
+	Datum		values[] = {CStringGetTextDatum(source), BoolGetDatum(reached)};
+
+	VERIFY(SPI_execute_with_args("INSERT INTO pg_temp.child_divisions (source, reached) VALUES ($1, $2)",
+								 2, types, values, NULL, false, 0) == SPI_OK_INSERT);
+}
+
 /* §§4.8.1, 16.3 SR 18–20 and 19.4. Every incoming and pattern
  * heading is empty; named MATCH cannot establish this minimum path. */
 static void
-check_empty_heading_exists(ArrayBuildState *probes)
+check_empty_heading_exists(void)
 {
 	static const struct
 	{
@@ -14053,23 +14065,15 @@ check_empty_heading_exists(ArrayBuildState *probes)
 		{
 			const char *source = psprintf("%sRETURN EXISTS { %sRETURN 1/0 AS bad } AS hit",
 										 inputs[r].source, inputs[c].source);
-			const char *reached = inputs[r].rows && inputs[c].rows ? "true" : "false";
-			char	   *sql = psprintf(
-				"DO $probe$ DECLARE detail text; BEGIN BEGIN"
-				" PERFORM FROM gql.request(%s) t(hit boolean); ASSERT NOT %s;"
-				" EXCEPTION WHEN SQLSTATE '22012' THEN"
-				" GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;"
-				" ASSERT %s AND detail='Status: error: data exception - division by zero';"
-				" END; END $probe$", quote_literal_cstr(source), reached, reached);
 
-			accumArrayResult(probes, CStringGetTextDatum(sql), false, TEXTOID, probes->mcontext);
+			queue_child_division(source, inputs[r].rows && inputs[c].rows);
 		}
 }
 
 /* Compare lexical RETURN headings independently of the representative
  * witness plan, including occurrences without physical sites. */
 static void
-check_empty_heading_shared_exists(ArrayBuildState *probes)
+check_empty_heading_shared_exists(void)
 {
 	static const struct
 	{
@@ -14222,8 +14226,6 @@ check_empty_heading_shared_exists(ArrayBuildState *probes)
 			char	   *arms = psprintf("WHEN EXISTS { %sRETURN 1/1 AS z } AND FALSE THEN FALSE "
 										"WHEN EXISTS { %sRETURN 1/0 AS a } THEN TRUE ", body, body);
 			StringInfoData source;
-			char	   *sql;
-			const char *reached = roots[r].rows ? "true" : "false";
 
 			initStringInfo(&source);
 			appendStringInfo(&source, "%sRETURN CASE ", roots[r].prefix);
@@ -14248,13 +14250,7 @@ check_empty_heading_shared_exists(ArrayBuildState *probes)
 										 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT &&
 					   SPI_processed == 0);
 			}
-			sql = psprintf("DO $probe$ DECLARE detail text; BEGIN BEGIN"
-						   " PERFORM FROM gql.request(%s) t(v boolean); ASSERT NOT %s;"
-						   " EXCEPTION WHEN SQLSTATE '22012' THEN"
-						   " GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;"
-						   " ASSERT %s AND detail='Status: error: data exception - division by zero';"
-						   " END; END $probe$", quote_literal_cstr(source.data), reached, reached);
-			accumArrayResult(probes, CStringGetTextDatum(sql), false, TEXTOID, probes->mcontext);
+			queue_child_division(source.data, roots[r].rows > 0);
 			arms = psprintf("WHEN EXISTS { %sRETURN 1/1 AS z } THEN TRUE "
 							"WHEN EXISTS { %sRETURN 1/0 AS a } THEN FALSE ", body, body);
 			resetStringInfo(&source);
@@ -14290,14 +14286,10 @@ pg_gql_test_child_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	const GqlValueType *fixed;
 	const GqlValueType *local;
 
-	/* Execute the division probes individually in the caller, where the
-	 * transaction can be rolled back between requests (§4.6.2 D5). */
-	ArrayBuildState *probes = initArrayResult(TEXTOID, CurrentMemoryContext, false);
-
 	check_exists_page();
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
-	check_empty_heading_exists(probes);
-	check_empty_heading_shared_exists(probes);
+	check_empty_heading_exists();
+	check_empty_heading_shared_exists();
 	q = working_query("USE ctx25 MATCH (n:N) RETURN EXISTS { MATCH (n),(m) "
 					  "RETURN EXISTS { MATCH (n),(r) RETURN r } AS z } AS hit");
 	child = checked_exists_child(q);
@@ -14390,7 +14382,7 @@ pg_gql_test_child_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(local && local->family == GQL_TYPED_LIST && local->group && !local->nullable);
 	VERIFY(fixed->element->family == GQL_TYPED_EDGE && local->element->family == GQL_TYPED_EDGE);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
-	PG_RETURN_DATUM(makeArrayResult(probes, CurrentMemoryContext));
+	PG_RETURN_BOOL(true);
 }
 
 /* §§4.8.2 and 4.13.3. FILTER before MATCH operates on a unit

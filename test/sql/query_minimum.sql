@@ -1529,7 +1529,7 @@ END $table_identity$;
 -- §§4.8.1–2, 14.4, 14.11, 19.4. Amendment fixes the outer row,
 -- the child starts with its own unit table, and RETURN preserves the
 -- fixed names. Only EXISTS shorthands invent a private result name.
-CREATE FUNCTION pg_temp.check_child_sites() RETURNS text[]
+CREATE FUNCTION pg_temp.check_child_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_child_sites' LANGUAGE C;
 
 -- Commit the shared fixture before testing failing requests.
@@ -1544,16 +1544,27 @@ DO $child_sites$
 DECLARE
     q text;
     detail text;
+    probe record;
+    failures integer := 0;
 BEGIN
-    DECLARE
-        probes text[] := pg_temp.check_child_sites();
-    BEGIN
-        ASSERT cardinality(probes)=15;
-        FOREACH q IN ARRAY probes LOOP
-            EXECUTE q;
-            ROLLBACK;
-        END LOOP;
-    END;
+    CREATE TEMP TABLE child_divisions (seq integer GENERATED ALWAYS AS IDENTITY,
+                                       source text NOT NULL, reached boolean NOT NULL);
+    ASSERT pg_temp.check_child_sites();
+    ASSERT (SELECT count(*)=15 FROM pg_temp.child_divisions);
+    COMMIT;
+    FOR probe IN SELECT * FROM pg_temp.child_divisions ORDER BY seq LOOP
+        BEGIN
+            PERFORM FROM gql.request(probe.source) t(v boolean);
+            ASSERT NOT probe.reached,probe.source;
+        EXCEPTION WHEN SQLSTATE '22012' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT probe.reached AND detail='Status: error: data exception - division by zero',probe.source;
+            failures := failures+1;
+        END;
+        ROLLBACK;
+    END LOOP;
+    ASSERT failures=8;
+    DROP TABLE pg_temp.child_divisions;
     FOREACH q IN ARRAY ARRAY[
         'MATCH (n:N) RETURN EXISTS { MATCH (n) RETURN TRUE AS n } AS v',
         'MATCH (n:N) RETURN EXISTS { MATCH (m) RETURN n } AS v',
