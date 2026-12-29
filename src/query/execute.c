@@ -804,6 +804,9 @@ in_procedure_utility(Portal portal)
 		tuplestore_tuple_count(portal->holdStore) == 0;
 }
 
+static bool inside_trigger(void);
+static bool deferred_spi_events(Portal portal);
+
 /* A named Bind portal has no fixed name to look up. pg_cursor() lists
  * visible portals in this backend. Use only the names, then check the
  * live portals rather than inferring execution from their SQL text. */
@@ -835,7 +838,8 @@ named_procedure_portal(void)
 		name = TextDatumGetCString(value);
 		portal = GetPortalByName(name);
 		pfree(name);
-		if (!in_procedure_utility(portal) || !portal->portalSnapshot)
+		if (!in_procedure_utility(portal) ||
+			(!portal->portalSnapshot && !(ran_procedure && deferred_spi_events(portal))))
 			continue;
 		if (owner)
 		{
@@ -860,10 +864,12 @@ observe_procedure_portal(bool request_entry)
 	if (procedure_portal && !in_procedure_utility(procedure_portal))
 		release_procedure_portal(procedure_portal);
 
-	/* During a FOR loop the pinned cursor hides the utility. Avoid
-	 * enumerating cursors on regular requests and in ExecutorStart. */
+	/* A pinned FOR cursor or an explicit FETCH in a trigger can hide
+	 * the utility. Never enumerate cursors from ExecutorStart. */
 	if (request_entry && !procedure_portal && portal &&
-		portal->status == PORTAL_ACTIVE && portal->portalPinned &&
+		portal->status == PORTAL_ACTIVE &&
+		(portal->portalPinned ||
+		 (ran_procedure && portal->strategy == PORTAL_ONE_SELECT && inside_trigger())) &&
 		!in_procedure_utility(portal))
 	{
 		portal = GetPortalByName("");
@@ -920,6 +926,38 @@ deferred_events_at_root(MemoryContext root)
 			return true;
 	}
 	return false;
+}
+
+/* An internal COMMIT or ROLLBACK can precede the first load of
+ * pg_gql. A later cursor write need not restore the outer snapshot.
+ * In PG18/19 non-atomic SPI places its procedure context directly
+ * below the utility portal. COMMIT fires events there, whereas
+ * SET CONSTRAINTS runs in a separate executor context. */
+static bool
+deferred_spi_events(Portal portal)
+{
+	MemoryContext child;
+
+	for (child = portal->portalContext->firstchild; child; child = child->nextchild)
+		if (IsA(child, AllocSetContext) && child->name && !strcmp(child->name, "SPI Proc") &&
+			deferred_events_at_root(child))
+			return true;
+	return false;
+}
+
+static bool
+transaction_ending(void)
+{
+	bool		no_snapshot = procedure_portal && !procedure_portal->portalSnapshot;
+
+	if (ending_transaction || simple_message_done || (no_snapshot && saw_procedure_snapshot))
+		return true;
+	if (!ran_procedure || !inside_trigger())
+		return false;
+	if (no_snapshot && !foreground_writes &&
+		(continued_procedure || deferred_spi_events(procedure_portal)))
+		return true;
+	return deferred_events_at_root(MessageContext) || deferred_events_at_root(TopTransactionContext);
 }
 
 static void
@@ -7588,12 +7626,7 @@ pg_gql_request(PG_FUNCTION_ARGS)
 	Datum		result;
 
 	observe_procedure_portal(true);
-	if (ending_transaction || simple_message_done ||
-		(ran_procedure && inside_trigger() &&
-		 (deferred_events_at_root(MessageContext) || deferred_events_at_root(TopTransactionContext))) ||
-		(procedure_portal && !procedure_portal->portalSnapshot &&
-		 (saw_procedure_snapshot ||
-		  (continued_procedure && ran_procedure && !foreground_writes && inside_trigger()))))
+	if (transaction_ending())
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_TRANSACTION_STATE),
 				 errmsg("cannot start a GQL request during transaction termination")));

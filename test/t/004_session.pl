@@ -1321,6 +1321,46 @@ subtest 'cursor writes after internal commit without an outer snapshot' => sub {
         $check_write->($kind . $_, 1) for ('', '_loop', '_second_loop');
         $check_write->($kind . '_now_loop', 0);
     }
+
+    # The first request loads pg_gql after a transaction boundary. The
+    # cursor write and its immediate triggers still run without an outer
+    # snapshot. Only the final commit closes the new procedure sequence.
+    for my $action (qw(commit rollback))
+    {
+        for my $finish (qw(chain flush))
+        {
+            my $end = $finish eq 'chain' ? 'COMMIT AND CHAIN;' : 'SET CONSTRAINTS ALL IMMEDIATE;';
+            my $name = join('_', 'late', $action, $finish);
+            my $out = $name . '_out';
+            my $late = qq{
+                DECLARE item record;
+                BEGIN
+                    $action;
+                    FOR item IN INSERT INTO writes(label)
+                        SELECT k FROM gql.request('RETURN TRUE AS v') t(v boolean)
+                        CROSS JOIN (VALUES (origin||'_loop'),(origin)) labels(k)
+                        WHERE v RETURNING label
+                    LOOP NULL; END LOOP;
+                    ASSERT FOUND;
+                    $end
+                END
+            };
+            $node->safe_psql('postgres', $phase_setup .
+                "CREATE PROCEDURE $name(origin text) LANGUAGE plpgsql AS \$\$$late\$\$;" .
+                "CREATE PROCEDURE $out(origin text, OUT reply int) LANGUAGE plpgsql AS \$\$" .
+                "BEGIN $late; reply := 1; END \$\$;");
+            for my $kind (qw(do call out))
+            {
+                my $label = join('_', $name, $kind);
+                my $cmd = $kind eq 'call' ? "CALL $name('$label');"
+                    : $kind eq 'out' ? "CALL $out('$label', NULL);"
+                    : "DO \$\$ DECLARE origin constant text := '$label'; BEGIN $late; END \$\$;";
+                is($node->safe_psql('postgres', $phase_setup . $cmd . $next_request),
+                    $kind eq 'out' ? "1\nt" : 't', "$label next request");
+                $check_write->($label . $_, $finish eq 'chain') for ('', '_loop');
+            }
+        }
+    }
 };
 
 # §4.6.2 D5. Distinguish procedure execution from determination,
