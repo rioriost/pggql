@@ -13,6 +13,50 @@ $node->append_conf('postgresql.conf', "max_prepared_transactions = 2");
 $node->start;
 $node->safe_psql('postgres', q{
     CREATE EXTENSION pg_gql;
+    -- §4.6.2 D6. The same write can run during Bind, Execute or FunctionCall.
+    -- Invoke the second request through an extra PL frame as well as directly.
+    CREATE SCHEMA d6;
+    CREATE TABLE d6.queue(k int, xid xid8 DEFAULT pg_current_xact_id());
+    CREATE TABLE d6.firings(stage text PRIMARY KEY, rejected boolean NOT NULL);
+    CREATE FUNCTION d6.answer() RETURNS boolean LANGUAGE plpgsql AS $$
+    DECLARE got boolean;
+    BEGIN
+        SELECT v INTO STRICT got FROM gql.request('RETURN TRUE AS v') t(v boolean);
+        RETURN got;
+    END $$;
+    CREATE FUNCTION d6.enqueue(k int) RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+        IF d6.answer() IS NOT TRUE THEN RAISE EXCEPTION 'missing prior request'; END IF;
+        INSERT INTO d6.queue VALUES (k);
+        RETURN k;
+    END $$;
+    CREATE DOMAIN d6.incoming AS int CHECK (d6.enqueue(VALUE) = VALUE);
+    CREATE FUNCTION d6.observe() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE got boolean; rejected boolean := false; cur refcursor;
+    BEGIN
+        IF NEW.xid <> pg_current_xact_id() THEN RAISE EXCEPTION 'different transaction'; END IF;
+        BEGIN
+            IF NEW.k = 1 THEN
+                SELECT v INTO STRICT got FROM gql.request('RETURN TRUE AS v') t(v boolean);
+            ELSIF NEW.k = 2 THEN
+                SELECT d6.answer() INTO got;
+            ELSE
+                OPEN cur FOR SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean);
+                FETCH cur INTO got;
+                CLOSE cur;
+            END IF;
+            IF got IS NOT TRUE THEN RAISE EXCEPTION 'missing trigger result'; END IF;
+        EXCEPTION WHEN SQLSTATE '25000' THEN
+            IF SQLERRM <> 'cannot start a GQL request during transaction termination' THEN RAISE; END IF;
+            rejected := true;
+        END;
+        INSERT INTO d6.firings VALUES (TG_NAME, rejected);
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER bef BEFORE INSERT ON d6.queue FOR EACH ROW EXECUTE FUNCTION d6.observe();
+    CREATE TRIGGER aft AFTER INSERT ON d6.queue FOR EACH ROW EXECUTE FUNCTION d6.observe();
+    CREATE CONSTRAINT TRIGGER final AFTER INSERT ON d6.queue DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION d6.observe();
     CREATE ROLE limited_client;
     GRANT USAGE ON SCHEMA gql TO limited_client;
     GRANT CREATE ON DATABASE postgres TO limited_client;
@@ -139,7 +183,8 @@ ok(run([$exe, $node->connstr('postgres'), '--warning'], '>', \$out, '2>', \$err)
 note $out;
 ok(run([$exe, $node->connstr('postgres')], '>', \$out, '2>', \$err), 'client probe succeeds')
     or diag($err);
-is_deeply([split /\n/, $out], ['deferred failure', 'aborted and recovered', 'access denied',
+is_deeply([split /\n/, $out], ['implicit termination', 'deferred failure', 'aborted and recovered',
+          'access denied',
           'transaction integrity rollback', 'commit priority', 'catalog snapshot',
           'snapshot graph pin', 'prepared graph pin',
           'request interrupted', 'commit interrupted'], 'all transaction diagnostics reached');

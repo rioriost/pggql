@@ -1170,6 +1170,8 @@ $node->safe_psql('postgres', $phase_setup . q{
         RETURN got;
     END $$;
     CREATE TABLE markers(k text PRIMARY KEY);
+    CREATE TABLE swallowed(i integer);
+    CREATE RULE swallow AS ON INSERT TO swallowed DO INSTEAD NOTHING;
     CREATE FUNCTION value_of(k text) RETURNS text LANGUAGE plpgsql AS $$
     DECLARE ok boolean;
     BEGIN
@@ -1242,7 +1244,7 @@ subtest 'simple query implicit commit after nested writes' => sub {
 # psql's \; sends the statements in one simple-query message. The last
 # statement need not execute GQL or even be a plannable query.
 subtest 'implicit commit at the end of a simple query batch' => sub {
-    for my $kind (qw(write select utility fold explicit split))
+    for my $kind (qw(write select utility fold explicit split empty immediate))
     {
         for my $suffix ('', '_loop')
         {
@@ -1252,14 +1254,16 @@ subtest 'implicit commit at the end of a simple query batch' => sub {
                 : $kind eq 'select' ? "$insert \\; SELECT 1;"
                 : $kind eq 'utility' ? "$insert \\; SET LOCAL test.extra = 'done';"
                 : $kind eq 'fold' ? "$insert \\; SELECT folded_request();"
+                : $kind eq 'empty' ? "$insert \\; INSERT INTO swallowed VALUES (1);"
+                : $kind eq 'immediate' ? "$insert \\; INSERT INTO swallowed VALUES (1) \\; SET CONSTRAINTS ALL IMMEDIATE;"
                 : $kind eq 'explicit' ? "BEGIN \\; $insert \\; SET CONSTRAINTS ALL IMMEDIATE \\; COMMIT;"
                 : "BEGIN \\; $insert \\; SELECT 1;\nSET CONSTRAINTS ALL IMMEDIATE; COMMIT;";
             my $seen = $node->safe_psql('postgres', $phase_setup .
                 "SET test.label = '$label';\n" . $cmd . "\n" . $next_request);
             my $expected = $kind eq 'fold' ? "t\nt"
-                : $kind =~ /^(utility|explicit)$/ ? 't' : "1\nt";
+                : $kind =~ /^(utility|explicit|empty|immediate)$/ ? 't' : "1\nt";
             is($seen, $expected, "$label next request");
-            $check_write->($label, $kind ne 'explicit' && $kind ne 'split');
+            $check_write->($label, $kind !~ /^(explicit|split|immediate)$/);
         }
     }
 };

@@ -2514,6 +2514,67 @@ duplicate_return_positions(PGconn *conn)
 		}
 }
 
+/* §4.6.2 D6. Sync ends an implicit transaction, but not an explicit one.
+ * A domain parameter runs its check during Bind, before Execute starts. */
+static void
+trigger_phases(PGconn *conn)
+{
+	PGresult   *res = execute(conn, "SELECT 'd6.incoming'::regtype::oid, 'd6.enqueue(int)'::regprocedure::oid");
+	Oid			domain = strtoul(PQgetvalue(res, 0, 0), NULL, 10);
+	Oid			fn = strtoul(PQgetvalue(res, 0, 1), NULL, 10);
+
+	PQclear(res);
+	for (int mode = 0; mode < 3; mode++)
+		for (int block = 0; block <= 1; block++)
+			for (int k = 1; k <= 3; k++)
+			{
+				const char *param = k == 1 ? "1" : k == 2 ? "2" : "3";
+
+				PQclear(execute(conn, "DELETE FROM d6.firings"));
+				if (block)
+					PQclear(execute(conn, "BEGIN"));
+				if (mode == 2)
+				{
+					PQArgBlock	arg = {.len = 4, .isint = 1, .u.integer = k};
+					int			result = 0;
+					int			len = 0;
+
+					res = PQfn(conn, fn, &result, &len, 1, &arg, 1);
+					check(PQresultStatus(res) == PGRES_COMMAND_OK && len == 4 && result == k,
+						  PQerrorMessage(conn));
+				}
+				else
+				{
+					res = PQexecParams(conn, mode ? "SELECT d6.enqueue($1)" : "SELECT $1::int",
+									   1, mode ? NULL : &domain, &param, NULL, NULL, 0);
+					check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+						  !strcmp(PQgetvalue(res, 0, 0), param), PQerrorMessage(conn));
+				}
+				PQclear(res);
+				check(PQtransactionStatus(conn) == (block ? PQTRANS_INTRANS : PQTRANS_IDLE),
+					  "transaction status after trigger probe");
+				if (block)
+				{
+					res = execute(conn, "SELECT count(*) = 2 AND bool_and(stage <> 'final' AND NOT rejected)"
+								  " AND d6.answer() FROM d6.firings");
+					check(!strcmp(PQgetvalue(res, 0, 0), "t"), "premature transaction end");
+					PQclear(res);
+					PQclear(execute(conn, "SET CONSTRAINTS ALL IMMEDIATE; COMMIT"));
+				}
+				res = execute(conn, "SELECT string_agg(rejected::int::text, '' ORDER BY stage COLLATE \"C\"),"
+							  " d6.answer() FROM d6.firings");
+				if (strcmp(PQgetvalue(res, 0, 0), block ? "000" : "001") ||
+					strcmp(PQgetvalue(res, 0, 1), "t"))
+				{
+					fprintf(stderr, "mode %d, explicit %d, case %d: rejection flags %s, next request %s\n",
+							mode, block, k, PQgetvalue(res, 0, 0), PQgetvalue(res, 0, 1));
+					exit(1);
+				}
+				PQclear(res);
+			}
+	puts("implicit termination");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2539,6 +2600,7 @@ main(int argc, char **argv)
 	expect(conn, res, true, NULL, NULL);
 	expect_session_status(&session, NULL, NULL);
 	duplicate_return_positions(conn);
+	trigger_phases(conn);
 	PQclear(execute(conn, "CREATE TEMP TABLE saved AS SELECT 'original._graph'::regclass::oid AS id;"
 					"CREATE TEMP TABLE parent(id integer PRIMARY KEY);"
 					"CREATE TEMP TABLE child(id integer REFERENCES parent DEFERRABLE INITIALLY DEFERRED)"));

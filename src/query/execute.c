@@ -895,6 +895,33 @@ inside_trigger(void)
 	return DatumGetInt32(DirectFunctionCall1(pg_trigger_depth, Int32GetDatum(0))) > 0;
 }
 
+/* §4.6.2 D6. Sync and FunctionCall can finish without an end command,
+ * and a final DO INSTEAD NOTHING rewrite has no plan to observe. In
+ * PG18/19 afterTriggerInvokeEvents creates a local executor state for
+ * deferred events, then its per-tuple context. New children are linked
+ * at the head. Both live throughout firing, even inside a helper, a
+ * cursor or a subtransaction. Immediate triggers borrow an executor.
+ * SET CONSTRAINTS also creates the pair, but under the executing
+ * command, not directly under either transaction completion context. */
+static bool
+deferred_events_at_root(MemoryContext root)
+{
+	MemoryContext child;
+
+	if (!root)
+		return false;
+	for (child = root->firstchild; child && child->nextchild; child = child->nextchild)
+	{
+		MemoryContext sibling = child->nextchild;
+
+		if (IsA(child, AllocSetContext) && IsA(sibling, AllocSetContext) &&
+			child->name && !strcmp(child->name, "AfterTriggerTupleContext") &&
+			sibling->name && !strcmp(sibling->name, "ExecutorState"))
+			return true;
+	}
+	return false;
+}
+
 static void
 release_foreground_write(void *arg)
 {
@@ -7562,6 +7589,8 @@ pg_gql_request(PG_FUNCTION_ARGS)
 
 	observe_procedure_portal(true);
 	if (ending_transaction || simple_message_done ||
+		(ran_procedure && inside_trigger() &&
+		 (deferred_events_at_root(MessageContext) || deferred_events_at_root(TopTransactionContext))) ||
 		(procedure_portal && !procedure_portal->portalSnapshot &&
 		 (saw_procedure_snapshot ||
 		  (continued_procedure && ran_procedure && !foreground_writes && inside_trigger()))))
