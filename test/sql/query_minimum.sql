@@ -4288,6 +4288,72 @@ BEGIN
     ASSERT n=672,n;
 END $numeric_names$;
 
+-- §§20.9 GR 3 and 20.21 GR 5. A reduction over one row retains
+-- all significant digits until the enclosing operator has run.
+DO $unit_exact_results$
+DECLARE
+    tiny constant numeric := 1e-16383::numeric;
+    args constant gql.parameter[] := ARRAY[ROW('t',gql.pack_exact_scalar(tiny))::gql.parameter,
+        ROW('d',gql.pack_exact_scalar(1e-15383::numeric))::gql.parameter,
+        ROW('e',gql.pack_exact_scalar(2e-15383::numeric))::gql.parameter];
+    fn text;
+    quant text;
+    agg text;
+    item record;
+    q text;
+    detail text;
+    ctx text;
+    actual numeric;
+    checked int := 0;
+BEGIN
+    FOREACH fn IN ARRAY ARRAY['SUM','AVG','MIN','MAX'] LOOP
+        FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+            agg := fn||'('||quant||'$t*(1/2))';
+            FOR item IN SELECT * FROM (VALUES
+                ('#*2',tiny,17383),('2*#',tiny,17383),('-#*2',-tiny,17383),
+                ('#-#',0,17383),('#+#',tiny,17383),('1+#-#',1,17383),
+                ('#/$t',0.5,1000),('$t/#',2,1000),('#*NULL',NULL,17383),
+                ('#*0',0,17383),('#/$d',1e-1000::numeric,1000)
+            ) t(expr,want,places) LOOP
+                q := 'RETURN '||replace(item.expr,'#',agg)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.numeric_site(q,'DECIMAL',true,item.places,args),q;
+                SELECT v INTO STRICT actual FROM gql.request(q,args) t(v numeric);
+                ASSERT actual IS NOT DISTINCT FROM item.want AND
+                    (actual IS NULL OR scale(actual)=least(16383,item.places)),q;
+                checked := checked+1;
+            END LOOP;
+            q := 'MATCH (:N) RETURN '||fn||'('||quant||
+                '(CASE WHEN TRUE THEN $t ELSE $t/0 END)*(1/2))*2 AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT (SELECT count(*)=2 AND bool_and(v IS NOT DISTINCT FROM tiny)
+                    FROM gql.request(q,args) t(v numeric)),q;
+            FOR item IN SELECT * FROM (VALUES
+                ('#*1','22003','numeric value out of range'),
+                ('#/$e','22003','numeric value out of range'),
+                ('#/0','22012','division by zero')
+            ) t(expr,code,description) LOOP
+                q := 'RETURN '||replace(item.expr,'#',agg)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (:Missing) '||q,args) t(v numeric)),q;
+                BEGIN
+                    PERFORM FROM gql.request(q,args) t(v numeric);
+                    RAISE EXCEPTION 'missing exception in %',q;
+                EXCEPTION WHEN numeric_value_out_of_range OR division_by_zero THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL, ctx=PG_EXCEPTION_CONTEXT;
+                    ASSERT SQLSTATE=item.code AND detail='Status: error: data exception - '||item.description
+                        AND split_part(ctx,E'\n',1)='GQL request exception '||item.code,q;
+                    IF item.expr='#/$e' THEN
+                        ASSERT SQLERRM='nonzero GQL exact quotient rounded to zero',q;
+                    END IF;
+                END;
+                ROLLBACK;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT checked=132,checked;
+END $unit_exact_results$;
+
 -- §§4.16.5.2 D19, 20.9 SR8(d), 22.19 SR4(d). An unselected
 -- expression contributes its declared scale, even if evaluating it
 -- would fail. Check the GQL descriptor before the SQL delivery limit.

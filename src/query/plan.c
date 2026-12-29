@@ -31821,8 +31821,8 @@ static bool wide_replay_required(const GqlScalarExpr *expr, const GqlScalarSourc
 static void emit_wide_replay(StringInfo sql, const GqlScalarExpr *expr,
 							 const GqlScalarSource *source, bool conditional, bool floating);
 static bool wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source);
-static bool wide_unit_reduction_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source,
-										   const GqlScalarExpr *target);
+static bool wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source,
+								  bool private_input);
 static void emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr,
 									  const GqlScalarSource *source);
 static void emit_wide_exact_comparison_operand(StringInfo sql, const GqlScalarExpr *expr,
@@ -31847,6 +31847,14 @@ wide_exact_unsupported_descendant(const GqlScalarExpr *expr, const GqlScalarSour
 	{
 		if (outside_arithmetic)
 			return true;
+		*has_wide = true;
+		return false;
+	}
+	/* §20.9 and §20.21 GR 5. A unit reduction may contain more
+	 * fractional digits than SQL numeric. It is a single primary in
+	 * this scope, even if the final quotient has a much smaller scale. */
+	if (!outside_arithmetic && wide_unit_exact_input(expr, source, true))
+	{
 		*has_wide = true;
 		return false;
 	}
@@ -31899,10 +31907,6 @@ wide_exact_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source)
 		return wide_replay_required(expr, source, NUMERICOID);
 	if (!wide_exact_arithmetic_node(expr, source))
 		return false;
-	/* Multiplication still needs the general product scale and helper checks. */
-	if (expr->kind != GQL_SCALAR_MULTIPLY && wide_unit_reduction_arithmetic(expr, source, NULL))
-		return expr->kind == GQL_SCALAR_DIVIDE ? wide_exact_division_available() :
-			(monadic_sign(expr) || wide_exact_addition_available());
 	if (wide_exact_unsupported_descendant(expr, source, false, &wide, &needs_addition, &needs_division))
 		return false;
 	return wide && (!needs_addition || wide_exact_addition_available()) &&
@@ -31951,7 +31955,7 @@ emit_wide_exact_body(StringInfo sql, const GqlScalarExpr *expr,
 			emit_wide_exact_body(sql, operand, source, conditional, inputs);
 		else
 		{
-			bool		unit_reduction = wide_unit_reduction_arithmetic(expr, source, operand);
+			bool		unit_reduction = wide_unit_exact_input(operand, source, true);
 			bool		nested_wide = unit_reduction || wide_exact_arithmetic(operand, source) ||
 				((is_choice(operand) || operand->kind == GQL_SCALAR_NULLIF) &&
 				 wide_exact_choice(operand, source));
@@ -32300,12 +32304,12 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 	operand = ref->operand;
 	/* On a unit table the only nonnull input is its own average.
 	 * Above the SQL carrier limit the declared AVG scale equals the
-	 * input scale. Keep the value private until the predicate. */
+	 * input scale. Defer conversion until the consumer needs SQL numeric. */
 	if (ref->aggregate == GQL_AGG_AVG)
 	{
 		int64		scale;
 
-		if (ref->type != NUMERICOID || !source->unit_predicate)
+		if (ref->type != NUMERICOID || (!private_input && !source->unit_predicate))
 			return false;
 		scale = exact_descriptor_scale(exact_operand_scale(operand, false));
 		if (scale <= GQL_MAX_EXACT_SCALE || scale > GQL_MAX_WIDE_EXACT_SCALE)
@@ -32314,13 +32318,13 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 	/* DISTINCT cannot remove a duplicate from this admitted unit-table operand. */
 	input = (GqlScalarSource) {.row_inputs = "i.c1", .has_framed_inputs = operand->has_framed_inputs};
 	value = operand->compound;
-	/* §§20.7 GR 2, 20.9 and 20.21 GR 5. A unit predicate can
+	/* §§20.7 GR 2, 20.9 and 20.21 GR 5. An exact consumer can
 	 * consume the same exact arithmetic as a scalar comparison. Check
 	 * the whole expression, including the selected values of choices.
 	 * Its operands need not have the same scale. Converting either
 	 * primary to SQL numeric here could discard significant digits
-	 * before the predicate, even for an aggregate over just one row. */
-	if (source->unit_predicate && ordinary_scalar_arithmetic(value) &&
+	 * before the operator, even for an aggregate over just one row. */
+	if ((private_input || source->unit_predicate) && ordinary_scalar_arithmetic(value) &&
 		(!source->staged_result_plan->nullable_match || row_independent_exact_expression(value)))
 		return wide_exact_arithmetic(value, &input);
 	if (ref->aggregate == GQL_AGG_SUM || ref->aggregate == GQL_AGG_AVG)
@@ -32409,81 +32413,6 @@ static void
 emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
 	emit_wide_unit_value(sql, expr, source, false);
-}
-
-/* A left-associative additive prefix has its own evaluation guard.
- * Only follow it while binding a unit operand in an already checked
- * wide expression. Keep scale and helper checks at the outer level. */
-static bool
-unit_additive_prefix(const GqlScalarExpr *root, const GqlScalarExpr *expr,
-					 const GqlScalarSource *source)
-{
-	while (root && root != expr)
-	{
-		if ((root->kind != GQL_SCALAR_ADD && root->kind != GQL_SCALAR_SUBTRACT) ||
-			root->arithmetic_steps || !root->right ||
-			!wide_exact_arithmetic_node(root, source) ||
-			!unit_extremum_plain_arithmetic(root->right) ||
-			!closed_exact_comparison_operand(root->right, source))
-			return false;
-		root = root->left;
-	}
-	return root == expr;
-}
-
-/*
- * A comparison can consume exact arithmetic on a unit aggregate without
- * publishing the aggregate as SQL numeric. Division also accepts a plain
- * unit SUM outside comparisons because the quotient has its own scale.
- * Check the entire operation both when choosing the arithmetic path
- * (target == NULL) and when binding a specific aggregate operand.
- */
-static bool
-wide_unit_reduction_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source,
-							   const GqlScalarExpr *target)
-{
-	const GqlScalarExpr *compare = source ? source->unit_predicate : NULL;
-	const GqlScalarExpr *operands[2];
-	bool		compared = false;
-	bool		found = false;
-
-	if (!expr || !expr->left || (!expr->right && !monadic_sign(expr)) ||
-		(expr->kind != GQL_SCALAR_SUBTRACT && expr->kind != GQL_SCALAR_ADD &&
-		 expr->kind != GQL_SCALAR_MULTIPLY && expr->kind != GQL_SCALAR_DIVIDE))
-		return false;
-	if (compare && compare->kind == GQL_SCALAR_COMPARE)
-	{
-		const GqlScalarExpr *peer = NULL;
-		bool		binding = target && target->kind == GQL_SCALAR_REFERENCE &&
-			target->reference && gql_is_vertical_aggregate(target->reference);
-
-		if (compare->left == expr || (binding && unit_additive_prefix(compare->left, expr, source)))
-			peer = compare->right;
-		else if (compare->right == expr || (binding && unit_additive_prefix(compare->right, expr, source)))
-			peer = compare->left;
-		compared = peer && closed_exact_comparison_operand(peer, source) &&
-			wide_exact_comparison_available();
-	}
-	if (!compared && expr->kind != GQL_SCALAR_DIVIDE)
-		return false;
-	operands[0] = expr->left;
-	operands[1] = expr->right;
-	for (int i = 0; i < (expr->right ? lengthof(operands) : 1); i++)
-	{
-		const GqlScalarExpr *operand = operands[i];
-
-		if (operand->kind == GQL_SCALAR_REFERENCE &&
-			(compared || operand->reference->aggregate == GQL_AGG_SUM) &&
-			wide_unit_exact_input(operand, source, compared))
-		{
-			if (!target || target == operand)
-				found = true;
-		}
-		else if (!unit_extremum_plain_arithmetic(operand) ||
-				 !closed_exact_comparison_operand(operand, source))
-			return false;
-	}
-	return found;
 }
 
 /* Preserve the primary scope of the original expression. A parenthesized
