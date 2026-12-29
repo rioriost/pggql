@@ -4832,6 +4832,53 @@ BEGIN
     END LOOP;
 END $signed_factors$;
 
+-- §§4.16.5.1 D9, 20.21 SR 2. A zero scale must be final on both
+-- sides of NEXT and inside each sign, including the input sort key.
+BEGIN;
+DO $signed_integer_casts$
+DECLARE
+    fixture record;
+    prop text;
+    target record;
+    shape record;
+    arg text;
+    q text;
+    actual bigint[];
+    consistent boolean;
+    checks int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:CastFrom)-[:CastEdge {v:-7}]->(:CastTo)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('MATCH (n:N)',ARRAY[1,2]::bigint[]),
+        ('MATCH (n:Missing)',ARRAY[]::bigint[]),
+        ('OPTIONAL MATCH (n:Missing)',ARRAY[NULL]::bigint[]),
+        ('MATCH ()-[n:CastEdge]->()',ARRAY[-7]::bigint[]),
+        ('MATCH ()-[n:Missing]->()',ARRAY[]::bigint[]),
+        ('OPTIONAL MATCH ()-[n:Missing]->()',ARRAY[NULL]::bigint[])
+    ) t(src,vals) LOOP
+        FOREACH prop IN ARRAY ARRAY['n.v','(n.v)','(n).v'] LOOP
+            FOR target IN VALUES ('INT','INT32','integer'),('INT64','INT64','bigint') LOOP
+                arg := format('CAST(%s AS %s)',prop,target.column1);
+                FOR shape IN VALUES ('+(%s)',1,1),('-(%s)',1,-1),('-(+(%s))',2,-1),('+(-(%s))',2,-1) LOOP
+                    FOREACH q IN ARRAY ARRAY[
+                        fixture.src||format(' ORDER BY %1$s RETURN %1$s AS v, %2$s AS u',format(shape.column1,arg),arg),
+                        fixture.src||' RETURN '||arg||' AS x NEXT RETURN '||format(shape.column1,'x')||' AS v, x AS u'
+                    ] LOOP
+                        ASSERT pg_temp.signed_factor(q,target.column2,true,false,shape.column2),q;
+                        EXECUTE format('SELECT array_agg(u::bigint ORDER BY u), bool_and(v IS NOT DISTINCT FROM u*$2)
+                                       FROM gql.request($1) t(v %1$s,u %1$s)',target.column3)
+                            INTO actual,consistent USING q,shape.column3;
+                        ASSERT coalesce(actual,ARRAY[]::bigint[])=fixture.vals AND coalesce(consistent,true),q;
+                        checks := checks+1;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT checks=288;
+END $signed_integer_casts$;
+ROLLBACK;
+
 -- The named MATCH adds GA04. Its open numeric result must retain
 -- both members, even on empty input. A rounded SQL value can hide
 -- a widened declaration, so check scale and actual values separately.

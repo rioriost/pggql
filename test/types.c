@@ -5338,6 +5338,19 @@ check_dyadic_choice_sites(void)
 			}
 }
 
+/* Type precedence and the public descriptor do not expose a pending
+ * exact scale. For an integer CAST both the scale and its status matter. */
+static void
+check_integer_site(const GqlValueType *type, const char *name, int precision, bool nullable)
+{
+	GqlNumericDescriptor d;
+
+	VERIFY(type && !type->deferred_exact_scale && type->scale == 0);
+	VERIFY(gql_numeric_descriptor(type, &d) && d.nullable == nullable);
+	VERIFY(!strcmp(d.base, "EXACT NUMERIC DATA") && !strcmp(d.preferred, name));
+	VERIFY(d.radix == 2 && d.precision == precision && d.scale == 0);
+}
+
 /* §§4.16.5.1, 20.8 SR 6 and 20.21 SR 2. The SQL carrier alone
  * cannot distinguish an unresolved exact scale from a signed integer.
  * Check the projected type before and after a statement boundary. */
@@ -5366,12 +5379,11 @@ check_integer_property_sites(void)
 				const GqlValueType *a = checked_result_field(fixed_result_query("ctx25", direct),
 															  "v", GQL_TYPED_DEC, true, 0);
 				const GqlValueType *b = checked_result_field(q, "v", GQL_TYPED_DEC, true, 0);
-				GqlNumericDescriptor d;
 
 				VERIFY(!gql_type_precedence(a, input) && !gql_type_precedence(a, b));
-				VERIFY(gql_numeric_descriptor(a, &d) && d.nullable);
-				VERIFY(!strcmp(d.base, "EXACT NUMERIC DATA") && !strcmp(d.preferred, casts[j].preferred));
-				VERIFY(d.radix == 2 && d.precision == casts[j].precision && d.scale == 0);
+				check_integer_site(a, casts[j].preferred, casts[j].precision, true);
+				check_integer_site(b, casts[j].preferred, casts[j].precision, true);
+				check_integer_site(input, casts[j].preferred, casts[j].precision, true);
 			}
 }
 
@@ -11802,6 +11814,7 @@ pg_gql_test_signed_factor(PG_FUNCTION_ARGS)
 	bool		nullable = PG_GETARG_BOOL(2);
 	bool		open = PG_GETARG_BOOL(3);
 	int			signs = PG_GETARG_INT32(4);
+	int			integer_precision = !strcmp(expected, "INT32") ? 31 : !strcmp(expected, "INT64") ? 63 : 0;
 	GqlQuery   *q;
 	const GqlOrderKey *key = NULL;
 	GqlValueType *field;
@@ -11815,12 +11828,23 @@ pg_gql_test_signed_factor(PG_FUNCTION_ARGS)
 	primary = gql_closed_field_type(checked_return_row(q), "u");
 	VERIFY(field && primary && !gql_type_precedence(field, primary));
 	VERIFY(field->nullable == nullable);
+	if (integer_precision)
+	{
+		check_integer_site(field, expected, integer_precision, nullable);
+		check_integer_site(primary, expected, integer_precision, nullable);
+	}
 	if (q->next_input)
 	{
 		const GqlValueType *input;
 
 		VERIFY(q->select_input && q->select_input->sites && !q->input_page.order_by);
-		input = checked_result_field(q->select_input, "x", GQL_TYPED_ANY, nullable, -1);
+		if (integer_precision)
+		{
+			input = checked_result_field(q->select_input, "x", GQL_TYPED_DEC, nullable, 0);
+			check_integer_site(input, expected, integer_precision, nullable);
+		}
+		else
+			input = checked_result_field(q->select_input, "x", GQL_TYPED_ANY, nullable, -1);
 		VERIFY(!gql_type_precedence(input, primary));
 	}
 	else
@@ -11873,6 +11897,8 @@ pg_gql_test_signed_factor(PG_FUNCTION_ARGS)
 		GqlScalarExpr *scalar = expr->compound;
 
 		VERIFY(parent && !gql_type_precedence(parent, primary));
+		if (integer_precision)
+			check_integer_site(parent, expected, integer_precision, nullable);
 		for (int j = 0; j < signs; j++)
 		{
 			GqlExpr		child = {.kind = GQL_EXPR_COMPOUND};
@@ -11885,6 +11911,8 @@ pg_gql_test_signed_factor(PG_FUNCTION_ARGS)
 			child.map_property = scalar->open_value;
 			actual = gql_projection_site_type(&child, row, true);
 			VERIFY(actual && !gql_type_precedence(parent, actual));
+			if (integer_precision)
+				check_integer_site(actual, expected, integer_precision, nullable);
 			parent = actual;
 		}
 		if (PG_NARGS() == 6)
