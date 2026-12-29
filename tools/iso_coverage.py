@@ -318,7 +318,7 @@ def check_log(text, major):
     totals = re.findall(r"^Files=(\d+), Tests=([1-9]\d*),", text, re.M)
     # Count top-level assertions only. Pin the total independently of the
     # candidate log, including the plans in 007_enclosing and 008_agents.
-    if (totals != [(str(len(tap)), "426")] or
+    if (totals != [(str(len(tap)), "427")] or
             sorted(tap) != sorted(p.stem for p in (ROOT / "test/t").glob("*.pl"))):
         raise ValueError("missing or skipped TAP suites")
     return cases | {"tap/" + name for name in tap}

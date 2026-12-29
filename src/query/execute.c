@@ -807,17 +807,31 @@ in_procedure_utility(Portal portal)
 static bool inside_trigger(void);
 static bool deferred_spi_events(Portal portal);
 
+/* PG18/19 materialize WITH HOLD cursors during commit and pinned
+ * procedure cursors during SPI commit or rollback. An ordinary fetch
+ * has no hold store yet, or belongs to a cursor already preserved
+ * across transactions (invalid createSubid). */
+static bool
+preserving_cursor(Portal portal)
+{
+	return portal && portal->status == PORTAL_ACTIVE &&
+		portal->strategy == PORTAL_ONE_SELECT && portal->holdStore &&
+		portal->createSubid != InvalidSubTransactionId &&
+		(portal->portalPinned || (portal->cursorOptions & CURSOR_OPT_HOLD));
+}
+
 /* A named Bind portal has no fixed name to look up. pg_cursor() lists
  * visible portals in this backend. Use only the names, then check the
  * live portals rather than inferring execution from their SQL text. */
 static Portal
-named_procedure_portal(void)
+named_procedure_portal(bool *preserving)
 {
 	LOCAL_FCINFO(fcinfo, 0);
 	FmgrInfo	func;
 	ReturnSetInfo cursors = {0};
 	TupleTableSlot *slot;
 	Portal		owner = NULL;
+	bool		ambiguous = false;
 
 	fmgr_info(F_PG_CURSOR, &func);
 	cursors.type = T_ReturnSetInfo;
@@ -838,24 +852,28 @@ named_procedure_portal(void)
 		name = TextDatumGetCString(value);
 		portal = GetPortalByName(name);
 		pfree(name);
-		if (!in_procedure_utility(portal) ||
-			(!portal->portalSnapshot && !(ran_procedure && deferred_spi_events(portal))))
-			continue;
-		if (owner)
+		if (preserving_cursor(portal))
 		{
-			owner = NULL;
+			*preserving = true;
 			break;
 		}
-		owner = portal;
+		if (!in_procedure_utility(portal) ||
+			(!portal->portalSnapshot && !deferred_spi_events(portal)))
+			continue;
+		if (owner)
+			ambiguous = true;
+		else
+			owner = portal;
 	}
 	ExecDropSingleTupleTableSlot(slot);
 	tuplestore_end(cursors.setResult);
 	FreeTupleDesc(cursors.setDesc);
 	FreeExprContext(cursors.econtext, true);
-	return owner;
+	return ambiguous ? NULL : owner;
 }
 
-static void
+/* Return true if this request would run during cursor preservation. */
+static bool
 observe_procedure_portal(bool request_entry)
 {
 	Portal		portal = ActivePortal;
@@ -864,17 +882,22 @@ observe_procedure_portal(bool request_entry)
 	if (procedure_portal && !in_procedure_utility(procedure_portal))
 		release_procedure_portal(procedure_portal);
 
-	/* A pinned FOR cursor or an explicit FETCH in a trigger can hide
-	 * the utility. Never enumerate cursors from ExecutorStart. */
-	if (request_entry && !procedure_portal && portal &&
-		portal->status == PORTAL_ACTIVE &&
-		(portal->portalPinned ||
-		 (ran_procedure && portal->strategy == PORTAL_ONE_SELECT && inside_trigger())) &&
-		!in_procedure_utility(portal))
+	/* A nested FOR or FETCH can hide both a cursor being preserved
+	 * and the outer utility. Never enumerate cursors from ExecutorStart. */
+	if (request_entry && portal && portal->status == PORTAL_ACTIVE &&
+		(portal->portalPinned || (portal->visible && portal->strategy == PORTAL_ONE_SELECT)))
 	{
+		bool		preserving = false;
+		Portal		named;
+
+		if (preserving_cursor(portal))
+			return true;
+		named = named_procedure_portal(&preserving);
+		if (preserving)
+			return true;
 		portal = GetPortalByName("");
 		if (!in_procedure_utility(portal))
-			portal = named_procedure_portal();
+			portal = named;
 	}
 
 	/* We missed entry to ProcessUtility if this command loaded us. */
@@ -890,6 +913,7 @@ observe_procedure_portal(bool request_entry)
 	}
 	if (procedure_portal && procedure_portal->portalSnapshot)
 		saw_procedure_snapshot = true;
+	return false;
 }
 
 /* A cursor opened after an internal commit can run without restoring
@@ -952,10 +976,13 @@ transaction_ending(void)
 
 	if (ending_transaction || simple_message_done || (no_snapshot && saw_procedure_snapshot))
 		return true;
-	if (!ran_procedure || !inside_trigger())
+	/* IW004: the host may already be committing when a trigger first
+	 * loads us. Do not require an earlier request for live evidence
+	 * of deferred firing. A continued utility alone is insufficient. */
+	if (!inside_trigger())
 		return false;
 	if (no_snapshot && !foreground_writes &&
-		(continued_procedure || deferred_spi_events(procedure_portal)))
+		((ran_procedure && continued_procedure) || deferred_spi_events(procedure_portal)))
 		return true;
 	return deferred_events_at_root(MessageContext) || deferred_events_at_root(TopTransactionContext);
 }
@@ -7625,8 +7652,7 @@ pg_gql_request(PG_FUNCTION_ARGS)
 	GqlRequestContext request = {0};
 	Datum		result;
 
-	observe_procedure_portal(true);
-	if (transaction_ending())
+	if (observe_procedure_portal(true) || transaction_ending())
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_TRANSACTION_STATE),
 				 errmsg("cannot start a GQL request during transaction termination")));

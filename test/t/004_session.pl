@@ -952,7 +952,10 @@ DECLARE
     state text := '00000';
 BEGIN
     BEGIN
-        IF right(NEW.label,5) = '_loop' THEN
+        IF starts_with(NEW.program, 'CREATE GRAPH ') THEN
+            PERFORM gql.request(NEW.program);
+            got := true;
+        ELSIF right(NEW.label,5) = '_loop' THEN
             -- FOR SELECT opens a separate portal inside the trigger.
             FOR got IN SELECT v FROM gql.request(NEW.program) AS t(v boolean) LOOP
                 EXIT;
@@ -1052,7 +1055,7 @@ is_deeply([$end_rc, @end_events],
 # A fresh backend has not installed the utility hook when DO or CALL
 # starts. The first request must still protect this transaction, even
 # when CALL has an output row or a cursor hides the enclosing portal.
-subtest 'first GQL request inside DO or CALL' => sub {
+subtest 'first GQL request inside DO or CALL, or in a deferred trigger' => sub {
     my $setup = q{
         SET search_path = d6_probe, pg_catalog;
         SET plpgsql.check_asserts = on;
@@ -1109,6 +1112,43 @@ subtest 'first GQL request inside DO or CALL' => sub {
     });
     is_deeply([sort split /\n/, $seen], [sort @expected],
         'only deferred requests at COMMIT and COMMIT AND CHAIN are rejected in the original XID');
+
+    # Queue SQL rows without touching GQL. The first trigger tries to
+    # create a graph, the second to read. LOAD installs the hooks without
+    # running a procedure. Each case starts on a separate connection.
+    $node->safe_psql('postgres', $setup . q{
+        CREATE PROCEDURE queue_and_commit(k text) LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO event_queue(label,program) VALUES
+                (k,'CREATE GRAPH '||k||' ANY'),(k||'_loop',DEFAULT);
+            COMMIT;
+        END $$;
+    });
+    for my $load (qw(cold loaded))
+    {
+        my $init = $setup . ($load eq 'loaded' ? "LOAD 'pg_gql';" : '');
+        for my $kind (qw(implicit sync explicit prepare do call flush do_flush))
+        {
+            my $k = "d6_${load}_$kind";
+            my $insert = "INSERT INTO event_queue(label,program) VALUES " .
+                "('$k','CREATE GRAPH $k ANY'),('${k}_loop',DEFAULT)";
+            my $flush = $kind =~ /flush$/ ? 'SET CONSTRAINTS ALL IMMEDIATE;' : '';
+            my $cmd = $kind eq 'implicit' ? "$insert;"
+                : $kind eq 'sync' ? "$insert\n\\bind\n\\g\n"
+                : $kind eq 'prepare' ? "BEGIN; $insert; PREPARE TRANSACTION '$k'; COMMIT PREPARED '$k';"
+                : $kind eq 'call' ? "CALL queue_and_commit('$k');"
+                : $kind =~ /^do/ ? "DO \$\$ BEGIN $insert; $flush COMMIT; END \$\$;"
+                : "BEGIN; $insert; $flush COMMIT;";
+            my $observed = $node->safe_psql('postgres', $init . $cmd . qq{
+                SELECT state,same_xid,result IS TRUE FROM events
+                    WHERE label IN ('$k','${k}_loop') ORDER BY length(label);
+                SELECT to_regnamespace('$k') IS NOT NULL,v
+                    FROM gql.request('RETURN TRUE AS v') t(v boolean);
+            });
+            is($observed, $flush ? "00000|t|t\n00000|t|t\nt|t" : "25000|t|f\n25000|t|f\nf|t",
+                "$k first and second requests, graph visibility and next transaction");
+        }
+    }
 };
 
 # No SQL command runs outside the cursor before the first commit.
@@ -1212,6 +1252,72 @@ $node->safe_psql('postgres', $phase_setup . q{
         FOR EACH ROW EXECUTE FUNCTION observe_write();
 });
 my $next_request = q{SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean);};
+
+# §4.6.2 D6. The host may finish evaluating a SELECT to keep a cursor
+# alive across a transaction boundary. Read the first row before the
+# boundary, either without touching GQL or with a successful procedure.
+subtest 'requests while holding a cursor across transaction end' => sub {
+    $node->safe_psql('postgres', $phase_setup . q{
+        CREATE FUNCTION hold_probe(via_cursor boolean) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
+        DECLARE
+            c refcursor;
+            got boolean;
+        BEGIN
+            IF via_cursor THEN
+                OPEN c FOR SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean);
+                FETCH c INTO got;
+                CLOSE c;
+            ELSE
+                SELECT v INTO STRICT got FROM gql.request('RETURN TRUE AS v') t(v boolean);
+            END IF;
+            ASSERT got;
+            RETURN '00000';
+        EXCEPTION WHEN SQLSTATE '25000' THEN
+            IF SQLERRM <> 'cannot start a GQL request during transaction termination' THEN
+                RAISE;
+            END IF;
+            RETURN SQLSTATE;
+        END $$;
+    });
+    for my $start (qw(cold prior))
+    {
+        for my $path (qw(direct fetch))
+        {
+            my $call = $path eq 'direct' ? 'hold_probe(false)' : 'hold_probe(true)';
+            my $expr = $start eq 'cold' ? "CASE WHEN i=1 THEN 'skip' ELSE $call END" : $call;
+            my $first = $start eq 'cold' ? 'skip' : '00000';
+            my $query = "SELECT i,$expr AS state FROM generate_series(1,3) i";
+            for my $kind (qw(hold early))
+            {
+                my $finish = $kind eq 'hold' ? 'COMMIT; FETCH ALL FROM h;' : 'FETCH ALL FROM h; COMMIT;';
+                my $rest = $kind eq 'hold' ? '25000' : '00000';
+                my $cmd = "BEGIN; DECLARE h NO SCROLL CURSOR WITH HOLD FOR $query; " .
+                    "FETCH 1 FROM h; $finish CLOSE h;";
+                is($node->safe_psql('postgres', $phase_setup . $cmd . $next_request),
+                    "1|$first\n2|$rest\n3|$rest\nt", "$start $path $kind and next request");
+            }
+            for my $kind (qw(commit rollback ordinary))
+            {
+                my $action = $kind eq 'ordinary' ? 'NULL' : $kind;
+                my $rest = $kind eq 'ordinary' ? '00000' : '25000';
+                my $cmd = qq{
+                    DO \$\$
+                    DECLARE item record; states text[] := '{}';
+                    BEGIN
+                        FOR item IN $query LOOP
+                            states := array_append(states, item.state);
+                            IF item.i=1 THEN $action; END IF;
+                        END LOOP;
+                        ASSERT states = ARRAY['$first','$rest','$rest'], states::text;
+                    END \$\$;
+                };
+                is($node->safe_psql('postgres', $phase_setup . $cmd . $next_request),
+                    't', "$start $path FOR $kind and next request");
+            }
+        }
+    }
+};
+
 my $check_write = sub {
     my ($label, $deferred) = @_;
     my $events = $node->safe_psql('postgres', qq{
