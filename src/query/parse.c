@@ -19953,6 +19953,8 @@ gql_parse_catalog_request(const char *source, const GqlRootInput *root)
 /* The explicit context describes the initial ambient graph. USE
  * switches clear it for their own body while parsing. Session and
  * procedure transitions can change the context for the whole request.
+ * §9.2. NEXT passes the preceding result to a new query. It does
+ * not invalidate sites already identified by flag_has_initial_graph.
  * OFFSET and LIMIT neither switch graphs nor change operand types. */
 static bool
 resolve_open_graph_flags(List **flags, Datum graph_name, bool *typed_properties)
@@ -19970,7 +19972,7 @@ resolve_open_graph_flags(List **flags, Datum graph_name, bool *typed_properties)
 		if (strcmp(flag->id, "GP16") == 0 ||
 			strcmp(flag->id, "GP18") == 0 || strcmp(flag->id, "GP05") == 0 ||
 			strcmp(flag->id, "GQ08") == 0 || strcmp(flag->id, "GQ09") == 0 ||
-			strcmp(flag->id, "GQ20") == 0 || strcmp(flag->id, "GQ21") == 0 ||
+			strcmp(flag->id, "GQ21") == 0 ||
 			strncmp(flag->id, "GS", 2) == 0 ||
 			strcmp(flag->id, "GT01") == 0 || strcmp(flag->id, "GT02") == 0)
 			return false;

@@ -2205,6 +2205,71 @@ BEGIN
     END LOOP;
 END $flag_graph_comparison_types$;
 
+-- §9.2 SR 8–12. NEXT supplies a new working table without changing
+-- the initial graph of the producer. Check positions, not just IDs.
+DO $flag_initial_graph_next$
+DECLARE
+    prefix constant text := '/* 例 */ MATCH (n:FlagProbe) RETURN ';
+    start_pos constant int := length(prefix)+1;
+    item record;
+    suffix text;
+    q text;
+    syntax text[];
+    expected text[];
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('n.word = 1', ARRAY['GA04@'||(start_pos+length('n.word '))]),
+        ('MIN(n.word)', ARRAY['GA04@'||(start_pos+length('MIN('))]),
+        ('NULLIF(n.word,1)', ARRAY['GV65@'||start_pos]),
+        ('COALESCE(n.word,1)', ARRAY['GV65@'||start_pos,'GV67@'||start_pos]),
+        ('CASE WHEN n.word = 1 THEN n.word ELSE 1 END',
+            ARRAY['GV65@'||start_pos,'GV67@'||start_pos,'GA04@'||(start_pos+length('CASE WHEN n.word '))]),
+        ('CASE n.word WHEN 1 THEN n.word ELSE 1 END',
+            ARRAY['GV65@'||start_pos,'GV67@'||start_pos,'GA04@'||(start_pos+length('CASE n.word WHEN '))])
+    ) t(expr,sites) LOOP
+        FOREACH suffix IN ARRAY ARRAY['',' NEXT RETURN v',' NEXT RETURN 1 AS k NEXT RETURN k'] LOOP
+            q := prefix||item.expr||' AS v'||suffix;
+            -- GA04 on the MATCH heading has a separate syntactic scope.
+            IF suffix='' THEN
+                syntax := ARRAY['GA04@'||strpos(q,'MATCH')];
+                expected := syntax||item.sites;
+            ELSE
+                syntax := ARRAY['GQ20@'||strpos(q,'NEXT')];
+                IF strpos(suffix,'NEXT RETURN k')>0 THEN
+                    syntax := array_append(syntax,'GQ20@'||strpos(q,'NEXT RETURN k'));
+                END IF;
+                expected := item.sites||syntax;
+            END IF;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_compare_open')
+                         ORDER BY character_position,feature_id)=expected,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_compare_closed'))=syntax,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=syntax,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,NULL::text))=syntax,q;
+        END LOOP;
+    END LOOP;
+
+    -- The first comparison is in scope even when the consumer has
+    -- a same-named element. Do not assume its property declaration.
+    FOREACH q IN ARRAY ARRAY[
+        prefix||'n.word = 1 AS v NEXT MATCH (n:FlagProbe) RETURN COALESCE(n.word,1) AS w',
+        'RETURN EXISTS { MATCH (n:FlagProbe) WHERE n.word = 1 RETURN TRUE AS ok } AS v NEXT RETURN v'
+    ] LOOP
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_compare_open')
+                     ORDER BY character_position)=ARRAY['GA04@'||strpos(q,'='),'GQ20@'||strpos(q,'NEXT')],q;
+    END LOOP;
+    q := prefix||'n.word AS v ORDER BY v NEXT RETURN v';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_compare_open')
+                 ORDER BY character_position)=ARRAY['GA04@'||strpos(q,'v NEXT'),'GQ20@'||strpos(q,'NEXT')],q;
+
+    -- Neither a later MATCH nor an explicitly switched EXISTS needs
+    -- metadata for the initial graph.
+    q := 'RETURN 1 AS v NEXT MATCH (n:FlagProbe) RETURN COALESCE(n.word,1) AS w';
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,'missing_flag_match_graph'))=ARRAY['GQ20'],q;
+    q := 'RETURN EXISTS { USE flag_compare_closed MATCH (n:FlagProbe) WHERE n.word = 1 '||
+         'RETURN TRUE AS ok } AS v NEXT RETURN v';
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,'missing_flag_match_graph'))=ARRAY['GQ01','GQ20'],q;
+END $flag_initial_graph_next$;
+
 DO $flag_graph_comparison_nulls$
 DECLARE
     open_graph constant text := 'flag_compare_open';

@@ -9184,7 +9184,7 @@ BEGIN
                      'RETURN ('||CASE WHEN staged THEN 'x' ELSE expr END||')*(1/2) AS v';
                 flags := CASE WHEN item.template LIKE 'ABS%' THEN ARRAY['GF01'] ELSE ARRAY[]::text[] END;
                 IF staged THEN flags := array_append(flags,'GQ20'); END IF;
-                graph_flags := CASE WHEN item.mixed AND NOT staged THEN ARRAY['GV65'] ELSE flags END;
+                graph_flags := CASE WHEN item.mixed THEN ARRAY['GV65'] || flags ELSE flags END;
                 ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags AND
                        ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=graph_flags,q;
                 ASSERT pg_temp.dynamic_component(q,item.places,NULL,args),q;
