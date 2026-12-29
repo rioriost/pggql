@@ -1,3 +1,98 @@
+<a id="p1-null1020"></a>
+## P1　単位 MIN・MAX の文脈型と射影後の尺度上限（2026-12-29 JST）
+
+`codex/p1-plan-470e17a` で `597ced2` から継続。ローカル main は `470e17a`。
+検証候補 `f02280351f00d22243c330de5b934e6bef220cef`（tree `a763b701356ce57f9283db6cb2e617a8c778243e`）。
+**P1 は未達**。[計画](docs/p1_plan_ja.md)と[部分 118 件](.local-work/p0/p1-null1020/f022803/open.csv)。
+[整数 CAST の基準](HANDOFF.md#p1-null870)も再検証。§4.16.5.1 D8 は合格、D9 と
+§20.21 SR1～3、§20.9 SR8、§21.2 SR67 全体は部分を維持。対象は ISO/IEC 39075:2024 + Cor.1。
+先行 2 候補の結果を最終候補の合格件数に加えていない。
+
+### 修正と回帰
+
+- [ee30910](.local-work/p0/p1-null1000/ee30910/integrity.log)。
+  §20.9 SR8(c)・§21.2 SR67(a) で比較から得た宣言を、単位 MIN・MAX の引数と結果に加えて
+  符号直下の集約参照にも保持。[型の照合](test/types.c)は値とは独立に NULL 許容性、尺度、
+  未確定の印と上限を照合する。ABS 内で開放型の数値候補を落とす経路も修正。
+  [追加検査](.local-work/p0/p1-null993/verify.log)で 65 比較中 31 件の内部型の不一致を解消。
+  入力整列と RETURN の 66 件、因子 258 件と GF01 の対照 48 件、非数値などの拒否 56 件を確認。
+- [659304c](.local-work/p0/p1-null1010/659304c/integrity.log)。
+  §19.3 SR2 の比較可能性だけでは型の一致を要求できない。直接の NULL と同じく、
+  比較相手の宣言が独立に決まる場合に、その NULL 許容型を単位極値にも適用した。
+  [closed_union_extrema](test/sql/query_minimum.sql) の 116 件は左右反転、符号、NEXT、
+  単純 CASE の複数の WHEN を含む。固定した複数の数値候補も一つの宣言。
+  未確定の尺度や競合する宣言から符号が尺度 0 を作らないことを[照合](.local-work/p0/p1-null1002/verify.log)。
+- [f022803](.local-work/p0/p1-null1020/f022803/integrity.log)。
+  `COALESCE($r.v/2,CAST($r.v AS INT))*1` や INT64 を含む CASE に対して
+  [型の統合](src/query/types.c)で元の候補ごとに上限を調べる。
+  [プランナ](src/query/plan.c)は尺度未確定の正確成分に使う所属判定用の 16,383 を
+  実際の上限に混ぜない。固定の別枝に同じ 16,383 や 16,384 があれば含める。
+  [projected_scale_bounds](test/sql/query_minimum.sql) は 80 件に加えて上限そのものを 1 件確認。
+  [4 構成の追加照合](.local-work/p0/p1-null1012/verify.log)では各構成とも直接と NEXT の
+  77 組が一致。整数 CAST・符号・ABS・MIN・MAX の 720 件、括弧と NEXT 等の 112 件、
+  長さ 84 件、選択式 96 件も再実行。任意の GF01・GA05・GQ20 等は必須の合格に加算しない。
+
+### 計測用ビルドと除外結果
+
+- [比較記録](.local-work/p0/p1-null992/review.log)では各版で直接と NEXT の 77 組中、
+  同じ値で宣言又は上限が違う 20 組を確認。試作で 0 組になった。別の 88 組は両方とも一致。
+  [規格原文](.local-work/p0/iso.txt)の §20.7 SR1(b) について、NULLIF の V1 または V2 に
+  単位極値を置くと 64 件が 42000。検索 CASE は ELSE にも極値がある 32 件が同様に拒否され、
+  比較側だけの 32 件は通る。§20.1 SR7、§5.3.2.6 の展開、GE09 の適用範囲の関係は未確定。
+- [一時試験](.local-work/p0/p1-null992/18-retest.log)で旧 3 引数の検査と 4 引数の呼び出しが
+  混在し、隔離した PG18 の接続処理が SIGSEGV で終了した。検査の引数を揃えて再ビルドし、
+  [再試験](.local-work/p0/p1-null992/18-four.log)と上記の同一候補で確認した。
+  計測用 SQL の構文・出力列型の誤りと、[追加照合の初回](.local-work/p0/p1-null1012/rejected/paired.log)
+  は除外。v が 1 なら COALESCE(v+1,1)+1 は 3。誤った期待値 2 を直し、全 4 構成の追加照合を再実行。
+
+### 次の調査
+
+- [共有する EXISTS の計測](.local-work/p0/p1-null1021/review.log)。
+  [演算子を再生した検査](.local-work/p0/p1-null1021/replay/share.c)は Bookworm の計測用ビルド限定。
+  比較する WHERE は短い対照と反復側で共に計画前に捕捉。各版 54 件中、2 個の処理を使う
+  32 件は独立対照と一致。1 個を共用する 6 件では、180 位置の演算子とオフセットから
+  尺度の SQL を評価すると、乗算 6 と除算 1,000 が対応する。処理の代表となる式の
+  尺度が -1 でも、実行時の尺度を持つ場合があり、未使用の構文節点を不一致に数えない。
+  先頭 `-(-1)` と幅 125 の 6 件は短い対照が 54000。初回は INSERT の巻戻しと対照側の
+  捕捉時点が異なり除外。修正版は[同じ順序で照合](.local-work/p0/p1-null1021/replay/share.sql)。
+- 1 個を共用し開放型を含む残り 10 件は、数値候補別に再確認する。とくに
+  `(n.x/2) + 1.0000*1.00` と `(n.x/2) + 1.0000/1.00` はどちらも正確成分が尺度 1,000。
+  `1 + n.x*1.0000` の上限 16,387 と `1 + n.x/1.0000` の確定 1,000 も区別する。
+  [現行の検査](test/sql/query_minimum.sql)の captured_term_peers と choice_factor_sites を基に、
+  符号の直下の一次式・演算子ごとの宣言・NULL 許容性を比較する。裸の NULL の算術文脈と
+  NULLIF の結果側には比較側の注釈を流用しない。§21.2 SR67 と ID085 の境界は引き続き部分。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-null1020/f022803/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 704 ファイル、規格索引、Unicode と PG19 の入力、静的検査 48 件を確認。
+各構成で対象 SQL 23、単独クライアント TAP 10、[追加の TAP 003・004](.local-work/p0/p1-null1020/extras.log)
+138 件と、全 SQL 48、分離 23、全 TAP 8 ファイル 427 件、構成別 Unicode 試験が通過。
+skip・TODO なし。[配布モジュールと追加検査](.local-work/p0/p1-null1020/f022803/verify-aux.log)も照合。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU 76・78）と Unicode 同期（Trixie） | 1,208 / 1,326 | 118 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,204 / 1,326 | 118 | 4 | 6 / 12 |
+
+[従来の 1,325 件](.local-work/p0/p1-null1020/f022803/compare.log)では 4 構成とも合格 1,207。
+追加は §23.1 D9。共有 ICU 72 の未検証は Unicode 版、UTS #10、UAX #15、UAX #31。
+台帳 3,651 行のうち[変更 4 行](.local-work/p0/p1-null1020/f022803/bookworm/delta.json)は根拠・試験の更新で判定は不変。
+[807 方向](.local-work/p0/p1-null1020/f022803/routes.log)の要審査は 630 件。
+amd64、Dockerfile、Lean と Frama-C の全工程は今回未検証。タグ・公開・リモート更新なし。
+
+- 入力アーカイブ SHA-256　`d877f51dda807822a9ec41b250feb732fa45920ab909e926e9670c9dacf08dd7`
+- 実行指紋　`736eadd29c7fcd70e76a54d2930cc2c54748e29385c3d3c39d7f23768d25f54d`
+- 審査指紋　`bbd35d91e8c04d79df10df0b04206cdd073baf6ccd57b465b41daeb150b73412`
+- 対象 4 構成の台帳 SHA-256　`8afb246b3e90896b7256569f0273c0ebd4c0915b72dae0e051c9483f70024f51`
+- [保管一覧](.local-work/p0/p1-null1020/evidence.sha256) 292 件の SHA-256　`0d68502c5b80b01f27dc66c03aa269d45b7de34a621590b3ff9b07c1a8f79652`
+
+[展開した 704 ファイルと生成物 9 点](.local-work/p0/p1-null1020/f022803/cleanup.json) 431,556,787 バイトを削除。
+[調査用の差分・削除記録](.local-work/p0/p1-null992/cleanup.json)と先行 2 候補を含めて
+計 1,480,752,698 バイトを削除。追加照合の[保管一覧](.local-work/p0/p1-null1012/evidence.sha256)は
+`5e39d769711d1f83a4b52bab3e8905f950445558571980201d915c076d887d1e`。
+リポジトリ直下で `bash .local-work/p0/p1-null1020/finish.sh` を再実行すると保管分と Git 入力を照合できる。
+
 <a id="p1-null990"></a>
 ## P1　単位 MIN・MAX の宣言型と格納プロパティを選ぶ式の尺度（2026-12-29 JST）
 
