@@ -2510,14 +2510,14 @@ class InventoryTests(unittest.TestCase):
         # is available. The other six files use done_testing().
         plans = [int(count) for t in taps for count in
                  re.findall(r"^use Test::More tests => (\d+);$", t.read_text(), re.M)]
-        self.assertEqual(8 + 84 + 52 + 84 + 10 + 19 + sum(plans), 425)
-        log += f"Files={len(taps)}, Tests=425,  3 wallclock secs\nResult: PASS\n"
+        self.assertEqual(8 + 84 + 52 + 85 + 10 + 19 + sum(plans), 426)
+        log += f"Files={len(taps)}, Tests=426,  3 wallclock secs\nResult: PASS\n"
         self.assertIn("tap/004_session", iso.check_log(log, 18))
         self.assertIn("tap/006_isolation", iso.check_log(log, 18))
         self.assertIn("tap/007_enclosing", iso.check_log(log, 18))
         self.assertIn("tap/008_agents", iso.check_log(log, 18))
         for invalid in (log.replace("18.7", "19.0"), log + log,
-                        *(log.replace("Tests=425,", f"Tests={n},") for n in (424, 426, 423, 422, 405, 404, 406, 403, 402, 401, 400, 399, 398, 397, 396, 298, 297, 299, 250, 249, 248, 247, 239, 238, 231, 230,
+                        *(log.replace("Tests=426,", f"Tests={n},") for n in (425, 427, 424, 423, 422, 405, 404, 406, 403, 402, 401, 400, 399, 398, 397, 396, 298, 297, 299, 250, 249, 248, 247, 239, 238, 231, 230,
                             226, 225, 223, 222, 219, 209, 191, 196, 197, 206, 205, 185, 162, 251)),
                         log + "not ok 1\n",
                         log.replace("ok 2 - ", "ok 1 - ", 1), log + "ok 1 - bootstrap 20 ms\n",

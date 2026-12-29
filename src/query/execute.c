@@ -714,21 +714,28 @@ static ProcessUtility_hook_type previous_utility_hook;
 static bool ending_transaction;
 static bool ran_procedure;
 static Portal simple_portal;
+static bool simple_message_done;
 
-/* A single simple-query command drops its invisible, unnamed portal
- * just before implicit commit. At this point any subtransaction in a
- * trigger has ended. Explicit blocks and multi-statement messages still
- * have a transaction block, and Bind portals have a different lifetime. */
+/* The last portal drops before EndImplicitTransactionBlock, so the
+ * block state alone cannot distinguish a batch from an explicit BEGIN.
+ * In the latter case the next frontend message can still issue requests. */
+static void
+reset_simple_message(void *arg)
+{
+	(void) arg;
+	simple_message_done = false;
+}
+
 static void
 release_simple_portal(void *arg)
 {
 	Portal		portal = (Portal) arg;
 
 	simple_portal = NULL;
-	if (ran_procedure && IsTransactionState() && !IsTransactionBlock() &&
+	if (ran_procedure && IsTransactionState() &&
 		(portal->status == PORTAL_DONE ||
 		 (portal->status == PORTAL_READY && portal->atEnd)))
-		ending_transaction = true;
+		simple_message_done = true;
 }
 
 static void
@@ -740,9 +747,18 @@ observe_simple_portal(void)
 	if (simple_portal)
 		return;
 	portal = GetPortalByName("");
-	if (!portal || portal->visible || portal->portalPinned ||
-		portal->status != PORTAL_ACTIVE)
+	/* In PG18 and PG19 exec_simple_query builds the final plan list
+	 * directly in MessageContext. Earlier statements use child contexts.
+	 * Do not arm during planning of a later statement or for Bind portals.
+	 * A SELECT is still DEFINED at ExecutorStart in PortalStart. */
+	if (!portal || portal->visible || portal->portalPinned || portal->cplan ||
+		(portal->status != PORTAL_ACTIVE && portal->status != PORTAL_DEFINED) ||
+		!portal->stmts || GetMemoryChunkContext(portal->stmts) != MessageContext)
 		return;
+	cleanup = MemoryContextAlloc(MessageContext, sizeof(*cleanup));
+	cleanup->func = reset_simple_message;
+	cleanup->arg = NULL;
+	MemoryContextRegisterResetCallback(MessageContext, cleanup);
 	cleanup = MemoryContextAlloc(portal->portalContext, sizeof(*cleanup));
 	cleanup->func = release_simple_portal;
 	cleanup->arg = portal;
@@ -889,6 +905,8 @@ release_foreground_write(void *arg)
 static void
 gql_executor_start(QueryDesc *query_desc, int eflags)
 {
+	if (ran_procedure)
+		observe_simple_portal();
 	/* After an internal commit, the first SQL command can re-establish
 	 * the outer snapshot. Until then a NULL snapshot is inconclusive. */
 	observe_procedure_portal(false);
@@ -942,6 +960,7 @@ gql_transaction_end(XactEvent event, void *arg)
 	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
 	{
 		ending_transaction = false;
+		simple_message_done = false;
 		ran_procedure = false;
 		continued_procedure = in_procedure_utility(procedure_portal);
 		saw_procedure_snapshot = false;
@@ -957,6 +976,9 @@ gql_process_utility(PlannedStmt *pstmt, const char *query, bool read_only_tree,
 	Node	   *stmt = pstmt->utilityStmt;
 	ProcessUtility_hook_type invoke = previous_utility_hook ? previous_utility_hook : standard_ProcessUtility;
 	bool		ending = false;
+
+	if (ran_procedure && context == PROCESS_UTILITY_TOPLEVEL)
+		observe_simple_portal();
 
 	if (continued_procedure && !saw_procedure_snapshot &&
 		(IsA(stmt, ConstraintsSetStmt) || IsA(stmt, CopyStmt) || IsA(stmt, TruncateStmt)) &&
@@ -7539,7 +7561,7 @@ pg_gql_request(PG_FUNCTION_ARGS)
 	Datum		result;
 
 	observe_procedure_portal(true);
-	if (ending_transaction ||
+	if (ending_transaction || simple_message_done ||
 		(procedure_portal && !procedure_portal->portalSnapshot &&
 		 (saw_procedure_snapshot ||
 		  (continued_procedure && ran_procedure && !foreground_writes && inside_trigger()))))
