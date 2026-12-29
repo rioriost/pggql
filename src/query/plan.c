@@ -6111,7 +6111,8 @@ substring_length_nullable(const GqlScalarExpr *length)
 		(length->reference->unit_extremum || length->reference->unit_numeric_reduction) &&
 		(supported_numeric_type(length->reference->type) ||
 		 (length->reference->unit_extremum &&
-		  (length->reference->type == TEXTOID || scalar_is_framed_string(length)))) &&
+		  (length->reference->map_property || length->reference->type == TEXTOID ||
+		   scalar_is_framed_string(length)))) &&
 		length->reference->operand->kind == GQL_EXPR_COMPOUND)
 	{
 		/* §20.9 GR 5 and 7. Eliminating the sole operand leaves
@@ -6163,7 +6164,16 @@ substring_length_nullable(const GqlScalarExpr *length)
 		list_free(results);
 		return nullable;
 	}
-	return expression_descriptor(length)->nullable;
+	return gql_scalar_site_type(length)->nullable;
+}
+
+/* Inspect a resolved scalar in place. A projection built around it
+ * can have its own carrier, input row and default NULL type. */
+GqlValueType *
+gql_scalar_site_type(const GqlScalarExpr *expr)
+{
+	Assert(expr != NULL);
+	return expression_descriptor(expr);
 }
 
 static GqlValueType *
@@ -6343,6 +6353,12 @@ expression_descriptor(const GqlScalarExpr *expr)
 			gql_value_type(GQL_TYPED_NULL, true) : expression_descriptor(expr->left);
 		return nullif_result_descriptor(expr, type);
 	}
+	/* §§20.9 SR 8 c) and 20.21 SR 2. A unit extremum retains its
+	 * operand's declaration as a primary. The property carrier may
+	 * hold only numeric alternatives, with their own scale bounds. */
+	if (expr->request_semantics && expr->kind == GQL_SCALAR_REFERENCE &&
+		expr->reference->map_property && expr->reference->unit_extremum)
+		return gql_projection_site_type(expr->reference, source_column_row(expr->reference->operand), true);
 	if ((expr->kind == GQL_SCALAR_PROPERTY && expr->open_value) ||
 		(expr->kind == GQL_SCALAR_REFERENCE && expr->reference->map_property))
 		return gql_scalar_property_type();
@@ -48557,6 +48573,22 @@ bind_exists_unit_scalar(const GqlScalarExpr *expr, const GqlValueType *record,
 			return false;
 		switch (expr->kind)
 		{
+			case GQL_SCALAR_PROPERTY:
+				/* A supplied owner carries its own graph. Recheck its
+				 * declaration without reading it or looking for a MATCH
+				 * binding in the ambient record. */
+				if (!exists_heading_input(expr->left) || expr->left->kind != GQL_SCALAR_LITERAL ||
+					!expr->left->value.bound_reference)
+					return false;
+				expr = expr->left;
+				/* FALLTHROUGH */
+			case GQL_SCALAR_LITERAL:
+				if (!expr->value.bound_reference)
+					return exists_heading_projection(expr);
+				if (!expr->value.bound_parameter || !OidIsValid(element_reference_type(expr->value.bound_type)))
+					return false;
+				*found = true;
+				return true;
 			case GQL_SCALAR_REFERENCE:
 				*found = true;
 				if (unit_scalar && expr->reference && gql_is_vertical_aggregate(expr->reference))

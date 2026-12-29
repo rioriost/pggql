@@ -6850,6 +6850,7 @@ END $slice_context$;
 -- §§20.9 SR 6, 8 c), 20.21 SR 3 and 21.2 SR 67. A length
 -- needs a number but cannot supply a concrete type to a unit MIN/MAX.
 -- Check the sort and projection independently, even on an empty input.
+BEGIN;
 DO $slice_extrema$
 DECLARE
     src record;
@@ -11115,6 +11116,74 @@ BEGIN
     ASSERT total=72;
 END $choice_scale_limits$;
 ROLLBACK;
+-- §§20.9 SR 6 and 8 c), 20.21 SR 2 and 20.24 SR 1. The two aliases
+-- publish STRING but the length arguments have different declarations.
+CREATE FUNCTION pg_temp.slice_extrema(text,text,gql.parameter[],integer,boolean)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_slice_extrema' LANGUAGE C STRICT;
+BEGIN;
+DO $slice_extrema$
+DECLARE
+    owner gql.property_scalar;
+    args gql.parameter[];
+    op text;
+    item record;
+    first text;
+    second text;
+    control text;
+    q text;
+    arms text;
+    actual text;
+    expected int;
+    n int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:SliceStart {v:1})-[:SliceArc {v:2}]->(:SliceEnd)');
+    FOR owner,expected IN
+        SELECT gql.pack_node_reference('ctx25',id)::gql.property_scalar,1 FROM ctx25.nodes WHERE 'SliceStart'=ANY(labels)
+        UNION ALL SELECT gql.pack_edge_reference('ctx25',id)::gql.property_scalar,2 FROM ctx25.edges WHERE label='SliceArc'
+        UNION ALL SELECT gql.pack_null_parameter('gql.node_reference'),NULL
+        UNION ALL SELECT gql.pack_null_parameter('gql.edge_reference'),NULL
+    LOOP
+        args := ARRAY[ROW('r',owner)::gql.parameter];
+        ASSERT pg_temp.extremum_domain('RETURN $r.v+1 AS v',16383,NULL,args,true);
+        ASSERT pg_temp.extremum_domain('RETURN $r.v/1 AS v',1000,NULL,args,false);
+        FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('$r.v+1','$r.v/1',true,expected+1),
+                ('$r.v/1','1+$r.v',true,expected),
+                ('1+$r.v','$r.v+1e0',true,expected+1),
+                ('$r.v','CAST($r.v AS INT)',true,expected),
+                ('COALESCE($r.v+1,1)','COALESCE($r.v/1,1)',false,coalesce(expected+1,1)),
+                ('COALESCE($r.v/1,1)','COALESCE($r.v,1)',false,coalesce(expected,1))
+            ) t(x,y,nullable,len)
+            CROSS JOIN (VALUES ('MIN','MAX'),('MAX','MIN')) f(lhs,rhs) LOOP
+                first := format('%s(''abc'',%s(%s))',op,item.lhs,item.x);
+                second := format('%s(''abc'',%s(%s))',op,item.rhs,item.y);
+                control := format('RETURN %s AS a,%s AS z',item.x,item.y);
+                q := 'RETURN '||first||' AS a';
+                ASSERT pg_temp.slice_extrema(q,control,args,0,item.nullable),q;
+                IF item.x IN ('$r.v+1','1+$r.v','$r.v/1') THEN
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                END IF;
+                SELECT a INTO STRICT actual FROM gql.request(q,args) t(a text);
+                ASSERT actual IS NOT DISTINCT FROM CASE op WHEN 'LEFT' THEN left('abc',item.len)
+                    ELSE right('abc',item.len) END,q;
+                arms := 'WHEN EXISTS { RETURN '||first||' AS a } THEN FALSE ';
+                q := 'RETURN CASE '||arms||'ELSE TRUE END AS v';
+                ASSERT pg_temp.slice_extrema(q,control,args,1,item.nullable),q;
+                ASSERT (SELECT v IS FALSE FROM gql.request(q,args) t(v boolean)),q;
+                arms := arms||'WHEN EXISTS { RETURN '||second||' AS z } THEN TRUE ';
+                q := 'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+                ASSERT pg_temp.slice_extrema(q,control,args,180,item.nullable),control;
+                ASSERT (SELECT v IS FALSE FROM gql.request(q,args) t(v boolean)),control;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=96,n;
+END $slice_extrema$;
+ROLLBACK;
+DROP FUNCTION pg_temp.slice_extrema(text,text,gql.parameter[],integer,boolean);
+
 DROP FUNCTION pg_temp.extremum_domain(text,integer,gql.property_scalar,gql.parameter[],boolean);
 
 -- §§20.7 SR 1, 5, 20.21 SR 2–3 and 21.2 SR 67. Check every

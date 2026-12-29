@@ -16163,6 +16163,85 @@ check_signed_scale(const GqlQuery *query, const GqlValueType *field, int64 limit
 	}
 }
 
+/* A STRING result alone cannot expose widening of the length's type.
+ * Compare each lexical argument, its unit extremum and the actual
+ * primary used by LEFT or RIGHT with a separately planned projection. */
+static void
+check_slice_extremum(const GqlQuery *query, const GqlValueType *control,
+                     const char *alias, bool nullable)
+{
+	const GqlExpr *item = linitial(query->projections);
+	const GqlScalarExpr *length;
+	const GqlExpr *ref;
+	GqlReturnItemSites sites;
+	const GqlValueType *types[3];
+	const GqlValueType *field;
+
+	VERIFY(query->sites && item->kind == GQL_EXPR_COMPOUND && item->compound);
+	VERIFY(item->compound->kind == GQL_SCALAR_LEFT || item->compound->kind == GQL_SCALAR_RIGHT);
+	length = item->compound->right;
+	VERIFY(length && length->kind == GQL_SCALAR_REFERENCE && length->reference);
+	ref = length->reference;
+	VERIFY(gql_is_vertical_aggregate(ref) && ref->operand && ref->unit_extremum);
+	VERIFY(ref->aggregate == GQL_AGG_MIN || ref->aggregate == GQL_AGG_MAX);
+	sites = gql_ungrouped_item(query->sites, item);
+	VERIFY(sites.row == &query->sites->return_row && gql_unit_child_input(sites.row));
+	VERIFY(sites.operand == &query->sites->aggregate_row && gql_unit_child_input(sites.operand));
+	types[0] = gql_projection_site_type(ref->operand, sites.operand->record, false);
+	types[1] = gql_projection_site_type(ref, sites.row->record, true);
+	types[2] = gql_scalar_site_type(length);
+	VERIFY(control);
+	for (int i = 0; i < lengthof(types); i++)
+	{
+		VERIFY(types[i] && !gql_type_precedence(types[i], control));
+		VERIFY(types[i]->nullable == control->nullable);
+		VERIFY(types[i]->deferred_exact_scale == control->deferred_exact_scale);
+		VERIFY(types[i]->deferred_scale_limit == control->deferred_scale_limit);
+	}
+	VERIFY(item->alias && !strcmp(item->alias, alias));
+	field = gql_closed_field_type(checked_return_row(query), alias);
+	VERIFY(field && field->family == GQL_TYPED_STRING && field->nullable == nullable);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_slice_extrema);
+
+Datum
+pg_gql_test_slice_extrema(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *other = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	ArrayType  *arguments = PG_GETARG_ARRAYTYPE_P(2);
+	int			count = PG_GETARG_INT32(3);
+	bool		nullable = PG_GETARG_BOOL(4);
+	GqlGraphRef working;
+	GqlQuery   *query;
+	const GqlValueType *row;
+	List	   *children = NIL;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+	row = checked_return_row(comparison_site_query("ctx25", other, arguments));
+	query = parse_test_request_with_parameters(source, gql_read_bound_parameters(arguments, true));
+	if (count)
+		children = case_exists_occurrences(linitial(query->projections));
+	VERIFY(list_length(children) == count);
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	if (!count)
+		check_slice_extremum(query, gql_closed_field_type(row, "a"), "a", nullable);
+	foreach(cell, children)
+	{
+		const GqlExpr *probe = lfirst(cell);
+		int			index = foreach_current_index(cell);
+		const char *alias = index % 2 ? "z" : "a";
+
+		VERIFY(probe->exists_run_member == (index != 0));
+		check_slice_extremum(probe->exists_match, gql_closed_field_type(row, alias), alias, nullable);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_union_component);
 
 Datum

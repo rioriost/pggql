@@ -2404,6 +2404,7 @@ extern GqlQueryPlan *gql_plan_initial_page(const GqlQuery *query, const GqlGraph
 										  Jsonb *parameters, bool *empty);
 extern void gql_check_page_counts(const GqlQueryPlan *plan);
 extern Oid gql_compatible_request_projection_type(const GqlExpr *expr);
+extern GqlValueType *gql_scalar_site_type(const GqlScalarExpr *expr);
 extern GqlValueType *gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit);
 extern const GqlValueType *gql_composite_output_record(const GqlQuery *query);
 extern GqlValueType *gql_open_arithmetic_type(const GqlScalarExpr *expr);
