@@ -47075,6 +47075,37 @@ bind_exists_arithmetic_run(GqlQueryPlan *plan, const GqlExistsRun *run) // lgtm[
 	return 0;
 }
 
+/* Inspect the operator bound to a specific occurrence of a shared
+ * expression. Use the same source order and one-based offsets as
+ * bind_exists_arithmetic_run without changing the planned expression. */
+bool
+gql_exists_arithmetic_operator(const GqlExistsRun *run, int occurrence,
+							   const GqlScalarExpr *expr, GqlScalarKind *kind)
+{
+	const GqlExistsProbe *probe;
+	ListCell   *cell;
+	int			index;
+
+	if (!run || occurrence < 0 || occurrence >= run->count)
+		return false;
+	probe = list_nth(run->probes, list_nth_int(run->order, occurrence) - 1);
+	index = list_nth_int(run->arithmetic_first, occurrence) - 1;
+	foreach(cell, probe->source_slots)
+	{
+		const GqlExistsSourceSlot *slot = lfirst(cell);
+
+		if (!exists_source_arithmetic_slot(slot->kind))
+			continue;
+		if (slot->input.arithmetic == expr)
+		{
+			*kind = list_nth_int(run->arithmetic_slots, index);
+			return true;
+		}
+		index++;
+	}
+	return false;
+}
+
 static void
 plan_exists_arithmetic_inputs(const GqlExistsRun *run, const GqlExistsProbe *probe,
 							  int arg, const char *occurrence)
@@ -52937,6 +52968,7 @@ projection_operand_scales(const GqlScalarExpr *expr)
 	const GqlValueType *declared;
 	ExactScaleRange left;
 	ExactScaleRange right;
+	bool		varying;
 
 	check_stack_depth();
 	expr = projection_numeric_primary(expr);
@@ -53011,16 +53043,34 @@ projection_operand_scales(const GqlScalarExpr *expr)
 	 * of the distinct right terms on the right. Both + and - take
 	 * the maximum scale, so order and repetitions do not matter.
 	 * Shared programs can substitute other terms at execution. */
-	if (!ordinary_scalar_arithmetic(expr) &&
+	varying = expr->arithmetic_op_sql && expr->right && !expr->arithmetic_steps &&
+		!expr->arithmetic_program_sql && !expr->arithmetic_leaf_inputs && !expr->captured_rhs_count;
+	if (!varying && !ordinary_scalar_arithmetic(expr) &&
 		!(expr->kind == GQL_SCALAR_ADD && expr->arithmetic_steps &&
 		  !expr->arithmetic_program_sql && !expr->arithmetic_op_sql && !expr->arithmetic_leaf_inputs))
 		return single_scale(GQL_UNKNOWN_EXACT_SCALE);
-	if (expr->kind == GQL_SCALAR_DIVIDE)
+	if (!varying && expr->kind == GQL_SCALAR_DIVIDE)
 		return single_scale(GQL_EXACT_QUOTIENT_SCALE);
 	left = projection_operand_scales(expr->left);
 	right = projection_operand_scales(expr->right);
-	if (expr->kind == GQL_SCALAR_MULTIPLY)
-		return product_scales(expr, left, right);
+	if (expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE)
+	{
+		ExactScaleRange product;
+
+		/* §§4.14.4.3 and 20.21 SR 1. A variable operator stays
+		 * within its precedence level. Include both multiplication
+		 * and division, even if the representative wrote just one.
+		 * A possible product alone cannot establish overflow. */
+		if (varying && left.maximum > GQL_MAX_DECLARED_EXACT_SCALE - right.maximum)
+			return single_scale(GQL_UNKNOWN_EXACT_SCALE);
+		product = product_scales(expr, left, right);
+		if (varying)
+		{
+			product.minimum = Min(product.minimum, GQL_EXACT_QUOTIENT_SCALE);
+			product.maximum = Max(product.maximum, GQL_EXACT_QUOTIENT_SCALE);
+		}
+		return product;
+	}
 	return (ExactScaleRange) {Max(left.minimum, right.minimum), Max(left.maximum, right.maximum)};
 }
 

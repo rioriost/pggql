@@ -9668,6 +9668,111 @@ BEGIN
     ASSERT n=24;
 END $captured_term_peers$;
 
+-- §§4.14.4.3 and 20.21 SR 1. The comparison must select the
+-- requested operator even if only the last occurrence can match.
+CREATE FUNCTION pg_temp.shared_term_sites(text,text,boolean,boolean,boolean)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_shared_term_sites' LANGUAGE C STRICT;
+DO $shared_term_scales$
+DECLARE
+    item record;
+    reversed boolean;
+    last_only boolean;
+    prefix text;
+    suffix text;
+    a text;
+    b text;
+    q text;
+    shorter text;
+    n int := 0;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('1',124,true),('1',125,true),('-(-1)',124,true),
+        ('(n.x/2)',124,true),('(n.x/2)',124,false)
+    ) t(seed,width,prop) LOOP
+        prefix := 'WHEN EXISTS { MATCH (n:SumExact) WHERE ('||item.seed||
+                  CASE WHEN item.prop THEN '+n.x' ELSE '+1.0000' END;
+        suffix := CASE WHEN item.prop THEN '2.0000' ELSE '2.00' END||
+                  repeat('+1',item.width)||') = '||(item.width+CASE WHEN item.prop THEN 2 ELSE 3 END)||
+                  ' OPTIONAL MATCH (n)-[e:SumArc]->(leaf) RETURN TRUE AS ok } THEN ';
+        FOREACH reversed IN ARRAY ARRAY[false,true] LOOP
+            a := prefix||CASE WHEN reversed THEN '/' ELSE '*' END||suffix||'1 ';
+            b := prefix||CASE WHEN reversed THEN '*' ELSE '/' END||suffix||'2 ';
+            shorter := 'RETURN CASE '||a||b||'ELSE 3 END AS v';
+            FOREACH last_only IN ARRAY ARRAY[false,true] LOOP
+                q := 'RETURN CASE '||CASE WHEN last_only THEN repeat(a,179)||b
+                                         ELSE repeat(a||b,90) END||'ELSE 3 END AS v';
+                ASSERT pg_temp.shared_term_sites(q,shorter,item.prop,reversed,last_only),q;
+                ASSERT (SELECT v=CASE WHEN reversed=item.prop THEN 1 ELSE 2 END
+                        FROM gql.request(q) t(v numeric)),q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    -- Additive slots keep the same scale for both operators.
+    prefix := 'WHEN EXISTS { MATCH (n:SumExact) WHERE ((n.x/2)';
+    suffix := '2.0000'||repeat('+1',124)||
+              ') = 127 OPTIONAL MATCH (n)-[e:SumArc]->(leaf) RETURN TRUE AS ok } THEN ';
+    FOREACH reversed IN ARRAY ARRAY[false,true] LOOP
+        a := prefix||CASE WHEN reversed THEN '-' ELSE '+' END||suffix||'1 ';
+        b := prefix||CASE WHEN reversed THEN '+' ELSE '-' END||suffix||'2 ';
+        shorter := 'RETURN CASE '||a||b||'ELSE 3 END AS v';
+        q := 'RETURN CASE '||repeat(a,179)||b||'ELSE 3 END AS v';
+        ASSERT pg_temp.shared_term_sites(q,shorter,false,reversed,true),q;
+        ASSERT (SELECT v=CASE WHEN reversed THEN 2 ELSE 1 END FROM gql.request(q) t(v numeric)),q;
+        n := n+1;
+    END LOOP;
+    ASSERT n=22,n;
+END $shared_term_scales$;
+
+SAVEPOINT shared_term_rounding;
+-- §20.21 SR 1 b). Multiplication by one retains the extra digit.
+-- Division by one rounds at scale 1000. Reach the last operator.
+DO $shared_term_rounding$
+DECLARE
+    prefix text;
+    suffix text;
+    q text;
+    a text;
+    b text;
+    label text;
+    n int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:TermSmall)-[:SumArc]->(:SumLeaf),
+                                (:TermAbsent)-[:SumArc]->(:SumLeaf),
+                                (:TermBad {x:''bad''})-[:SumArc]->(:SumLeaf)');
+    UPDATE ctx25.nodes SET properties=gql.pack_property_map(ARRAY['x'],
+        ARRAY[gql.pack_exact_scalar(15e-1001::numeric)]) WHERE 'TermSmall'=ANY(labels);
+    ASSERT FOUND;
+    FOREACH label IN ARRAY ARRAY['SumExact','SumFloat','TermSmall','TermAbsent','TermBad'] LOOP
+        prefix := 'WHEN EXISTS { MATCH (n:'||label||') WHERE (1+n.x';
+        suffix := CASE WHEN label='TermSmall' THEN '1.0000' ELSE '2.0000' END||
+                  repeat('+1',124)||') = '||
+                  CASE WHEN label='TermSmall' THEN '125.'||repeat('0',999)||'2' ELSE '126' END||
+                  ' OPTIONAL MATCH (n)-[e:SumArc]->(leaf) RETURN TRUE AS ok } THEN ';
+        a := prefix||'*'||suffix||'1 ';
+        b := prefix||'/'||suffix||'2 ';
+        q := 'RETURN CASE '||repeat(a,179)||b||'ELSE 3 END AS v';
+        ASSERT pg_temp.shared_term_sites(q,'RETURN CASE '||a||b||'ELSE 3 END AS v',
+                                         true,false,true),label;
+        IF label='TermBad' THEN
+            ASSERT (SELECT v=4 FROM gql.request('RETURN CASE WHEN TRUE THEN 4 '||
+                    repeat(a,179)||b||'ELSE 3 END AS v') t(v numeric)),label;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v numeric);
+                ASSERT false,label;
+            EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+            END;
+        ELSE
+            ASSERT (SELECT v=CASE WHEN label='TermAbsent' THEN 3 ELSE 2 END
+                    FROM gql.request(q) t(v numeric)),label;
+        END IF;
+        n := n+1;
+    END LOOP;
+    ASSERT n=5,n;
+END $shared_term_rounding$;
+ROLLBACK TO shared_term_rounding;
+DROP FUNCTION pg_temp.shared_term_sites(text,text,boolean,boolean,boolean);
+
 -- IV011 and §20.21 SR 1 b). Compare the declared exact component
 -- with the independently selected scale of a material property.
 DO $open_scale_limits$

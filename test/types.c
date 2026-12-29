@@ -16598,6 +16598,130 @@ pg_gql_test_exists_term_program(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* The planner can replace a WHERE comparison by a Boolean test.
+ * Save the numeric operand before planning either version. */
+static GqlScalarExpr *
+exists_term_operand(const GqlExpr *arm)
+{
+	const GqlQuery *child = arm->exists_match;
+	const GqlPredicate *where = child->nmatch_clauses ? child->match_clauses[0].where : child->where;
+
+	VERIFY(where && where->kind == GQL_PREDICATE_TEST);
+	VERIFY(where->data.test.left && where->data.test.left->kind == GQL_EXPR_COMPOUND);
+	return where->data.test.left->compound;
+}
+
+/* Copy only the path to the single variable operator in this fixture.
+ * Keep the representative's resolved property references intact. */
+static GqlScalarExpr *
+term_variant(GqlScalarExpr *expr, const GqlScalarExpr *control, const GqlScalarExpr **slot)
+{
+	GqlScalarExpr *left;
+	GqlScalarExpr *right;
+	GqlScalarExpr *copy;
+
+	if (!expr)
+		return NULL;
+	check_stack_depth();
+	VERIFY(control);
+	left = term_variant(expr->left, control->left, slot);
+	right = term_variant(expr->right, control->right, slot);
+	if (!right && left && (expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT))
+		check_factor_type(expr, gql_scalar_site_type(control));
+	if (!expr->arithmetic_op_sql && left == expr->left && right == expr->right)
+		return expr;
+	copy = palloc_object(GqlScalarExpr);
+	*copy = *expr;
+	copy->left = left;
+	copy->right = right;
+	if (expr->arithmetic_op_sql)
+	{
+		VERIFY(!*slot && left && right);
+		*slot = expr;
+		copy->kind = control->kind;
+		copy->arithmetic_op_sql = NULL;
+		check_factor_type(left, gql_scalar_site_type(control->left));
+		check_factor_type(right, gql_scalar_site_type(control->right));
+		check_factor_type(copy, gql_scalar_site_type(control));
+	}
+	return copy;
+}
+
+static void
+check_term_domain(const GqlValueType *type, int limit)
+{
+	VERIFY(type && type->family == GQL_TYPED_ANY && !type->open && type->nullable);
+	VERIFY(type->deferred_exact_scale == (limit != 0) && type->deferred_scale_limit == limit);
+	VERIFY(list_length(type->members) == 2);
+	check_numeric_site(linitial(type->members), "DECIMAL", true, limit ? 16383 : 1000);
+	check_numeric_site(lsecond(type->members), "FLOAT64", true, 10);
+}
+
+/* §§4.14.4.3 and 20.21. Check the common bound and each operator's
+ * declaration against two independent, unshared WHERE operands. */
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_term_sites);
+
+Datum
+pg_gql_test_shared_term_sites(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *shorter = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		property = PG_GETARG_BOOL(2);
+	bool		reversed = PG_GETARG_BOOL(3);
+	bool		last = PG_GETARG_BOOL(4);
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlQuery   *independent;
+	List	   *entries;
+	List	   *controls;
+	const GqlExpr *first;
+	GqlScalarExpr *operand;
+	GqlScalarExpr *reference[2];
+	const GqlScalarExpr *varying = NULL;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+	query = parse_test_request(source);
+	independent = parse_test_request(shorter);
+	entries = case_exists_occurrences(linitial(query->projections));
+	controls = case_exists_occurrences(linitial(independent->projections));
+	VERIFY(list_length(entries) == 180 && list_length(controls) == 2);
+	first = linitial(entries);
+	operand = exists_term_operand(first);
+	for (int i = 0; i < 2; i++)
+		reference[i] = exists_term_operand(list_nth(controls, i));
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	VERIFY(gql_plan_query(independent, &working, NULL, false, false, false, false, false, false, NULL));
+	VERIFY(first->exists_run && !has_exists_arithmetic_program(operand));
+	check_term_domain(gql_scalar_site_type(operand), property ? 16387 : 0);
+	for (int i = 0; i < 2; i++)
+	{
+		const GqlScalarExpr *slot = NULL;
+		bool		multiply = (i == 0) != reversed;
+		GqlScalarExpr *copy = term_variant(operand, reference[i], &slot);
+		const GqlValueType *control = gql_scalar_site_type(reference[i]);
+
+		VERIFY(!((const GqlExpr *) list_nth(controls, i))->exists_run);
+		VERIFY(slot && (!varying || slot == varying));
+		varying = slot;
+		check_term_domain(control, property && multiply ? 16387 : 0);
+		check_factor_type(copy, control);
+	}
+	for (int i = 0; i < 180; i++)
+	{
+		bool		alternate = (last ? i < 179 : i % 2 == 0) == reversed;
+		GqlScalarKind op;
+
+		VERIFY(gql_exists_arithmetic_operator(first->exists_run, i, varying, &op));
+		if (varying->kind == GQL_SCALAR_ADD || varying->kind == GQL_SCALAR_SUBTRACT)
+			VERIFY(op == (alternate ? GQL_SCALAR_SUBTRACT : GQL_SCALAR_ADD));
+		else
+			VERIFY(op == (alternate ? GQL_SCALAR_DIVIDE : GQL_SCALAR_MULTIPLY));
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §§20.7, 20.21 and 20.22. Check each factor independently of the
  * result and the comparison inside NULLIF. An empty expected name
  * denotes an unresolved marker, not a concrete numeric declaration. */
