@@ -917,6 +917,10 @@ uses the current invocation's captures and runs only when reached. At exactly
 arithmetic keys before grouped `RETURN`, and 72,694 distinct correlated
 arithmetic keys after `MATCH` inside `EXISTS`. Both APIs rejected an extra
 byte. The other fixed nested shapes reached 113,352 or more retained stages.
+An enclosing `SELECT` (GQ01) prevents a nested `EXISTS` from using these
+batches. When its initial or post-`MATCH` input sequence exceeds 64 retained
+stages, the request planner reports `54000` with the request exception marker
+and the description `error: program limit exceeded`.
 Direct SQL retains its 64-stage limit without these reductions or batches.
 For terminal `ORDER BY`, fixed requests reuse repeated projected-column keys
 after name resolution, without dropping a later scalar domain check.

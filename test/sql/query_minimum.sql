@@ -15682,6 +15682,84 @@ BEGIN
     ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
 END $request_term_limit$;
 
+-- §4.9.2 D5. Crossing the input sort batch boundary must not
+-- suppress annotation or evaluate a key on an absent row.
+DO $request_nested_pages$
+DECLARE
+    pattern text;
+    evaluated boolean;
+    wanted boolean;
+    stages integer;
+    key_expr text;
+    q text;
+    expected text;
+    actual text;
+    detail text;
+    marker text;
+    at_limit text := repeat('CHAR_LENGTH(''x'')+',170)||'CHAR_LENGTH(''x'')';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM minimum.nodes);
+    FOR pattern,evaluated,wanted IN VALUES
+        ('RETURN EXISTS { RETURN EXISTS { %sRETURN TRUE AS x } AS y } AS v',true,true),
+        ('RETURN EXISTS { RETURN EXISTS { OPTIONAL MATCH () %sRETURN TRUE AS x } AS y } AS v',true,true),
+        ('RETURN EXISTS { MATCH () %sRETURN TRUE AS x } AS v',false,false),
+        ('RETURN CASE WHEN TRUE THEN TRUE ELSE EXISTS { %sRETURN TRUE AS x } END AS v',false,true)
+    LOOP
+        FOREACH stages IN ARRAY ARRAY[64,65] LOOP
+            FOREACH key_expr IN ARRAY ARRAY[at_limit,at_limit||'+CHAR_LENGTH(''x'')','missing','1/0'] LOOP
+                q := format(pattern,repeat('ORDER BY 1+1 ',stages-1)||'ORDER BY '||key_expr||' ');
+                expected := CASE WHEN key_expr=at_limit THEN '00000'
+                    WHEN key_expr='missing' THEN '42000'
+                    WHEN key_expr='1/0' THEN CASE WHEN evaluated THEN '22012' ELSE '00000' END
+                    ELSE '54000' END;
+                IF expected='54000' THEN
+                    BEGIN
+                        PERFORM FROM gql.flag(q,'minimum');
+                        RAISE EXCEPTION 'flagger missed the term limit';
+                    EXCEPTION WHEN program_limit_exceeded THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL, marker=PG_EXCEPTION_CONTEXT;
+                        ASSERT SQLERRM='too many GQL scalar expression terms' AND detail=''
+                            AND split_part(marker,E'\n',1)<>'GQL request exception 54000',q;
+                    END;
+                ELSE
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'minimum')),q;
+                END IF;
+                actual := '00000';
+                BEGIN
+                    ASSERT (SELECT v=wanted FROM gql.request(q) t(v boolean)),q;
+                EXCEPTION WHEN SQLSTATE '42000' OR division_by_zero OR program_limit_exceeded THEN
+                    actual := SQLSTATE;
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL, marker=PG_EXCEPTION_CONTEXT;
+                    ASSERT split_part(marker,E'\n',1)='GQL request exception '||actual,q;
+                    IF actual='54000' THEN
+                        ASSERT SQLERRM='too many GQL scalar expression terms'
+                            AND detail='Status: error: program limit exceeded',q;
+                    ELSE
+                        ASSERT detail='Status: '||pg_temp.status_description(actual),q;
+                    END IF;
+                END;
+                ASSERT actual=expected,q;
+                BEGIN
+                    ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
+                    ASSERT expected<>'22012',q;
+                EXCEPTION WHEN SQLSTATE '25P02' THEN
+                    ASSERT expected='22012',q;
+                END;
+                ROLLBACK;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    BEGIN
+        PERFORM FROM gql.query(NULL,'RETURN EXISTS { '||repeat('ORDER BY 1+1 ',65)||
+            'RETURN TRUE AS x } AS v') t(v boolean);
+        RAISE EXCEPTION 'direct SQL missed the stage limit';
+    EXCEPTION WHEN program_limit_exceeded THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL, marker=PG_EXCEPTION_CONTEXT;
+        ASSERT SQLERRM='too many GQL input paging stages' AND detail=''
+            AND split_part(marker,E'\n',1)<>'GQL request exception 54000';
+    END;
+END $request_nested_pages$;
+
 -- §4.9.2 D5 and §23.1 D9. The bound applies to published GQL rows.
 DO $request_row_limit$
 DECLARE

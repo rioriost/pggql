@@ -1518,6 +1518,21 @@ request_condition_history(PGconn *conn, Notices *seen)
 			"22001", "error: data exception - string data, right truncation", "", NULL},
 		{"SELECT v FROM gql.request('RETURN LEFT(''abc'',-1) AS v') t(v text)",
 			"22011", "error: data exception - substring error", "", NULL},
+		/* A nested input sort can cross the batch boundary. Only a
+		 * reached runtime error follows the first key's warning. */
+#define NESTED_SORT(key) "SELECT v FROM gql.request('RETURN EXISTS { RETURN EXISTS { ORDER BY COUNT(NULL) '" \
+			"||repeat('ORDER BY 1+1 ',63)||'ORDER BY " key " RETURN TRUE AS x } AS hit } AS v') t(v boolean)"
+		{NESTED_SORT("1/0"), "22012", "error: data exception - division by zero", "W", NULL},
+		{NESTED_SORT("missing"), "42000", "error: syntax error or access rule violation", "", NULL},
+#undef NESTED_SORT
+		/* GQ01 controls. SELECT cannot detach either kind of nested
+		 * page sequence. Keep the planner's condition after PQclear. */
+		{"SELECT v FROM gql.request('SELECT EXISTS { '||repeat('ORDER BY 1+1 ',65)||"
+			"'MATCH () RETURN TRUE AS x } AS v FROM client_history MATCH ()') t(v boolean)",
+			"54000", "error: program limit exceeded", "", NULL},
+		{"SELECT v FROM gql.request('SELECT EXISTS { MATCH () '||repeat('ORDER BY 1+1 ',65)||"
+			"'RETURN TRUE AS x } AS v FROM client_history MATCH ()') t(v boolean)",
+			"54000", "error: program limit exceeded", "", NULL},
 		/* Annotation precedes evaluation. A reached error supersedes the
 		 * first warning, but the caller must still receive the warning. */
 #define AFTER_WARNING(child) "SELECT v FROM gql.request('RETURN CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } " \

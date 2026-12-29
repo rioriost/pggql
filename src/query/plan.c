@@ -45455,6 +45455,7 @@ plan_nested_initial_limit(const GqlQuery *query, GqlBindings *bindings, GqlQuery
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("too many GQL input paging stages"),
+					 plan->request_semantics ? gql_request_limit_detail() : 0,
 					 internalerrquery(query->source)));
 		return plan_nested_initial_batches(query, scope, bindings, plan, graphid);
 	}
@@ -46322,6 +46323,7 @@ plan_nested_fixed(GqlQuery *match, GqlBindings *bindings, GqlQueryPlan *parent,
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("too many GQL input paging stages"),
+				 plan->request_semantics ? gql_request_limit_detail() : 0,
 				 internalerrquery(match->source),
 				 internalerrposition(position)));
 	/* Inlined bodies reserve their whole subtree; a small fragment has its own budget. */
