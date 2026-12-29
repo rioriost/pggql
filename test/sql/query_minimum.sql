@@ -11240,6 +11240,67 @@ BEGIN
     ASSERT checks=144,checks;
 END $stored_choice_bounds$;
 ROLLBACK;
+
+-- §§4.16.5.1, 20.7 SR 5 and 20.21 SR 1–2. A deferred type's
+-- membership scale cannot widen its bound after NEXT or MIN/MAX.
+-- A fixed alternative at the same scale must still count.
+BEGIN;
+DO $projected_scale_bounds$
+DECLARE
+    args gql.parameter[];
+    item record;
+    step record;
+    stage text;
+    term text;
+    q text;
+    v gql.property_scalar;
+    pending boolean;
+    n int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:ScaleSource {v:1})');
+    args := ARRAY[ROW('r',gql.pack_node_reference('ctx25',
+                  (SELECT id FROM ctx25.nodes WHERE 'ScaleSource'=ANY(labels))))::gql.parameter,
+                  ROW('lo',gql.pack_exact_scalar(round(1::numeric,999)))::gql.parameter,
+                  ROW('s',gql.pack_exact_scalar(round(1::numeric,1000)))::gql.parameter,
+                  ROW('t',gql.pack_exact_scalar(round(1::numeric,1004)))::gql.parameter,
+                  ROW('h',gql.pack_exact_scalar(round(1::numeric,16383)))::gql.parameter];
+    FOR item IN SELECT * FROM (VALUES
+        ('COALESCE($r.v/2,1)+1',1000,1.5),
+        ('COALESCE($r.v/2,CAST($r.v AS INT))*1',1000,0.5),
+        ('(CASE WHEN TRUE THEN CAST($r.v AS INT64) ELSE $r.v/2 END)+1',1000,2),
+        ('COALESCE($r.v/2,1)*1.0000',1004,0.5),
+        ('COALESCE(COALESCE($r.v/2,1)+1,$h)',16383,1.5),
+        ('CASE WHEN FALSE THEN $h ELSE COALESCE($r.v/2,1)+1 END',16383,1.5),
+        ('CASE WHEN TRUE THEN COALESCE($r.v/2,1)+1 ELSE COALESCE($r.v/2,$h) END',16383,1.5),
+        ('CASE WHEN FALSE THEN $h*1.0 ELSE COALESCE($r.v/2,1)+1 END',16384,1.5)
+    ) AS f(expr,bound,want) LOOP
+        FOREACH stage IN ARRAY ARRAY['plain','next'] LOOP
+            term := CASE WHEN stage='next' THEN 'x' ELSE '('||item.expr||')' END;
+            FOR step IN SELECT * FROM (VALUES
+                ('+# + $lo',999,1),('-MAX(#) + $s',1000,-1),
+                ('$s - MIN(#)',1000,-1),('ABS(#) + $t',1004,1),('# + $h',16383,1)
+            ) AS g(body,places,signum) LOOP
+                q := CASE WHEN stage='next' THEN 'RETURN '||item.expr||' AS x NEXT ' ELSE '' END||
+                     'RETURN '||replace(step.body,'#',term)||' AS v';
+                SELECT t.v INTO STRICT v FROM gql.request(q,args) t(v gql.property_scalar);
+                ASSERT (gql.unpack_numeric_scalar(v)).exact=1+step.signum*item.want,q;
+                pending := step.places<item.bound;
+                ASSERT pg_temp.stored_choice(q,CASE WHEN pending THEN 16383 ELSE step.places END,
+                        v,args,pending,CASE WHEN pending THEN item.bound ELSE 0 END),q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    -- The fixed alternative coincides with the membership entry.
+    -- Inspect the bound before a subsequent operation can hide it.
+    q := 'RETURN COALESCE(COALESCE($r.v/2,1)+1,$h) AS v';
+    SELECT t.v INTO STRICT v FROM gql.request(q,args) t(v gql.property_scalar);
+    ASSERT (gql.unpack_numeric_scalar(v)).exact=1.5,q;
+    ASSERT pg_temp.stored_choice(q,16383,v,args,true,16383),q;
+    ASSERT n=80,n;
+END $projected_scale_bounds$;
+ROLLBACK;
+
 DROP FUNCTION pg_temp.stored_choice(text,integer,gql.property_scalar,gql.parameter[],boolean,integer);
 
 DROP FUNCTION pg_temp.extremum_domain(text,integer,gql.property_scalar,gql.parameter[],boolean);

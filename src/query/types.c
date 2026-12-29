@@ -298,6 +298,50 @@ gql_order_types(List *types)
 	return result;
 }
 
+/* §§20.7 SR 5 and 20.21 SR 1. Read the original alternatives
+ * before equal members lose their provenance. A deferred union has
+ * already accounted for its fixed arms. Its DECIMAL membership type
+ * is not itself a declaration at the maximum storage scale. */
+static int64
+union_scale_limit(List *types)
+{
+	int64		limit = 0;
+	ListCell   *lc;
+
+	foreach(lc, types)
+	{
+		const GqlValueType *type = lfirst(lc);
+		ListCell   *cell;
+
+		if (type->deferred_exact_scale)
+		{
+			if (!type->deferred_scale_limit)
+				return 0;
+			limit = Max(limit, type->deferred_scale_limit);
+		}
+		else if (type->family == GQL_TYPED_DEC)
+		{
+			if (type->scale < 0 || type->scale == GQL_UNKNOWN_EXACT_SCALE)
+				return 0;
+			limit = Max(limit, type->scale);
+		}
+		else if (type->family == GQL_TYPED_ANY)
+		{
+			foreach(cell, type->members)
+			{
+				const GqlValueType *member = lfirst(cell);
+
+				if (member->family != GQL_TYPED_DEC)
+					continue;
+				if (member->scale < 0 || member->scale == GQL_UNKNOWN_EXACT_SCALE)
+					return 0;
+				limit = Max(limit, member->scale);
+			}
+		}
+	}
+	return limit;
+}
+
 /* §18.9 SR 89. Flatten only union nodes, never their records or elements.
  * Membership in INT | FLOAT does not promote INT to FLOAT. */
 GqlValueType *
@@ -310,7 +354,6 @@ gql_union_type(List *types)
 	bool		any = false;
 	bool		regular = false;
 	bool		deferred_exact_scale = false;
-	int64		deferred_limit = 0;
 	uint32		open = 0;
 	uint32		unbounded = 0;
 	GqlValueType *result;
@@ -322,19 +365,7 @@ gql_union_type(List *types)
 		nullable |= t->nullable;
 		if (t->family == GQL_TYPED_ANY)
 		{
-			/* Equal numeric members may have different origins. Preserve
-			 * an unresolved scale before flattening and deduplication. */
-			if (t->deferred_exact_scale)
-			{
-				/* Flattening cannot recover a product's bound from its
-				 * membership descriptor. Keep the largest deferred bound
-				 * only if every deferred arm supplies one. */
-				if (!t->deferred_scale_limit || (deferred_exact_scale && !deferred_limit))
-					deferred_limit = 0;
-				else
-					deferred_limit = Max(deferred_limit, t->deferred_scale_limit);
-				deferred_exact_scale = true;
-			}
+			deferred_exact_scale |= t->deferred_exact_scale;
 			any |= t->open;
 			flat = list_concat(flat, t->members);
 		}
@@ -377,7 +408,8 @@ gql_union_type(List *types)
 	result->open = false;
 	result->members = material;
 	result->deferred_exact_scale = deferred_exact_scale;
-	result->deferred_scale_limit = deferred_limit;
+	if (deferred_exact_scale)
+		result->deferred_scale_limit = union_scale_limit(types);
 	return result;
 }
 

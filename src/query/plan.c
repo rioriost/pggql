@@ -52738,9 +52738,9 @@ numeric_choice_scales(const GqlValueType *type)
 	{
 		if (!type->deferred_scale_limit)
 			return single_scale(GQL_UNKNOWN_EXACT_SCALE);
-		/* A CASE can also contain fixed members with larger scales. */
-		minimum = 0;
-		maximum = type->deferred_scale_limit;
+		/* The bound includes fixed CASE arms. The normalized member
+		 * at the storage limit describes membership only. */
+		return (ExactScaleRange) {0, type->deferred_scale_limit};
 	}
 	foreach(cell, type->members)
 	{
