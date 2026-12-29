@@ -6850,7 +6850,6 @@ END $slice_context$;
 -- §§20.9 SR 6, 8 c), 20.21 SR 3 and 21.2 SR 67. A length
 -- needs a number but cannot supply a concrete type to a unit MIN/MAX.
 -- Check the sort and projection independently, even on an empty input.
-BEGIN;
 DO $slice_extrema$
 DECLARE
     src record;
