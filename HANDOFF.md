@@ -1,3 +1,95 @@
+<a id="p1-null910"></a>
+## P1　取引の確定中に遅延トリガーが追加の手続きを始める場合（2026-12-29 JST）
+
+`codex/p1-plan-470e17a` で `efd5f91` から継続。ローカル main は `470e17a`。
+検証した最新の実装は `d8d2720`。**P1 は未達**。[計画](docs/p1_plan_ja.md)と
+[残り 118 件](.local-work/p0/p1-null910/d8d2720/open.csv)を参照。
+[開放プロパティの INT・INT64 の検証](HANDOFF.md#p1-null870)に続き、
+§4.6.2 D6 のうち、先行する GQL 手続きのある取引を扱った。
+
+### 修正と対照
+
+- `a00b6a2` で、最終文の書き換えで実行計画が空になる場合、拡張問い合わせの Sync、
+  FunctionCall の暗黙確定中の追加要求を `25000` で拒否した。
+  [クライアント試験](test/client.c)は Bind・Execute・FunctionCall を区別し、
+  直接呼び出し・補助関数・明示カーソルを暗黙確定と明示取引で比較する。
+  [追加照合](.local-work/p0/p1-null900/trigger/check.log)では各構成で 1,080 回中
+  通常時 888 回が成功し、確定時 192 回を拒否。書き換えの対照 30 件中 4 件も修正。
+  C トリガーで例外を捕捉しない 2 件は取引が取り消され、次の要求が成功した。
+- `d8d2720` で、DO・CALL の内部 COMMIT・ROLLBACK 後に初めてライブラリを読み込み、
+  カーソルの書き込みで外側のスナップショットが復元されない場合を修正した。
+  [常設回帰](test/t/004_session.pl)では出力引数、COMMIT AND CHAIN、
+  SET CONSTRAINTS IMMEDIATE を対照にした。[追加照合](.local-work/p0/p1-null910/trigger/check.log)では
+  各構成で 288 回中 24 回を新たに拒否し、確定中の拒否は計 48 回、通常時の成功は 240 回。
+  名前付き・無名のポータルの対照でも確定時 36 回を拒否し、即時発火時 36 回は成功した。
+- [要求入口の判定](src/query/execute.c)は、PG18・19 が遅延発火に使うメモリ領域の名前と
+  親子・隣接関係に依存する。[参照したソース](.local-work/p0/p1-null889/sources.json)は
+  両版のメンテナンスブランチで、動作確認は下記の実行版に限る。
+  実装の依存条件と未解決の範囲は[適合記録](docs/iso_24_2_ja.md)にも記載した。
+
+### 追加調査と次の作業
+
+- D6 は部分。先行手続きがない場合、§4.6.2 の取引開始と終了、IW004、§4.6.4 に照らし、
+  外側の取引が確定中に始まる最初の手続きをどう扱うか確定する。
+  [配布モジュールでの再現](.local-work/p0/p1-null911/first-check.log)は各版 48 件。
+  終了中の 40 件中、単純問い合わせ・空の書き換え・Sync は最初の要求が通る。
+  明示 COMMIT と DO 内の COMMIT は未ロード時だけ最初の要求が通る。
+  2 回目はすべて拒否した。終了中の CREATE GRAPH 20 件中 14 件でグラフが残った。
+  対照の SET CONSTRAINTS では 8 件とも 2 回の要求が成功した。
+- D5 も部分。実行失敗を捕捉すると[同じ取引で先行行を読め、後続の書き込みもできる](.local-work/p0/p1-null911/check.log)。
+  明示・暗黙の確定と PREPARE は `40000` で失敗し、変更は残らなかった。
+  名前解決時のエラーとホスト SQL の失敗では確定できた。
+  [セッションの変更](.local-work/p0/p1-null911/sessions-check.log)は取引の取消し後も残る。
+  §4.7.3 L1.7、§8.3 GR2～3、実行前にも起こる `40001`・`40P01` と区別して調べる。
+- 別の観測用ビルドで SQL 48 本を実行した。失敗の記録後も同じ取引で次の手続きを始めるのは
+  [22 本・139 取引](.local-work/p0/p1-null911/inventory.tsv)で、両版とも延べ 63,074 回。
+  132 取引は同じホスト文内、7 取引は後続の文で再開した。
+  [該当する 430 箇所](.local-work/p0/p1-null912/statements.tsv)の入力・診断・検査を維持し、
+  TAP の影響範囲を別途調べる。観測用変更は製品に含めず、合格にも加算しない。
+
+### 検証結果
+
+2 候補をそれぞれ独立にビルドし、候補ごとに全構成で同一の Git 入力 704 ファイルを照合した。
+Linux arm64、UTF-8、GC04・GG01。各候補で静的検査 48 件、各構成で対象 SQL 11、
+単独クライアント TAP 10、全 SQL 48、分離 23、全 TAP 8 ファイル 426 件、
+構成別の Unicode 試験が通過。skip・TODO なし。
+[配布用の追加試験](.local-work/p0/p1-null910/d8d2720/verify-aux.log)は deb と実行用の
+モジュールを照合し、各版で取引の試験 17 本と TAP 006～008 を再確認した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU 76・78）・Unicode 同期（Trixie） | 1,208 / 1,326 | 118 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,204 / 1,326 | 118 | 4 | 6 / 12 |
+
+[従来の 1,325 件](.local-work/p0/p1-null910/d8d2720/compare.log)は対象 4 構成で合格 1,207、
+部分 118、未検証 0。追加の 1 件は §23.1 D9。対照の未検証は Unicode 版、UTS #10、UAX #15、UAX #31。
+台帳 3,651 行の差分は各候補とも D6 の根拠欄だけで、[807 方向](.local-work/p0/p1-null910/d8d2720/routes.log)の
+要審査 630 件にも変更なし。amd64、Dockerfile ビルド、Lean と Frama-C の全工程は今回未検証。
+タグ作成・公開・リモート更新なし。
+
+### 入力と保管した証跡
+
+- [a00b6a2 の照合](.local-work/p0/p1-null900/a00b6a2/integrity.log)　`a00b6a2772a9c8c2e3becf601121a29f87d291f4`（tree `b007c0671fc1feed1f5e78345f783b6eb969f922`）
+  - 入力アーカイブ SHA-256　`dbc86d73f240a2bbb51fea8d63538bff1999366ae2eed86fbaea05bbbd7dda48`
+  - 実行指紋　`659d10d125f7358243179248cc4ba4c3b3bb13346811c181a602657f97bfa3a6`
+  - 審査指紋　`3f6dfcd45d7a3cd14b50b9865649149cbc639f75edb95cab5d9eb7b2a7354061`
+  - 対象 4 構成の台帳 SHA-256　`977c65d165fbefad280e098f4dd94132e0d77ab034222be4b86b2f5d5d442949`
+  - [保管一覧](.local-work/p0/p1-null900/evidence.sha256) 327 件の SHA-256　`cab25e59bff94debddbcdad9fd21fbf9a9def0cbad5f68e3f8f942c1e3a7a930`
+  - [削除記録](.local-work/p0/p1-null900/a00b6a2/cleanup.json)　展開コピー 704 ファイルと生成物 9 点、計 430,883,265 バイト。
+- [d8d2720 の照合](.local-work/p0/p1-null910/d8d2720/integrity.log)　`d8d2720286281afeae2ecc10d4e493016a43b597`（tree `fa5d74dfa5ff3861183ff217b062dc484a780193`）
+  - 入力アーカイブ SHA-256　`6b4bbb0819b8734608349302469bdcb6b2349e02f4ed5c55c286987957e5a99e`
+  - 実行指紋　`98872c9cfe66c2bda321c4d186445e264539c4676309fff046db56b9a82ee3a1`
+  - 審査指紋　`92ac96653f25d5054039a5cc541d9bce72f2fbab1e8c87a341f1deb275bf6a21`
+  - 対象 4 構成の台帳 SHA-256　`9b8633abc7dc99a7064d6ce2a120b5a0cb03787a1d029b36fdcd70cad7a386c5`
+  - [保管一覧](.local-work/p0/p1-null910/evidence.sha256) 281 件の SHA-256　`039f887588ad8e6cbd6dbf1d8a39d9bcfdbdb2cf5dfcd808015a878f4b5281df`
+  - [削除記録](.local-work/p0/p1-null910/d8d2720/cleanup.json)　展開コピー 704 ファイルと生成物 9 点、計 430,905,052 バイト。
+
+[試作用アーカイブ](.local-work/p0/p1-null901/removed.json) 91,390,976 バイトも削除した。
+上記と合わせて 953,179,293 バイト。削除後はリポジトリ直下で
+`bash .local-work/p0/p1-null910/finish.sh` を実行すると保管分の指紋と Git 入力を再照合できる。
+追加調査の[実測ログ](.local-work/p0/p1-null911/evidence.sha256)と
+[位置の照合](.local-work/p0/p1-null912/evidence.sha256)は別に保管した。
+
 <a id="p1-null870"></a>
 ## P1　開放プロパティの整数 CAST と尺度の確定（2026-12-29 JST）
 
